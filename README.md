@@ -449,4 +449,4 @@ bash e2e/recovery/run.sh         # server crash recovery
 
 ## License
 
-VayDNS is a fork of [dnstt](https://www.bamsoftware.com/software/dnstt/) by David Fifield. The original dnstt is public domain.
+VayDNS is a fork of [dnstt](https://www.bamsoftware.com/software/dnstt/) by David Fifield. The original dnstt is public domain. VayDNS is also released under [CC0 1.0](COPYING).
