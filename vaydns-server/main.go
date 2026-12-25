@@ -271,12 +271,19 @@ func handleStream(stream *smux.Stream, upstream string, conv uint32) error {
 
 // acceptStreams wraps a KCP session in a Noise channel and an smux.Session,
 // then awaits smux streams. It passes each stream to handleStream.
-func acceptStreams(conn *kcp.UDPSession, privkey []byte, upstream string, idleTimeout time.Duration, keepAlive time.Duration) error {
+func acceptStreams(conn *kcp.UDPSession, sessions *sessionTable, privkey []byte, upstream string, idleTimeout time.Duration, keepAlive time.Duration) error {
 	// Put a Noise channel on top of the KCP conn.
-	rw, err := serverNoiseHandshake(conn, privkey, defaultHandshakeTimeout)
+	defer sessions.remove(conn)
+	rw, err := serverNoiseHandshake(conn, sessions, privkey, defaultHandshakeTimeout)
 	if err != nil {
+		if !sessions.remove(conn) {
+			return errTooManyPending
+		}
 		return err
 	}
+	// The first data is proof that the client is there: only it can encrypt
+	// for this session.
+	rw = &sessionConn{ReadWriteCloser: rw, onRead: func() { sessions.establish(conn) }}
 
 	// Put an smux session on top of the encrypted Noise channel.
 	smuxConfig := smux.DefaultConfig()
@@ -314,9 +321,13 @@ func acceptStreams(conn *kcp.UDPSession, privkey []byte, upstream string, idleTi
 
 // serverNoiseHandshake performs the server-side Noise handshake with a deadline.
 // This prevents half-open KCP sessions from hanging forever before smux starts.
-func serverNoiseHandshake(conn *kcp.UDPSession, privkey []byte, timeout time.Duration) (io.ReadWriteCloser, error) {
+func serverNoiseHandshake(conn *kcp.UDPSession, sessions *sessionTable, privkey []byte, timeout time.Duration) (io.ReadWriteCloser, error) {
 	conn.SetDeadline(time.Now().Add(timeout))
-	rw, err := noise.NewServer(conn, privkey)
+	// The server writes only once the client's message has checked out.
+	rw, err := noise.NewServer(&sessionConn{
+		ReadWriteCloser: conn,
+		onWrite:         func() error { return sessions.accept(conn) },
+	}, privkey)
 	conn.SetDeadline(time.Time{}) // clear deadline after the handshake
 	if err != nil {
 		return nil, fmt.Errorf("noise handshake: %v", err)
@@ -326,7 +337,7 @@ func serverNoiseHandshake(conn *kcp.UDPSession, privkey []byte, timeout time.Dur
 
 // acceptSessions listens for incoming KCP connections and passes them to
 // acceptStreams.
-func acceptSessions(ln *kcp.Listener, privkey []byte, mtu int, upstream string, idleTimeout time.Duration, keepAlive time.Duration, kcpWindowSize int) error {
+func acceptSessions(ln *kcp.Listener, sessions *sessionTable, privkey []byte, mtu int, upstream string, idleTimeout time.Duration, keepAlive time.Duration, kcpWindowSize int) error {
 	for {
 		conn, err := ln.AcceptKCP()
 		if err != nil {
@@ -350,13 +361,16 @@ func acceptSessions(ln *kcp.Listener, privkey []byte, mtu int, upstream string, 
 		if rc := conn.SetMtu(mtu); !rc {
 			panic(rc)
 		}
+		sessions.add(conn)
 		go func() {
 			defer func() {
 				log.Debugf("session %08x closed", conn.GetConv())
 				conn.Close()
 			}()
-			err := acceptStreams(conn, privkey, upstream, idleTimeout, keepAlive)
-			if err != nil && !errors.Is(err, io.ErrClosedPipe) {
+			err := acceptStreams(conn, sessions, privkey, upstream, idleTimeout, keepAlive)
+			if errors.Is(err, errTooManyPending) {
+				log.Debugf("session %08x: %v", conn.GetConv(), err)
+			} else if err != nil && !errors.Is(err, io.ErrClosedPipe) {
 				log.Warnf("session %08x accept streams: %v", conn.GetConv(), err)
 			}
 		}()
@@ -745,7 +759,7 @@ func recvLoop(domain dns.Name, dnsConn net.PacketConn, ttConn *turbotunnel.Queue
 					break
 				}
 				// Feed the incoming packet to KCP.
-				ttConn.QueueIncoming(p, clientID)
+				queueKCP(ttConn, p, clientID)
 			}
 		}
 		// If a response is called for, pass it to sendLoop via the channel.
@@ -821,7 +835,7 @@ func encodeResponsePayload(rec *record, data []byte, domain dns.Name) error {
 // response, it sends on the network immediately. Those that represent a
 // response capable of carrying data, it packs full of as many packets as will
 // fit while keeping the total size under maxEncodedPayload, then sends it.
-func sendLoop(dnsConn net.PacketConn, ttConn *turbotunnel.QueuePacketConn, ch <-chan *record, maxEncodedPayload int, domain dns.Name) error {
+func sendLoop(dnsConn net.PacketConn, ttConn *turbotunnel.QueuePacketConn, sessions *sessionTable, ch <-chan *record, maxEncodedPayload int, domain dns.Name) error {
 	var nextRec *record
 	for {
 		rec := nextRec
@@ -858,6 +872,12 @@ func sendLoop(dnsConn net.PacketConn, ttConn *turbotunnel.QueuePacketConn, ch <-
 			// overflow the capacity of the DNS response, we stash
 			// to be bundled into a future response.
 			timer := time.NewTimer(maxResponseDelay)
+			for _, p := range sessions.repeats(rec.ClientID, limit) {
+				limit -= 2 + len(p)
+				binary.Write(&payload, binary.BigEndian, uint16(len(p)))
+				payload.Write(p)
+				timer.Reset(0) // the response need not wait
+			}
 			for {
 				var p []byte
 				unstash := ttConn.Unstash(rec.ClientID)
@@ -1164,13 +1184,14 @@ func run(privkey []byte, domain dns.Name, upstream string, dnsConn net.PacketCon
 
 	// Start up the virtual PacketConn for turbotunnel.
 	ttConn := turbotunnel.NewQueuePacketConn(turbotunnel.DummyAddr{}, idleTimeout*2, queueSize, queueOverflowMode)
-	ln, err := kcp.ServeConn(nil, 0, 0, ttConn)
+	sessions := newSessionTable()
+	ln, err := kcp.ServeConn(nil, 0, 0, sessionPacketConn{ttConn, sessions})
 	if err != nil {
 		return fmt.Errorf("opening KCP listener: %v", err)
 	}
 	defer ln.Close()
 	go func() {
-		err := acceptSessions(ln, privkey, mtu, upstream, idleTimeout, keepAlive, kcpWindowSize)
+		err := acceptSessions(ln, sessions, privkey, mtu, upstream, idleTimeout, keepAlive, kcpWindowSize)
 		if err != nil {
 			log.Warnf("accept sessions: %v", err)
 		}
@@ -1198,7 +1219,7 @@ func run(privkey []byte, domain dns.Name, upstream string, dnsConn net.PacketCon
 	// for each response to collect downstream data before being evicted by
 	// another response that needs to be sent.
 	go func() {
-		err := sendLoop(dnsConn, ttConn, ch, maxEncodedPayload, domain)
+		err := sendLoop(dnsConn, ttConn, sessions, ch, maxEncodedPayload, domain)
 		if err != nil {
 			log.Warnf("sendLoop: %v", err)
 		}

@@ -7,6 +7,11 @@ import (
 	"time"
 )
 
+// maxRemotes is how many remote peers a RemoteMap tracks. Past the limit, the
+// one last seen longest ago makes room. A peer that polls, as clients do, is
+// always among the recent ones.
+const maxRemotes = 4096
+
 // remoteRecord is a record of a recently seen remote peer, with the time it was
 // last seen and queues of outgoing packets.
 type remoteRecord struct {
@@ -38,7 +43,8 @@ type RemoteMap struct {
 
 // NewRemoteMap creates a RemoteMap that expires peers after a timeout.
 //
-// If the timeout is 0, peers never expire.
+// If the timeout is 0, peers never expire. Past maxRemotes peers, the oldest
+// is removed before its timeout.
 //
 // The timeout does not have to be kept in sync with smux's idle timeout. If a
 // peer is removed from the map while the smux session is still live, the worst
@@ -123,12 +129,17 @@ type remoteMapInner struct {
 // timeout in the past.
 func (inner *remoteMapInner) removeExpired(now time.Time, timeout time.Duration) {
 	for len(inner.byAge) > 0 && now.Sub(inner.byAge[0].LastSeen) >= timeout {
-		record := heap.Pop(inner).(*remoteRecord)
-		record.sendMu.Lock()
-		record.expired = true
-		close(record.SendQueue)
-		record.sendMu.Unlock()
+		inner.removeOldest()
 	}
+}
+
+// removeOldest removes the record that was last seen longest ago.
+func (inner *remoteMapInner) removeOldest() {
+	record := heap.Pop(inner).(*remoteRecord)
+	record.sendMu.Lock()
+	record.expired = true
+	close(record.SendQueue)
+	record.sendMu.Unlock()
 }
 
 // Lookup finds the existing record corresponding to addr, or creates a new
@@ -144,6 +155,9 @@ func (inner *remoteMapInner) Lookup(addr net.Addr, now time.Time, queueSize int)
 		heap.Fix(inner, i)
 	} else {
 		// Not found, create a new one.
+		if len(inner.byAge) >= maxRemotes {
+			inner.removeOldest()
+		}
 		record = &remoteRecord{
 			Addr:      addr,
 			LastSeen:  now,
