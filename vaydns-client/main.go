@@ -404,7 +404,10 @@ Known TLS fingerprints for -utls are:
 	}
 
 	if rpsLimit > 0 {
-		log.Infof("rate limiting DNS queries to %.1f requests per second", rpsLimit)
+		log.Infof("rate limiting DNS queries to %g requests per second", rpsLimit)
+		if rpsLimit < 5 {
+			log.Warnf("-rps %g is very low: even small requests can take many seconds or fail", rpsLimit)
+		}
 	}
 
 	err = tunnel.ListenAndServe(listenAddr)

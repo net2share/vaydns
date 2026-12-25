@@ -65,9 +65,11 @@ func NewRateLimiter(rps float64) *RateLimiter {
 	if rps <= 0 || math.IsNaN(rps) || math.IsInf(rps, 0) {
 		return nil
 	}
+	// With less than one token, Wait would never return.
+	capacity := max(rps, 1)
 	return &RateLimiter{
-		tokens:   rps,
-		capacity: rps,
+		tokens:   capacity,
+		capacity: capacity,
 		rate:     rps,
 		lastTime: time.Now(),
 	}
@@ -76,6 +78,11 @@ func NewRateLimiter(rps float64) *RateLimiter {
 // Wait blocks until a token is available. It is safe to call on a nil receiver
 // (no-op), which allows clean "unlimited" behavior without nil checks at call sites.
 func (rl *RateLimiter) Wait() {
+	rl.wait(nil)
+}
+
+// wait is like Wait, but also returns when closed is closed.
+func (rl *RateLimiter) wait(closed <-chan struct{}) {
 	if rl == nil {
 		return
 	}
@@ -96,7 +103,11 @@ func (rl *RateLimiter) Wait() {
 		needed := 1.0 - rl.tokens
 		waitTime := time.Duration(needed / rl.rate * float64(time.Second))
 		rl.mu.Unlock()
-		time.Sleep(waitTime)
+		select {
+		case <-closed:
+			return
+		case <-time.After(waitTime):
+		}
 	}
 }
 
@@ -618,7 +629,7 @@ func (c *DNSPacketConn) sendLoop(transport net.PacketConn, addr net.Addr) error 
 		// Unlike in the server, in the client we assume that because
 		// the data capacity of queries is so limited, it's not worth
 		// trying to send more than one packet per query.
-		c.rateLimiter.Wait()
+		c.rateLimiter.wait(closed)
 		select {
 		case <-closed:
 			return nil
