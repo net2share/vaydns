@@ -187,6 +187,7 @@ Rate limit outgoing DNS queries to
 .Ar N
 per second.
 Uses a token bucket with 1-second burst allowance.
+Below 5, even small requests can take many seconds or fail.
 0 means unlimited.
 Default:
 .Cm 0 .

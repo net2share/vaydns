@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/net2share/vaydns/dns"
+	"github.com/net2share/vaydns/turbotunnel"
 )
 
 func allPackets(buf []byte) ([][]byte, error) {
@@ -83,6 +84,47 @@ func TestRateLimiter(t *testing.T) {
 	elapsed := time.Since(start)
 	if elapsed > 200*time.Millisecond {
 		t.Errorf("initial burst of 50 at 100 rps took %v, expected < 200ms", elapsed)
+	}
+}
+
+func TestRateLimiterBelowOne(t *testing.T) {
+	rl := NewRateLimiter(0.8)
+	done := make(chan time.Duration, 1)
+	go func() {
+		start := time.Now()
+		rl.Wait() // the first query may go out at once
+		rl.Wait() // the second one after 1.25 s
+		done <- time.Since(start)
+	}()
+	select {
+	case elapsed := <-done:
+		if elapsed < 1200*time.Millisecond {
+			t.Errorf("2 queries at 0.8 rps took %v, expected 1.25s", elapsed)
+		}
+	case <-time.After(20 * time.Second):
+		t.Fatal("Wait does not return")
+	}
+}
+
+// Closing the connection also ends a sendLoop that waits for the rate limiter.
+func TestRateLimiterClosed(t *testing.T) {
+	addr := turbotunnel.DummyAddr{}
+	c := &DNSPacketConn{
+		rateLimiter:     NewRateLimiter(0.001),
+		QueuePacketConn: turbotunnel.NewQueuePacketConn(addr, 0, 8, ""),
+	}
+	c.rateLimiter.tokens = 0
+	c.WriteTo([]byte{0}, addr)
+	done := make(chan error, 1)
+	go func() { done <- c.sendLoop(nil, addr) }()
+	for len(c.OutgoingQueue(addr)) > 0 {
+		time.Sleep(time.Millisecond)
+	}
+	c.Close()
+	select {
+	case <-done:
+	case <-time.After(20 * time.Second):
+		t.Error("sendLoop does not return after closing")
 	}
 }
 
