@@ -1,20 +1,33 @@
 package main
 
 import (
+	"bytes"
 	"encoding/binary"
 	"encoding/hex"
+	"errors"
 	"io"
 	"net"
 	"slices"
 	"sync"
+	"time"
 
 	"github.com/net2share/vaydns/turbotunnel"
 	"github.com/xtaci/kcp-go/v5"
 )
 
-// maxPendingSessions is how many sessions may wait for their handshake at once.
-// Each holds a few hundred kilobytes. Past the limit, the oldest makes room.
-const maxPendingSessions = 256
+const (
+	// maxPendingSessions is how many sessions may wait for their handshake at
+	// once, and how many for the client's first data after it. Each holds a
+	// few hundred kilobytes. Past the limit, the oldest makes room.
+	maxPendingSessions = 256
+
+	// maxRepeats and repeatTime bound the packets that a handover repeats.
+	maxRepeats = 4
+	repeatTime = defaultHandshakeTimeout
+)
+
+// errTooManyPending ends a session that made room for a newer one.
+var errTooManyPending = errors.New("closed to make room for newer sessions")
 
 // sessionAddr is the address of a KCP session: a ClientID and a KCP
 // conversation number. A client that reconnects, or another one that drew the
@@ -34,7 +47,9 @@ func (a sessionAddr) String() string {
 
 // queueKCP queues a KCP packet from clientID for the session it belongs to.
 func queueKCP(ttConn *turbotunnel.QueuePacketConn, p []byte, clientID turbotunnel.ClientID) {
-	if len(p) < kcp.IKCP_OVERHEAD {
+	// The fifth byte is the command. Others are kcp-go's own packet types,
+	// which no client sends and which have the number elsewhere.
+	if len(p) < kcp.IKCP_OVERHEAD || p[4] < kcp.IKCP_CMD_PUSH || p[4] > kcp.IKCP_CMD_WINS {
 		return
 	}
 	ttConn.QueueIncoming(p, sessionAddr{clientID, binary.LittleEndian.Uint32(p)})
@@ -44,95 +59,204 @@ func queueKCP(ttConn *turbotunnel.QueuePacketConn, p []byte, clientID turbotunne
 // ClientID, whatever the session.
 type sessionPacketConn struct {
 	*turbotunnel.QueuePacketConn
+	sessions *sessionTable
 }
 
 func (c sessionPacketConn) WriteTo(p []byte, addr net.Addr) (int, error) {
 	if a, ok := addr.(sessionAddr); ok {
+		c.sessions.keep(p, a)
 		addr = a.clientID
 	}
 	return c.QueuePacketConn.WriteTo(p, addr)
 }
 
-// sessionTable tracks the sessions of a server.
+// sessionTable tracks the sessions of a server. A session is pending until the
+// client's handshake message has checked out, then accepted until the client
+// has sent data, and established after that. Only then does it replace the one
+// its ClientID had before.
 type sessionTable struct {
 	mu          sync.Mutex
-	pending     []*kcp.UDPSession                        // waiting for the handshake, oldest first
-	established map[turbotunnel.ClientID]*kcp.UDPSession // the client has sent encrypted data
+	pending     []*kcp.UDPSession // oldest first
+	accepted    []*kcp.UDPSession // oldest first
+	established map[turbotunnel.ClientID]*kcp.UDPSession
+	handovers   map[turbotunnel.ClientID]*handover
+}
+
+// handover is under way while a ClientID has an established session and a
+// newer accepted one. If these are two clients, the older may poll far more
+// often and would collect the answers to the newer one's handshake. So those
+// are repeated until the newer session is established.
+type handover struct {
+	conn    *kcp.UDPSession
+	addr    sessionAddr
+	packets [][]byte // the latest, oldest first
+	until   time.Time
+	skip    bool // leave the next response to the older session
 }
 
 func newSessionTable() *sessionTable {
-	return &sessionTable{established: make(map[turbotunnel.ClientID]*kcp.UDPSession)}
+	return &sessionTable{
+		established: make(map[turbotunnel.ClientID]*kcp.UDPSession),
+		handovers:   make(map[turbotunnel.ClientID]*handover),
+	}
 }
 
-// addPending records a new session, and closes the oldest pending one if there
-// are too many.
-func (t *sessionTable) addPending(conn *kcp.UDPSession) {
-	var oldest *kcp.UDPSession
-	t.mu.Lock()
-	if len(t.pending) >= maxPendingSessions {
-		oldest = t.pending[0]
-		t.pending = slices.Delete(t.pending, 0, 1)
+// push appends conn to list, and returns the oldest one if it is one too many.
+func push(list *[]*kcp.UDPSession, conn *kcp.UDPSession) (oldest *kcp.UDPSession) {
+	if len(*list) >= maxPendingSessions {
+		oldest = (*list)[0]
+		*list = slices.Delete(*list, 0, 1)
 	}
-	t.pending = append(t.pending, conn)
+	*list = append(*list, conn)
+	return oldest
+}
+
+// take removes conn from list and reports whether it was there.
+func take(list *[]*kcp.UDPSession, conn *kcp.UDPSession) bool {
+	i := slices.Index(*list, conn)
+	if i < 0 {
+		return false
+	}
+	*list = slices.Delete(*list, i, i+1)
+	return true
+}
+
+// add records a new session.
+func (t *sessionTable) add(conn *kcp.UDPSession) {
+	t.mu.Lock()
+	oldest := push(&t.pending, conn)
 	t.mu.Unlock()
 	if oldest != nil {
 		oldest.Close()
 	}
 }
 
-// removePending reports whether conn was still pending, rather than closed to
-// make room.
-func (t *sessionTable) removePending(conn *kcp.UDPSession) bool {
+// accept records that the handshake message of a pending session has checked
+// out. It returns an error if the session has made room for a newer one.
+func (t *sessionTable) accept(conn *kcp.UDPSession) error {
 	t.mu.Lock()
-	defer t.mu.Unlock()
-	i := slices.Index(t.pending, conn)
-	if i < 0 {
-		return false
+	if !take(&t.pending, conn) {
+		t.mu.Unlock()
+		return errTooManyPending
 	}
-	t.pending = slices.Delete(t.pending, i, i+1)
-	return true
+	oldest := push(&t.accepted, conn)
+	if addr, ok := conn.RemoteAddr().(sessionAddr); ok && t.established[addr.clientID] != nil {
+		t.handovers[addr.clientID] = &handover{conn: conn, addr: addr, until: time.Now().Add(repeatTime)}
+	}
+	t.mu.Unlock()
+	if oldest != nil {
+		oldest.Close()
+	}
+	return nil
 }
 
-// establish makes conn the session of its ClientID, closing the one before it.
+// establish makes an accepted session that has received data the session of its
+// ClientID, and closes the one before it.
 func (t *sessionTable) establish(conn *kcp.UDPSession) {
 	addr, ok := conn.RemoteAddr().(sessionAddr)
 	if !ok {
 		return
 	}
 	t.mu.Lock()
-	previous := t.established[addr.clientID]
-	t.established[addr.clientID] = conn
+	var previous *kcp.UDPSession
+	if take(&t.accepted, conn) { // it may have ended meanwhile
+		previous = t.established[addr.clientID]
+		t.established[addr.clientID] = conn
+		t.endHandover(addr.clientID, conn)
+	}
 	t.mu.Unlock()
-	if previous != nil && previous != conn {
+	if previous != nil {
 		previous.Close()
 	}
 }
 
-// remove forgets a session that ended.
-func (t *sessionTable) remove(conn *kcp.UDPSession) {
-	addr, ok := conn.RemoteAddr().(sessionAddr)
-	if !ok {
-		return
-	}
+// remove forgets a session that ended. It reports whether the table still had
+// it, rather than having closed it for a newer one.
+func (t *sessionTable) remove(conn *kcp.UDPSession) bool {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	if t.established[addr.clientID] == conn {
-		delete(t.established, addr.clientID)
+	known := take(&t.pending, conn) || take(&t.accepted, conn)
+	if addr, ok := conn.RemoteAddr().(sessionAddr); ok {
+		if t.established[addr.clientID] == conn {
+			delete(t.established, addr.clientID)
+			known = true
+		}
+		t.endHandover(addr.clientID, conn)
+	}
+	return known
+}
+
+func (t *sessionTable) endHandover(clientID turbotunnel.ClientID, conn *kcp.UDPSession) {
+	if h := t.handovers[clientID]; h != nil && h.conn == conn {
+		delete(t.handovers, clientID)
 	}
 }
 
-// firstReadConn calls onRead once, when the first data arrives. On a Noise
-// channel that is data the client has encrypted for this very session.
-type firstReadConn struct {
-	io.ReadWriteCloser
-	once   sync.Once
-	onRead func()
+// keep stores a copy of p for repeats if addr is the newer session of a
+// handover.
+func (t *sessionTable) keep(p []byte, addr sessionAddr) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	h := t.handovers[addr.clientID]
+	if h == nil || h.addr != addr {
+		return
+	}
+	if len(h.packets) >= maxRepeats {
+		h.packets = slices.Delete(h.packets, 0, 1)
+	}
+	h.packets = append(h.packets, bytes.Clone(p))
 }
 
-func (c *firstReadConn) Read(p []byte) (int, error) {
+// repeats returns the packets to repeat in a response to clientID that has room
+// for limit bytes, length prefixes included. Every other response has none, so
+// that the older session goes on.
+func (t *sessionTable) repeats(clientID turbotunnel.ClientID, limit int) [][]byte {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	h := t.handovers[clientID]
+	if h == nil {
+		return nil
+	}
+	if time.Now().After(h.until) {
+		delete(t.handovers, clientID)
+		return nil
+	}
+	h.skip = !h.skip
+	if !h.skip {
+		return nil
+	}
+	first := len(h.packets)
+	for first > 0 && limit >= 2+len(h.packets[first-1]) {
+		first--
+		limit -= 2 + len(h.packets[first])
+	}
+	return slices.Clone(h.packets[first:])
+}
+
+// sessionConn calls onWrite before the first write and onRead after the first
+// read.
+type sessionConn struct {
+	io.ReadWriteCloser
+	readOnce, writeOnce sync.Once
+	onRead              func()
+	onWrite             func() error
+	writeErr            error
+}
+
+func (c *sessionConn) Read(p []byte) (int, error) {
 	n, err := c.ReadWriteCloser.Read(p)
-	if n > 0 {
-		c.once.Do(c.onRead)
+	if n > 0 && c.onRead != nil {
+		c.readOnce.Do(c.onRead)
 	}
 	return n, err
+}
+
+func (c *sessionConn) Write(p []byte) (int, error) {
+	if c.onWrite != nil {
+		c.writeOnce.Do(func() { c.writeErr = c.onWrite() })
+		if c.writeErr != nil {
+			return 0, c.writeErr
+		}
+	}
+	return c.ReadWriteCloser.Write(p)
 }
