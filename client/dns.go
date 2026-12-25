@@ -222,7 +222,7 @@ func NewDNSPacketConn(transport net.PacketConn, addr net.Addr, domain dns.Name, 
 		QueuePacketConn: turbotunnel.NewQueuePacketConn(clientID, 0, queueSize, overflowMode),
 	}
 	go func() {
-		err := c.recvLoop(transport)
+		err := c.recvLoop(transport, addr)
 		select {
 		case <-c.QueuePacketConn.Closed():
 			return
@@ -366,10 +366,14 @@ func nextPacket(r *bytes.Reader) ([]byte, error) {
 //
 // Whenever we receive a DNS response containing at least one data packet, we
 // send on c.pollChan to permit sendLoop to send an immediate polling queries.
-func (c *DNSPacketConn) recvLoop(transport net.PacketConn) error {
+//
+// A resolver may answer from another address than addr, the one that queries are
+// sent to. The packets are queued as coming from addr anyway, because KCP drops
+// packets whose source address changes.
+func (c *DNSPacketConn) recvLoop(transport net.PacketConn, addr net.Addr) error {
 	for {
 		var buf [4096]byte
-		n, addr, err := transport.ReadFrom(buf[:])
+		n, _, err := transport.ReadFrom(buf[:])
 		if err != nil {
 			if err, ok := err.(net.Error); ok && err.Temporary() {
 				log.Warnf("ReadFrom temporary error: %v", err)
