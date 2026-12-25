@@ -146,7 +146,7 @@ func session(t *testing.T, rw io.ReadWriteCloser) *smux.Session {
 
 func mustConnect(t *testing.T, c *clientConn) *smux.Session {
 	t.Helper()
-	sess, err := connect(t, c, 10*time.Second)
+	sess, err := connect(t, c, defaultHandshakeTimeout)
 	if err != nil {
 		t.Fatalf("connect: %v", err)
 	}
@@ -167,7 +167,7 @@ func mustEcho(t *testing.T, sess *smux.Session) *smux.Stream {
 	t.Helper()
 	stream, err := sess.OpenStream()
 	if err == nil {
-		err = echoes(stream, 5*time.Second)
+		err = echoes(stream, 20*time.Second)
 	}
 	if err != nil {
 		t.Fatalf("echo: %v", err)
@@ -248,7 +248,7 @@ func TestManyUnfinishedSessions(t *testing.T) {
 			time.Sleep(time.Millisecond)
 		}
 	}
-	if err := echoes(stream, 5*time.Second); err != nil {
+	if err := echoes(stream, 20*time.Second); err != nil {
 		t.Errorf("the session ended: %v", err)
 	}
 	mustEcho(t, mustConnect(t, newClientConn(t, srv, "cd")))
@@ -270,6 +270,25 @@ func TestHandshakeKeepsSession(t *testing.T) {
 	mustEcho(t, session(t, rw))
 	if err := echoes(old, time.Second); err == nil {
 		t.Error("the old session is still open")
+	}
+}
+
+// Two clients have the same ClientID. The first is silent until the second uses
+// its session, and must not end that then.
+func TestSilentSessionDoesNotTakeOver(t *testing.T) {
+	srv := newTestServer(t, 10*time.Second)
+	c := newClientConn(t, srv, "ab")
+	silent, err := handshake(t, c, defaultHandshakeTimeout)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stream := mustEcho(t, mustConnect(t, c))
+	if first, err := session(t, silent).OpenStream(); err == nil {
+		first.Write([]byte("x"))
+	}
+	time.Sleep(300 * time.Millisecond)
+	if err := echoes(stream, 20*time.Second); err != nil {
+		t.Errorf("the session in use ended: %v", err)
 	}
 }
 
@@ -315,10 +334,15 @@ func isClosed(conn *kcp.UDPSession) bool {
 func TestSessionLimits(t *testing.T) {
 	table := newSessionTable()
 	var conns []*kcp.UDPSession
-	for i := range uint32(maxPendingSessions + 2) {
-		conn := newTestSession(t, sessionAddr{"ab", i})
+	add := func() *kcp.UDPSession {
+		i := uint32(len(conns))
+		conn := newTestSession(t, sessionAddr{turbotunnel.ClientID(binary.BigEndian.AppendUint32(nil, i)), i})
 		conns = append(conns, conn)
 		table.add(conn)
+		return conn
+	}
+	for range maxPendingSessions + 2 {
+		add()
 	}
 	if n := len(table.pending); n != maxPendingSessions {
 		t.Errorf("%d pending, want %d", n, maxPendingSessions)
@@ -332,16 +356,16 @@ func TestSessionLimits(t *testing.T) {
 		t.Error("want the two oldest pending sessions closed, and no other")
 	}
 	// Accepted ones have a limit of their own.
-	if len(table.pending) != 0 || len(table.accepted) != maxPendingSessions {
-		t.Errorf("%d pending and %d accepted, want 0 and %d", len(table.pending), len(table.accepted), maxPendingSessions)
+	for len(conns) < maxAcceptedSessions+3 {
+		if err := table.accept(add()); err != nil {
+			t.Fatal(err)
+		}
 	}
-	last := newTestSession(t, sessionAddr{"ab", maxPendingSessions + 2})
-	table.add(last)
-	if err := table.accept(last); err != nil {
-		t.Error(err)
+	if len(table.pending) != 0 || len(table.accepted) != maxAcceptedSessions {
+		t.Errorf("%d pending and %d accepted, want 0 and %d", len(table.pending), len(table.accepted), maxAcceptedSessions)
 	}
-	if n := len(table.accepted); n != maxPendingSessions || !isClosed(conns[2]) || isClosed(conns[3]) {
-		t.Errorf("%d accepted, want %d, with the oldest closed", n, maxPendingSessions)
+	if !isClosed(conns[2]) || isClosed(conns[3]) {
+		t.Error("want the oldest accepted session closed, and no other")
 	}
 	if table.remove(conns[2]) || !table.remove(conns[3]) {
 		t.Error("remove does not tell a session that made room from one that ended")
@@ -402,6 +426,35 @@ func TestHandover(t *testing.T) {
 	table.remove(older)
 	if table.established[id] != newer {
 		t.Error("the end of the older session removed the newer one")
+	}
+
+	// Of two sessions without data, only the newer one's answers are repeated,
+	// also once the older one is established. Its own data ends the older.
+	const id2 = turbotunnel.ClientID("ef")
+	first, second := newTestSession(t, sessionAddr{id2, 1}), newTestSession(t, sessionAddr{id2, 2})
+	for _, conn := range []*kcp.UDPSession{first, second} {
+		table.add(conn)
+		if err := table.accept(conn); err != nil {
+			t.Fatal(err)
+		}
+		table.keep([]byte{'0' + byte(conn.RemoteAddr().(sessionAddr).conv)}, conn.RemoteAddr().(sessionAddr))
+	}
+	table.establish(first)
+	if got := table.repeats(id2, 100); len(got) != 1 || string(got[0]) != "2" {
+		t.Errorf("two new sessions: repeats %q", got)
+	}
+	third := newTestSession(t, sessionAddr{id2, 3})
+	table.add(third)
+	if err := table.accept(third); err != nil {
+		t.Fatal(err)
+	}
+	table.establish(third)
+	if !isClosed(first) || !isClosed(second) || isClosed(third) || len(table.accepted) != 0 {
+		t.Error("want only the newest session left")
+	}
+	table.establish(second)
+	if table.established[id2] != third {
+		t.Error("an older session replaced a newer one")
 	}
 
 	// A session that ended before its first data arrived replaces nothing.

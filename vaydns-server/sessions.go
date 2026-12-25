@@ -17,9 +17,11 @@ import (
 
 const (
 	// maxPendingSessions is how many sessions may wait for their handshake at
-	// once, and how many for the client's first data after it. Each holds a
-	// few hundred kilobytes. Past the limit, the oldest makes room.
-	maxPendingSessions = 256
+	// once, and maxAcceptedSessions how many for the client's first data after
+	// it, which an idle client sends only with its first keepalive. Each holds
+	// up to about a megabyte. Past the limit, the oldest makes room.
+	maxPendingSessions  = 256
+	maxAcceptedSessions = 512
 
 	// maxRepeats and repeatTime bound the packets that a handover repeats.
 	maxRepeats = 4
@@ -82,8 +84,8 @@ type sessionTable struct {
 	handovers   map[turbotunnel.ClientID]*handover
 }
 
-// handover is under way while a ClientID has an established session and a
-// newer accepted one. If these are two clients, the older may poll far more
+// handover is under way while a ClientID has an accepted session and an older
+// one. If these are two clients, the older may poll far more
 // often and would collect the answers to the newer one's handshake. So those
 // are repeated until the newer session is established.
 type handover struct {
@@ -102,8 +104,8 @@ func newSessionTable() *sessionTable {
 }
 
 // push appends conn to list, and returns the oldest one if it is one too many.
-func push(list *[]*kcp.UDPSession, conn *kcp.UDPSession) (oldest *kcp.UDPSession) {
-	if len(*list) >= maxPendingSessions {
+func push(list *[]*kcp.UDPSession, conn *kcp.UDPSession, limit int) (oldest *kcp.UDPSession) {
+	if len(*list) >= limit {
 		oldest = (*list)[0]
 		*list = slices.Delete(*list, 0, 1)
 	}
@@ -121,10 +123,20 @@ func take(list *[]*kcp.UDPSession, conn *kcp.UDPSession) bool {
 	return true
 }
 
+// withClientID returns the sessions in list with this ClientID.
+func withClientID(list []*kcp.UDPSession, clientID turbotunnel.ClientID) (conns []*kcp.UDPSession) {
+	for _, conn := range list {
+		if a, ok := conn.RemoteAddr().(sessionAddr); ok && a.clientID == clientID {
+			conns = append(conns, conn)
+		}
+	}
+	return conns
+}
+
 // add records a new session.
 func (t *sessionTable) add(conn *kcp.UDPSession) {
 	t.mu.Lock()
-	oldest := push(&t.pending, conn)
+	oldest := push(&t.pending, conn, maxPendingSessions)
 	t.mu.Unlock()
 	if oldest != nil {
 		oldest.Close()
@@ -139,10 +151,11 @@ func (t *sessionTable) accept(conn *kcp.UDPSession) error {
 		t.mu.Unlock()
 		return errTooManyPending
 	}
-	oldest := push(&t.accepted, conn)
-	if addr, ok := conn.RemoteAddr().(sessionAddr); ok && t.established[addr.clientID] != nil {
+	if addr, ok := conn.RemoteAddr().(sessionAddr); ok &&
+		(t.established[addr.clientID] != nil || len(withClientID(t.accepted, addr.clientID)) > 0) {
 		t.handovers[addr.clientID] = &handover{conn: conn, addr: addr, until: time.Now().Add(repeatTime)}
 	}
+	oldest := push(&t.accepted, conn, maxAcceptedSessions)
 	t.mu.Unlock()
 	if oldest != nil {
 		oldest.Close()
@@ -151,22 +164,30 @@ func (t *sessionTable) accept(conn *kcp.UDPSession) error {
 }
 
 // establish makes an accepted session that has received data the session of its
-// ClientID, and closes the one before it.
+// ClientID, and closes those before it. That includes accepted ones, whose first
+// data would otherwise end this session later.
 func (t *sessionTable) establish(conn *kcp.UDPSession) {
 	addr, ok := conn.RemoteAddr().(sessionAddr)
 	if !ok {
 		return
 	}
 	t.mu.Lock()
-	var previous *kcp.UDPSession
-	if take(&t.accepted, conn) { // it may have ended meanwhile
-		previous = t.established[addr.clientID]
+	var older []*kcp.UDPSession
+	if i := slices.Index(t.accepted, conn); i >= 0 { // it may have ended meanwhile
+		older = withClientID(t.accepted[:i], addr.clientID)
+		for _, c := range older {
+			take(&t.accepted, c)
+		}
+		take(&t.accepted, conn)
+		if previous := t.established[addr.clientID]; previous != nil {
+			older = append(older, previous)
+		}
 		t.established[addr.clientID] = conn
 		t.endHandover(addr.clientID, conn)
 	}
 	t.mu.Unlock()
-	if previous != nil {
-		previous.Close()
+	for _, c := range older {
+		c.Close()
 	}
 }
 
