@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.2.9](https://github.com/net2share/vaydns/compare/v0.2.8...v0.2.9) (2026-12-25)
+
+
+### Bug Fixes
+
+* **server:** keep sessions with the same ClientID apart ([#85](https://github.com/net2share/vaydns/issues/85)) ([ffbcde2](https://github.com/net2share/vaydns/commit/ffbcde2ff4bdec1a39f5c40be728bb4194e61412))
+
 ## [0.2.8](https://github.com/net2share/vaydns/compare/v0.2.7...v0.2.8) (2026-04-10)
 
 
