@@ -50,6 +50,8 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.release-please.outputs.tag_name }}
 
       - name: Setup Go
         uses: actions/setup-go@v5
@@ -111,7 +113,8 @@ jobs:
           TAG: ${{ needs.release-please.outputs.tag_name }}
           REPO: ${{ github.repository }}
         run: |
-          if [ "$(gh release view "$TAG" --repo "$REPO" --json isDraft --jq .isDraft)" = false ]; then
+          draft=$(gh release view "$TAG" --repo "$REPO" --json isDraft --jq .isDraft)
+          if [ "$draft" = false ]; then
             echo "$TAG is already published"
             exit 0
           fi
@@ -119,12 +122,14 @@ jobs:
           gh release edit "$TAG" --draft=false --repo "$REPO"
 
   docker-release:
-    needs: release-please
+    needs: [release-please, upload-assets]
     if: ${{ needs.release-please.outputs.release_created }}
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.release-please.outputs.tag_name }}
 
       - name: Log in to GHCR
         uses: docker/login-action@v3
