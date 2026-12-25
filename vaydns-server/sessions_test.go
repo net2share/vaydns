@@ -263,6 +263,9 @@ func TestHandshakeKeepsSession(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if len(srv.sessions.repeats(c.id, 1000)) == 0 {
+		t.Error("the answers to the handshake are not repeated")
+	}
 	time.Sleep(200 * time.Millisecond)
 	if err := echoes(old, 10*time.Second); err != nil {
 		t.Fatalf("the old session ended: %v", err)
@@ -408,7 +411,9 @@ func TestHandover(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, p := range []string{"p0", "p1", "p2", "p3", "p4"} {
-		table.keep([]byte(p), sessionAddr{id, 2})
+		b := []byte(p)
+		table.keep(b, sessionAddr{id, 2})
+		clear(b) // KCP uses its buffers again
 		table.keep([]byte("older"), sessionAddr{id, 1})
 	}
 	expect("handshake done", repeats(100), "p1 p2 p3 p4 | | ")
@@ -442,6 +447,9 @@ func TestHandover(t *testing.T) {
 	table.establish(first)
 	if got := table.repeats(id2, 100); len(got) != 1 || string(got[0]) != "2" {
 		t.Errorf("two new sessions: repeats %q", got)
+	}
+	if isClosed(second) {
+		t.Error("the older session's data closed the newer one")
 	}
 	third := newTestSession(t, sessionAddr{id2, 3})
 	table.add(third)
@@ -482,18 +490,32 @@ func TestHandover(t *testing.T) {
 	expect("too late", repeats(100), "| | ")
 }
 
+// A session that ends without any data does not count as used.
+func TestSessionConnFailedRead(t *testing.T) {
+	client, server := net.Pipe()
+	client.Close()
+	conn := &sessionConn{ReadWriteCloser: server, onRead: func() { t.Error("onRead after a failed read") }}
+	if _, err := conn.Read(make([]byte, 1)); err == nil {
+		t.Error("read from a closed pipe")
+	}
+}
+
 func TestQueueKCP(t *testing.T) {
 	ttConn := turbotunnel.NewQueuePacketConn(turbotunnel.DummyAddr{}, 0, 8, "")
 	defer ttConn.Close()
 	short, other := firstPacket(7)[:kcp.IKCP_OVERHEAD-1], firstPacket(7)
 	other[4], other[5] = 0xf1, 0x00 // kcp-go's error correction
-	for _, p := range [][]byte{short, other, firstPacket(7)} {
+	ack := firstPacket(8)[:kcp.IKCP_OVERHEAD]
+	ack[4] = kcp.IKCP_CMD_ACK
+	for _, p := range [][]byte{short, other, firstPacket(7), ack} {
 		queueKCP(ttConn, p, "ab")
 	}
-	if _, addr, err := ttConn.ReadFrom(make([]byte, 100)); err != nil || addr != net.Addr(sessionAddr{"ab", 7}) {
-		t.Errorf("got %v, %v", addr, err)
+	time.AfterFunc(time.Second, func() { ttConn.Close() })
+	for conv := range uint32(2) {
+		if _, addr, err := ttConn.ReadFrom(make([]byte, 100)); err != nil || addr != net.Addr(sessionAddr{"ab", 7 + conv}) {
+			t.Errorf("got %v, %v", addr, err)
+		}
 	}
-	time.AfterFunc(50*time.Millisecond, func() { ttConn.Close() })
 	if _, addr, err := ttConn.ReadFrom(make([]byte, 100)); err == nil {
 		t.Errorf("a packet that is not KCP was queued, from %v", addr)
 	}
