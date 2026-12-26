@@ -15,6 +15,7 @@ import (
 
 	"github.com/net2share/vaydns/client"
 	"github.com/net2share/vaydns/dns"
+	"github.com/net2share/vaydns/internal/process"
 	"github.com/net2share/vaydns/noise"
 	"github.com/net2share/vaydns/turbotunnel"
 	log "github.com/sirupsen/logrus"
@@ -189,7 +190,7 @@ Known TLS fingerprints for -utls are:
 	} else if pubkeyFilename != "" {
 		pubkey, err := readKeyFromFile(pubkeyFilename)
 		if err != nil {
-			fmt.Fprintf(os.Stderr, "cannot read pubkey from file: %v\n", err)
+			fmt.Fprintf(os.Stderr, "cannot read pubkey from file: %v%s\n", err, process.AccessHint(err))
 			os.Exit(1)
 		}
 		pubkeyHex = hex.EncodeToString(pubkey)
@@ -345,6 +346,9 @@ Known TLS fingerprints for -utls are:
 		fmt.Fprintf(os.Stderr, "invalid -queue-overflow: %v\n", err)
 		os.Exit(1)
 	}
+
+	process.ExitOnSignal()
+	process.RaiseNetBindService()
 
 	// Build resolver.
 	resolver, err := client.NewResolver(resolverType, resolverAddr)
