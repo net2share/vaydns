@@ -26,6 +26,10 @@ const (
 	// maxRepeats and repeatTime bound the packets that a handover repeats.
 	maxRepeats = 4
 	repeatTime = defaultHandshakeTimeout
+
+	// maxStall is for how many times maxSilence the packets of a session
+	// keep it although no data gets complete.
+	maxStall = 5
 )
 
 // errTooManyPending ends a session that made room for a newer one.
@@ -64,6 +68,14 @@ type sessionPacketConn struct {
 	sessions *sessionTable
 }
 
+func (c sessionPacketConn) ReadFrom(p []byte) (int, net.Addr, error) {
+	n, addr, err := c.QueuePacketConn.ReadFrom(p)
+	if a, ok := addr.(sessionAddr); ok {
+		c.sessions.seen(a)
+	}
+	return n, addr, err
+}
+
 func (c sessionPacketConn) WriteTo(p []byte, addr net.Addr) (int, error) {
 	if a, ok := addr.(sessionAddr); ok {
 		c.sessions.keep(p, a)
@@ -76,12 +88,24 @@ func (c sessionPacketConn) WriteTo(p []byte, addr net.Addr) (int, error) {
 // client's handshake message has checked out, then accepted until the client
 // has sent data, and established after that. Only then does it replace the one
 // its ClientID had before.
+//
+// An established session ends when smux has waited for data for maxSilence while
+// no packet of the session arrived, or for maxStall times as long in any case. An
+// accepted one ends when it has not been established after maxSilence.
 type sessionTable struct {
+	maxSilence  time.Duration
 	mu          sync.Mutex
 	pending     []*kcp.UDPSession // oldest first
 	accepted    []*kcp.UDPSession // oldest first
 	established map[turbotunnel.ClientID]*kcp.UDPSession
 	handovers   map[turbotunnel.ClientID]*handover
+	timers      map[*kcp.UDPSession]*readTimer // of accepted and established ones
+}
+
+// readTimer closes a session whose data does not arrive.
+type readTimer struct {
+	*time.Timer
+	since time.Time // when smux began to wait
 }
 
 // handover is under way while a ClientID has an accepted session and an older
@@ -96,10 +120,14 @@ type handover struct {
 	skip    bool // leave the next response to the older session
 }
 
-func newSessionTable() *sessionTable {
+func newSessionTable(idleTimeout time.Duration) *sessionTable {
 	return &sessionTable{
+		// Clients give up a session after one to two idle timeouts. They
+		// cannot tell when the server has, so it must not do so earlier.
+		maxSilence:  2 * idleTimeout,
 		established: make(map[turbotunnel.ClientID]*kcp.UDPSession),
 		handovers:   make(map[turbotunnel.ClientID]*handover),
+		timers:      make(map[*kcp.UDPSession]*readTimer),
 	}
 }
 
@@ -156,6 +184,7 @@ func (t *sessionTable) accept(conn *kcp.UDPSession) error {
 		t.handovers[addr.clientID] = &handover{conn: conn, addr: addr, until: time.Now().Add(repeatTime)}
 	}
 	oldest := push(&t.accepted, conn, maxAcceptedSessions)
+	t.timers[conn] = &readTimer{time.AfterFunc(t.maxSilence, func() { conn.Close() }), time.Now()}
 	t.mu.Unlock()
 	if oldest != nil {
 		oldest.Close()
@@ -191,12 +220,46 @@ func (t *sessionTable) establish(conn *kcp.UDPSession) {
 	}
 }
 
+// wait records that smux begins to wait for data of a session, or stops to. It
+// does not read when streams do not take their data. Then the client may have
+// nothing to send for a long time.
+func (t *sessionTable) wait(conn *kcp.UDPSession, waiting bool) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if timer := t.timers[conn]; timer != nil {
+		timer.Stop()
+		if waiting {
+			timer.since = time.Now()
+			timer.Reset(t.maxSilence)
+		}
+	}
+}
+
+// seen records that a packet of a session has arrived. It may complete no data
+// yet: on a slow or lossy path, that can take long. But only data is proof that
+// the client is there, so packets count only for some time.
+func (t *sessionTable) seen(addr sessionAddr) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if conn := t.established[addr.clientID]; conn != nil && conn.RemoteAddr() == net.Addr(addr) {
+		timer := t.timers[conn]
+		left := maxStall*t.maxSilence - time.Since(timer.since)
+		if left > 0 && timer.Stop() { // smux is waiting
+			timer.Reset(min(t.maxSilence, left))
+		}
+	}
+}
+
 // remove forgets a session that ended. It reports whether the table still had
 // it, rather than having closed it for a newer one.
 func (t *sessionTable) remove(conn *kcp.UDPSession) bool {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	known := take(&t.pending, conn) || take(&t.accepted, conn)
+	if timer := t.timers[conn]; timer != nil {
+		timer.Stop()
+		delete(t.timers, conn)
+	}
 	if addr, ok := conn.RemoteAddr().(sessionAddr); ok {
 		if t.established[addr.clientID] == conn {
 			delete(t.established, addr.clientID)
@@ -254,30 +317,38 @@ func (t *sessionTable) repeats(clientID turbotunnel.ClientID, limit int) [][]byt
 	return slices.Clone(h.packets[first:])
 }
 
-// sessionConn calls onWrite before the first write and onRead after the first
-// read.
+// sessionConn calls onWrite before the first write.
 type sessionConn struct {
 	io.ReadWriteCloser
-	readOnce, writeOnce sync.Once
-	onRead              func()
-	onWrite             func() error
-	writeErr            error
-}
-
-func (c *sessionConn) Read(p []byte) (int, error) {
-	n, err := c.ReadWriteCloser.Read(p)
-	if n > 0 && c.onRead != nil {
-		c.readOnce.Do(c.onRead)
-	}
-	return n, err
+	writeOnce sync.Once
+	onWrite   func() error
+	writeErr  error
 }
 
 func (c *sessionConn) Write(p []byte) (int, error) {
-	if c.onWrite != nil {
-		c.writeOnce.Do(func() { c.writeErr = c.onWrite() })
-		if c.writeErr != nil {
-			return 0, c.writeErr
-		}
+	c.writeOnce.Do(func() { c.writeErr = c.onWrite() })
+	if c.writeErr != nil {
+		return 0, c.writeErr
 	}
 	return c.ReadWriteCloser.Write(p)
+}
+
+// smuxConn is the Noise channel of a session, for smux.
+type smuxConn struct {
+	io.ReadWriteCloser
+	conn      *kcp.UDPSession
+	sessions  *sessionTable
+	establish sync.Once
+}
+
+func (c *smuxConn) Read(p []byte) (int, error) {
+	c.sessions.wait(c.conn, true)
+	defer c.sessions.wait(c.conn, false)
+	n, err := c.ReadWriteCloser.Read(p)
+	if n > 0 {
+		// The first data is proof that the client is there: only it can
+		// encrypt for this session.
+		c.establish.Do(func() { c.sessions.establish(c.conn) })
+	}
+	return n, err
 }

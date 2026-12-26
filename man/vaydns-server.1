@@ -127,7 +127,8 @@ Values above 4096 count as 4096, the largest response that clients accept.
 
 .It Fl idle-timeout Ar DURATION
 Session idle timeout.
-Sessions with no data within this period are torn down.
+A session ends after twice this time without any packet from the client,
+or after ten times this time if packets arrive but complete no data.
 Should match the client's
 .Fl idle-timeout .
 Default:

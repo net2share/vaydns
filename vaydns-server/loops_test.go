@@ -87,7 +87,7 @@ func TestSendLoopRepeats(t *testing.T) {
 	server, client := udpPair(t)
 	ttConn := turbotunnel.NewQueuePacketConn(turbotunnel.DummyAddr{}, 0, 64, "")
 	defer ttConn.Close()
-	sessions := newSessionTable()
+	sessions := newSessionTable(time.Minute)
 	repeated := bytes.Repeat([]byte{'r'}, 90)
 	sessions.handovers[id] = &handover{packets: [][]byte{repeated, repeated}, until: time.Now().Add(time.Minute)}
 	ch := make(chan *record, 8)
