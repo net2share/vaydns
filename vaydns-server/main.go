@@ -794,6 +794,29 @@ func NewAddrKey(addr *net.UDPAddr) UDPAddrKey {
 	return key
 }
 
+// isListenAddr returns whether packets sent to addr come to the server itself,
+// which listens on listen. local are the addresses of this machine. As a
+// -fallback, such an address would make each packet go around forever.
+func isListenAddr(addr, listen *net.UDPAddr, local []net.Addr) bool {
+	if addr.Port != listen.Port {
+		return false
+	}
+	if !listen.IP.IsUnspecified() {
+		if addr.IP == nil || addr.IP.IsUnspecified() {
+			return listen.IP.Equal(net.IPv6loopback) // the system sends such packets to ::1
+		}
+		return addr.IP.Equal(listen.IP)
+	}
+	// The server listens on all addresses, IPv4 and IPv6.
+	if addr.IP == nil || addr.IP.IsUnspecified() || addr.IP.IsLoopback() {
+		return true
+	}
+	return slices.ContainsFunc(local, func(a net.Addr) bool {
+		ipNet, ok := a.(*net.IPNet)
+		return ok && ipNet.IP.Equal(addr.IP)
+	})
+}
+
 // FallbackManager handles forwarding of non-DNS UDP packets using a TTL cache
 // to manage client sessions.
 type FallbackManager struct {
@@ -1660,6 +1683,12 @@ Example:
 			fallbackAddr, err = net.ResolveUDPAddr("udp", fallbackAddrString)
 			if err != nil {
 				fmt.Fprintf(os.Stderr, "cannot resolve fallback address %+q: %v\n", fallbackAddrString, err)
+				os.Exit(1)
+			}
+			// Without the addresses, the check is only less complete.
+			local, _ := net.InterfaceAddrs()
+			if isListenAddr(fallbackAddr, dnsConn.LocalAddr().(*net.UDPAddr), local) {
+				fmt.Fprintf(os.Stderr, "-fallback %+q is an address that the server itself listens on\n", fallbackAddrString)
 				os.Exit(1)
 			}
 		}
