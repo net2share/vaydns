@@ -130,6 +130,7 @@ r.RoundTripper = customTransport                // custom HTTP transport for DoH
 r.DialerControl = controlFunc                   // socket options callback for UDP (SO_MARK, SO_BINDTODEVICE, etc.)
 r.UDPWorkers = 200                              // concurrent UDP workers
 r.UDPSharedSocket = true                        // single socket mode
+r.UDPQueriesPerSocket = 10                      // queries from one socket and source port (0 = 1, -1 = keep the socket)
 r.UDPTimeout = 500 * time.Millisecond           // per-query timeout
 r.UDPAcceptErrors = true                        // accept the first response, also an error or an empty one (disables forged filtering)
 
@@ -158,6 +159,8 @@ t.QueueOverflowMode = turbotunnel.QueueOverflowDrop    // "drop" or "block"
 ```
 
 `DialerControl` is only for UDP: DoT and DoH do not call it. By default, it is called for every query, because each has a new socket. With `UDPSharedSocket`, it is called when the client connects or reconnects, and when sending fails, for example after a change of the network, up to once a second. Calls can overlap, so it has to be safe for parallel use.
+
+By default each UDP query is sent from a new socket. With `UDPQueriesPerSocket = 10`, a worker keeps its socket for ten queries: fewer connections for home routers and old devices to remember (keep it small: on some networks a flow to a resolver goes silent after about 15 queries). With `-1` each worker keeps its socket until the socket fails, for a resolver on the same computer such as a pool on `127.0.0.1`. Use it only there: a worker then does not pause after a query without answer, so when a public resolver stops answering, the client goes on with about 200 queries per second (100 workers, 500 ms). `UDPSharedSocket` is something else: a single socket for everything. Fewer source ports make forged answers easier and the traffic easier to recognise and to block. `DialerControl` is called once for each socket.
 
 For DoH over HTTP/2, the client opens up to 4 connections when it is busy, because some resolvers limit the rate of each. Each one has an HTTP transport of its own, and a new one after a reconnect or when it gets no answer any more. Without `UTLSClientHelloID`, that is a copy of `http.DefaultTransport`, if this is an `*http.Transport`. Protocols that were added with `RegisterProtocol` and settings that were made through `http2.ConfigureTransports` are not copied; use the `HTTP2` field of `http.Transport` for the latter. Set `RoundTripper` to use a single transport of your own.
 

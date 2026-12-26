@@ -20,7 +20,9 @@ import (
 // UDPPacketConn implements net.PacketConn using per-query UDP sockets. Each
 // outgoing DNS query is sent from a fresh socket with a random source port,
 // making the tunnel harder to fingerprint and more resilient to censorship
-// injection attacks that target a single source port.
+// injection attacks that target a single source port. With
+// Resolver.UDPQueriesPerSocket, a worker sends several queries from one socket
+// instead, see udp_kept.go.
 //
 // A pool of worker goroutines dequeues packets from the embedded
 // QueuePacketConn, sends each as a DNS query on a new socket, and reads the
@@ -39,9 +41,11 @@ type UDPPacketConn struct {
 	forgedStats     *ForgedStats
 	numWorkers      int
 	isAnswer        func(*dns.Message) bool // for responses without an error, nil means all; set before the first WriteTo
-	sockets         atomic.Int32            // in use by the workers
+	perSocket       int                     // queries from one socket, set before the first WriteTo
+	sockets         atomic.Int32            // that the workers have open
 	late            chan net.PacketConn     // left to recvLate, the oldest first
-	closing         sync.Mutex              // held by closeLate
+	closing         sync.Mutex              // held by closeLate, and protects idle
+	idle            map[*keptSocket]bool    // of workers that have nothing to send
 	warning         sync.Mutex              // protects lastWarning
 	lastWarning     time.Time               // about a network error
 	*turbotunnel.QueuePacketConn
@@ -63,6 +67,7 @@ func NewUDPPacketConn(remoteAddr net.Addr, dialerControl func(network, address s
 		ignoreErrors:    ignoreErrors,
 		forgedStats:     stats,
 		numWorkers:      numWorkers,
+		idle:            make(map[*keptSocket]bool),
 		late:            make(chan net.PacketConn, 2*max(numWorkers, 0)),
 		QueuePacketConn: turbotunnel.NewQueuePacketConn(remoteAddr, 0, queueSize, overflowMode),
 	}
@@ -76,7 +81,8 @@ func NewUDPPacketConn(remoteAddr net.Addr, dialerControl func(network, address s
 // outgoing queue, sends it on a fresh UDP socket, reads the response, and
 // queues valid responses for the upper layer. On consecutive failures, it backs
 // off exponentially to avoid CPU spinning when queries cannot be sent, and to
-// send less when the resolver drops queries because there are too many.
+// send less when the resolver drops queries because there are too many (not if
+// perSocket is keepSocket).
 func (c *UDPPacketConn) sendLoop() {
 	const (
 		initBackoff = 100 * time.Millisecond
@@ -87,6 +93,12 @@ func (c *UDPPacketConn) sendLoop() {
 	closed := c.Closed()
 	answered := new(atomic.Bool) // whether the latest query was, maybe late
 	inTime := false              // whether it was within the timeout
+	var kept *keptSocket         // unless perSocket is 1
+	defer func() {
+		if kept != nil && c.takeKept(kept) {
+			c.closeKept(kept)
+		}
+	}()
 
 	for {
 		var p []byte
@@ -97,10 +109,17 @@ func (c *UDPPacketConn) sendLoop() {
 		}
 		previous, previousInTime := answered, inTime
 		answered = new(atomic.Bool)
-		err := c.sendRecv(p, answered)
+		var err error
+		if c.perSocket > 1 || c.perSocket == keepSocket {
+			err = c.sendKept(&kept, p, answered)
+		} else {
+			err = c.sendRecv(p, answered)
+		}
 		inTime = answered.Load()
-		// If the previous answer was late, this one may be, too.
-		if err != nil || !inTime && (previousInTime || !previous.Load()) {
+		// If the previous answer was late, this one may be, too. With a socket
+		// that is kept for a local resolver, only an error is a reason to pause:
+		// such a resolver may drop queries without being overloaded.
+		if err != nil || c.perSocket != keepSocket && !inTime && (previousInTime || !previous.Load()) {
 			timer := time.NewTimer(backoff)
 			select {
 			case <-closed:
@@ -133,16 +152,8 @@ func (c *UDPPacketConn) warn(err error) {
 // response. When the timeout expires, it leaves the socket to recvLate. Returns
 // an error if the query could not be sent or the socket failed.
 func (c *UDPPacketConn) sendRecv(p []byte, answered *atomic.Bool) error {
-	lc := net.ListenConfig{
-		Control: c.dialerControl,
-	}
-	conn, err := lc.ListenPacket(context.Background(), "udp", "")
-	if err != nil { // there may be too many open files
-		c.closeLate()
-		conn, err = lc.ListenPacket(context.Background(), "udp", "")
-	}
+	conn, err := c.listen()
 	if err != nil {
-		c.warn(err)
 		return err
 	}
 	c.sockets.Add(1)
@@ -164,6 +175,22 @@ func (c *UDPPacketConn) sendRecv(p []byte, answered *atomic.Bool) error {
 	return err
 }
 
+// listen opens a socket for queries.
+func (c *UDPPacketConn) listen() (net.PacketConn, error) {
+	lc := net.ListenConfig{
+		Control: c.dialerControl,
+	}
+	conn, err := lc.ListenPacket(context.Background(), "udp", "")
+	if err != nil { // there may be too many open files
+		c.closeLate()
+		conn, err = lc.ListenPacket(context.Background(), "udp", "")
+	}
+	if err != nil {
+		c.warn(err)
+	}
+	return conn, err
+}
+
 // recvLate waits in the background for a response that did not arrive in time. If
 // too many sockets are waiting, the oldest one makes room.
 func (c *UDPPacketConn) recvLate(conn net.PacketConn, answered *atomic.Bool) {
@@ -171,6 +198,11 @@ func (c *UDPPacketConn) recvLate(conn net.PacketConn, answered *atomic.Bool) {
 		c.recv(conn, lateAnswerTime-c.responseTimeout, answered)
 		conn.Close()
 	}()
+	c.addLate(conn)
+}
+
+// addLate adds a socket that waits for late answers to the limited number of them.
+func (c *UDPPacketConn) addLate(conn net.PacketConn) {
 	for {
 		select {
 		case c.late <- conn:
@@ -190,10 +222,15 @@ func (c *UDPPacketConn) recvLate(conn net.PacketConn, answered *atomic.Bool) {
 	}
 }
 
-// closeLate closes the sockets of recvLate.
+// closeLate closes the sockets that only wait for a late answer, and those that idle
+// workers keep.
 func (c *UDPPacketConn) closeLate() {
 	c.closing.Lock() // when it returns, the ones of a parallel call are closed too
 	defer c.closing.Unlock()
+	for s := range c.idle {
+		delete(c.idle, s)
+		c.closeKept(s)
+	}
 	for {
 		select {
 		case conn := <-c.late:
@@ -204,7 +241,8 @@ func (c *UDPPacketConn) closeLate() {
 	}
 }
 
-// Close stops the workers and closes the sockets that wait for a late answer.
+// Close stops the workers and closes the sockets that wait for a late answer, and
+// those of idle workers.
 func (c *UDPPacketConn) Close() error {
 	err := c.QueuePacketConn.Close()
 	c.closeLate()

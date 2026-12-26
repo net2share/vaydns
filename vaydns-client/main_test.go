@@ -63,6 +63,12 @@ func TestStart(t *testing.T) {
 		{"-dnstt-compat -keepalive 2m", "-keepalive (2m0s) must be less than -idle-timeout (2m0s)"},
 		{"-dnstt-compat -idle-timeout 10s", "-keepalive (10s) must be less than -idle-timeout (10s)"},
 		{"-utls 0*Firefox", "parsing -utls: all weights are zero"},
+		{"-udp-queries-per-socket 0", "-udp-queries-per-socket (0) must be at least 1, or -1"},
+		{"-udp-queries-per-socket -2", "-udp-queries-per-socket (-2) must be at least 1, or -1"},
+		{"-udp-queries-per-socket -1", starts},
+		{"-udp-queries-per-socket 10", starts},
+		{"-udp-shared-socket -udp-queries-per-socket 10", "-udp-queries-per-socket has no effect"},
+		{"-udp-shared-socket -udp-queries-per-socket -1", "-udp-queries-per-socket has no effect"},
 	} {
 		t.Run(test.args, func(t *testing.T) {
 			var output strings.Builder
@@ -151,4 +157,31 @@ func TestAnotherFingerprint(t *testing.T) {
 		}
 	}
 	t.Error("the client has not tried another one")
+}
+
+// By default every query has a source port of its own.
+func TestQueriesPerSocket(t *testing.T) {
+	for args, ports := range map[string]int{"": 3, "-udp-queries-per-socket 100": 1, "-udp-queries-per-socket -1": 1} {
+		t.Run(args, func(t *testing.T) {
+			resolver, err := net.ListenPacket("udp", "127.0.0.1:0")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer resolver.Close()
+			startClient(t, resolver.LocalAddr().String(), append([]string{"-udp-workers", "1"}, strings.Fields(args)...)...)
+			resolver.SetReadDeadline(time.Now().Add(20 * time.Second))
+			seen := map[string]bool{}
+			for range 3 {
+				var buf [4096]byte
+				_, addr, err := resolver.ReadFrom(buf[:])
+				if err != nil {
+					t.Fatal(err)
+				}
+				seen[addr.String()] = true
+			}
+			if len(seen) != ports {
+				t.Errorf("three queries came from %d ports, expected %d", len(seen), ports)
+			}
+		})
+	}
 }

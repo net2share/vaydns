@@ -225,9 +225,23 @@ These flags only apply when using `-udp`. By default, each query is sent from a 
 | Flag                 | Description                                                                                                                                                | Default |
 | -------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------- | ------- |
 | `-udp-workers N`     | Concurrent UDP worker goroutines                                                                                                                           | `100`   |
+| `-udp-queries-per-socket N` | Queries that a worker sends from one socket, and so from one source port, before it opens a new one. See below. | `1`     |
 | `-udp-timeout D`     | Per-query response timeout — the total time a worker waits for an answer of the tunnel server. Forged responses (errors, and answers without a record that the client can decode) are discarded but the deadline is not extended — if no valid response arrives within this window, the worker goes on with the next query. A response that arrives within 5 s of the query can still be used. | `500ms` |
 | `-udp-shared-socket` | Use a single shared UDP socket instead of per-query sockets. By default, each query is sent from a new socket with a random ephemeral source port, making the tunnel harder to fingerprint or block by port. With this flag, all queries share one socket and source port until the client reconnects — blocking that port interrupts the tunnel. | `false` |
-| `-udp-accept-errors` | In per-query mode, accept the first DNS response, also an error or an empty one, instead of waiting for an answer of the tunnel server. This disables forged response filtering — the worker stops waiting after the first forged response, so the real response is likely lost. Only useful for debugging; not recommended in production. Ignored when `-udp-shared-socket` is set. | `false` |
+| `-udp-accept-errors` | In per-query mode, accept the first DNS response, also an error or an empty one, instead of waiting for an answer of the tunnel server. This disables forged response filtering — the worker stops waiting after the first forged response, so the real response is likely lost, unless the worker keeps its socket (see `-udp-queries-per-socket`). Only useful for debugging; not recommended in production. Ignored when `-udp-shared-socket` is set. | `false` |
+
+The client can use its sockets, and so its source ports, in four ways:
+
+| Sockets | Flags | For |
+| ------- | ----- | --- |
+| A new one for each query | none (default) | the source port changes all the time |
+| A new one after 10 queries | `-udp-queries-per-socket 10` | home routers and old devices with a small connection table |
+| One for each worker | `-udp-queries-per-socket -1` | only a resolver on this computer, for example a pool of resolvers on `127.0.0.1` |
+| A single one for everything | `-udp-shared-socket` | one source port for the whole client |
+
+A new socket for each query makes every query an entry in the connection table of a router, and costs CPU. With `10`, keep the number that small: on some networks a UDP flow to a resolver goes silent after about 15 queries, while a new source port is answered at once. Use `-1` only for a resolver on this computer, where changing ports buys nothing and only costs CPU. A worker then does not pause after a query without answer, so when a public resolver stops answering, the client goes on with about 200 queries per second (100 workers, 500 ms).
+
+The fewer source ports the client uses, the easier it is to forge answers to it, and the easier its traffic is to recognise and to block. With a number above 1, a worker takes a new socket early if 6 queries in a row get no answer, because the port may be blocked. With a number above 1 or `-1`, it takes a new one after a socket error.
 
 #### Queue and KCP tuning
 

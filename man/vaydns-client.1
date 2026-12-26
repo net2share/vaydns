@@ -221,6 +221,43 @@ without
 Default:
 .Cm 100 .
 
+.It Fl udp-queries-per-socket Ar N
+Number of queries that a UDP worker sends from one socket,
+and so from one source port,
+before it opens a new one.
+A small number such as
+.Cm 10
+helps home routers and old devices with a small connection table.
+Keep it that small:
+on some networks a UDP flow to a resolver goes silent after about 15 queries,
+while a new source port is answered at once.
+.Cm -1
+keeps one socket per worker for the whole run,
+for a resolver on the same computer such as a pool of resolvers on 127.0.0.1.
+Use it only there:
+a worker then does not pause after a query without answer,
+so when a public resolver stops answering,
+the client goes on with about 200 queries per second
+(100 workers, 500 ms).
+For a single socket for everything, see
+.Fl udp-shared-socket .
+The fewer source ports are used,
+the easier it is to forge answers to the client,
+and the easier its traffic is to recognise and to block.
+With a number above 1, a worker takes a new socket early
+if 6 queries in a row get no answer.
+It also takes a new one after a socket error,
+with
+.Cm -1
+too.
+Only applies when using
+.Fl udp
+without
+.Fl udp-shared-socket .
+Default:
+.Cm 1 ,
+a new socket for each query.
+
 .It Fl udp-timeout Ar DURATION
 Per-query UDP response timeout.
 Then the worker goes on with the next query.
@@ -237,6 +274,7 @@ Use a single shared UDP socket instead of per-query sockets.
 Disables the randomized source port behavior.
 When set,
 .Fl udp-workers ,
+.Fl udp-queries-per-socket ,
 .Fl udp-timeout ,
 and
 .Fl udp-accept-errors
