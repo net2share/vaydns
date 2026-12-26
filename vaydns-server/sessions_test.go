@@ -11,10 +11,10 @@ import (
 
 	log "github.com/sirupsen/logrus"
 
+	"github.com/net2share/vaydns/internal/smux"
 	"github.com/net2share/vaydns/noise"
 	"github.com/net2share/vaydns/turbotunnel"
 	"github.com/xtaci/kcp-go/v5"
-	"github.com/xtaci/smux"
 )
 
 const testMTU = 200
