@@ -324,7 +324,7 @@ func TestDoHAnotherFingerprint(t *testing.T) {
 				t.Errorf("the client uses %s", f)
 			}
 			// All other connections have the same, also after a reconnect.
-			tunnel.closeTransportLayers()
+			tunnel.transport.close()
 			conn = connect(t, tunnel)
 			openAll(t, conn)
 			for _, hello := range hellos()[n:] {

@@ -1,6 +1,7 @@
 package client
 
 import (
+	"context"
 	"encoding/binary"
 	"io"
 	"net"
@@ -19,7 +20,7 @@ func TestSmuxFrameSize(t *testing.T) {
 	for name, open := range map[string]func(*Tunnel) error{
 		"ListenAndServe": func(tunnel *Tunnel) (err error) {
 			tunnel.applyDefaults()
-			tunnel.kcpConn, tunnel.smuxSession, err = tunnel.createSession(1000)
+			tunnel.kcpConn, tunnel.smuxSession, err = tunnel.createSession(context.Background(), &tunnel.transport, 1000)
 			return err
 		},
 		"step by step": func(tunnel *Tunnel) error {
@@ -89,7 +90,7 @@ func TestSmuxFrameSize(t *testing.T) {
 				largest <- size
 			}()
 
-			tunnel := &Tunnel{remoteAddr: addr, dnsPacketConn: &DNSPacketConn{QueuePacketConn: client}}
+			tunnel := &Tunnel{transport: transport{remoteAddr: addr, dnsPacketConn: &DNSPacketConn{QueuePacketConn: client}}}
 			tunnel.TunnelServer.decodedNoisePubKey = noise.PubkeyFromPrivkey(privkey)
 			defer tunnel.Close()
 			if err := open(tunnel); err != nil {

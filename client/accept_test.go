@@ -22,13 +22,13 @@ func TestReservedFiles(t *testing.T) {
 	} {
 		c := &UDPPacketConn{numWorkers: test.workers}
 		c.sockets.Store(int32(test.sockets))
-		tunnel := &Tunnel{resolverConn: c}
-		if n := tunnel.reservedFiles(test.locals); n != test.expected {
+		tr := &transport{resolverConn: c}
+		if n := tr.reservedFiles(test.locals); n != test.expected {
 			t.Errorf("%+v: got %d", test, n)
 		}
 	}
-	tunnel := &Tunnel{resolverConn: &TLSPacketConn{}}
-	if n := tunnel.reservedFiles(1000); n != 16 {
+	tr := &transport{resolverConn: &TLSPacketConn{}}
+	if n := tr.reservedFiles(1000); n != 16 {
 		t.Errorf("with a DoT connection: got %d, expected 16", n)
 	}
 }

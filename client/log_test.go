@@ -3,7 +3,6 @@ package client
 import (
 	"errors"
 	"net"
-	"runtime"
 	"strings"
 	"sync/atomic"
 	"syscall"
@@ -39,23 +38,18 @@ func TestLogWithoutServer(t *testing.T) {
 	}
 	tunnel.HandshakeTimeout = 20 * time.Millisecond
 	tunnel.ReconnectMinDelay = 10 * time.Millisecond
-	done := make(chan struct{})
 	failures := 0
 	hook := logtest.NewGlobal()
-	log.AddHook(hookFunc(func(message string) { // called by ListenAndServe
+	log.AddHook(hookFunc(func(message string) {
 		if strings.Contains(message, "session creation failed") {
 			if failures++; failures == 4 {
-				close(done)
-				runtime.Goexit() // it cannot be stopped in another way
+				go tunnel.Close()
 			}
 		}
 	}))
-	go tunnel.ListenAndServe("127.0.0.1:0")
-	select {
-	case <-done:
-	case <-time.After(20 * time.Second):
-		t.Fatal("no session attempts")
-	}
+	done := make(chan error, 1)
+	go func() { done <- tunnel.ListenAndServe("127.0.0.1:0") }()
+	mustEndWith(t, done, net.ErrClosed)
 	// Nor is one ready for a program that takes the steps itself.
 	steps, err := NewTunnel(resolver, server)
 	if err != nil {
@@ -66,9 +60,8 @@ func TestLogWithoutServer(t *testing.T) {
 		t.Fatal(err)
 	}
 	for text, want := range map[string]int{
-		"session creation failed": 4,
-		"ready":                   0,
-		"check that":              1,
+		"ready":      0,
+		"check that": 1,
 	} {
 		if n := logLines(hook, text); n != want {
 			t.Errorf("%d messages with %q, expected %d", n, text, want)

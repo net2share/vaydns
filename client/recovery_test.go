@@ -1,13 +1,13 @@
 package client
 
 import (
+	"context"
 	"errors"
 	"io"
 	"math"
 	"net"
 	"net/http"
 	"os"
-	"runtime"
 	"strings"
 	"sync/atomic"
 	"syscall"
@@ -219,14 +219,17 @@ type hookFunc func(message string)
 func (hookFunc) Levels() []log.Level           { return log.AllLevels }
 func (f hookFunc) Fire(entry *log.Entry) error { f(entry.Message); return nil }
 
-// checkRetries runs ListenAndServe until it has logged failure 7 times, checks how
-// long it waited after each of them, and returns the transports that it used. It
-// calls each at every failure, with a number from 0 to 6.
-func checkRetries(t *testing.T, tunnel *Tunnel, failure string, each func(int)) []net.PacketConn {
+// checkRetries runs connect until it has logged failure 7 times, checks how long
+// it waited after each of them, and returns the transports that it used. It calls
+// each at every failure, with a number from 0 to 6 and the transport.
+func checkRetries(t *testing.T, tunnel *Tunnel, failure string, each func(int, *transport)) []net.PacketConn {
 	t.Helper()
 	tunnel.HandshakeTimeout = 20 * time.Millisecond
 	tunnel.ReconnectMinDelay = 10 * time.Millisecond
 	tunnel.ReconnectMaxDelay = 70 * time.Millisecond
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	var tr transport
 	var transports []net.PacketConn
 	var messages []string
 	var times []time.Time
@@ -236,18 +239,21 @@ func checkRetries(t *testing.T, tunnel *Tunnel, failure string, each func(int)) 
 		if !strings.Contains(message, failure) {
 			return
 		}
-		transports = append(transports, tunnel.resolverConn)
+		transports = append(transports, tr.resolverConn)
 		messages = append(messages, message)
 		times = append(times, time.Now())
-		each(len(times) - 1)
+		each(len(times)-1, &tr)
 		if len(times) == 7 {
-			runtime.Goexit() // ListenAndServe cannot be stopped in another way
+			cancel()
 		}
 	}))
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		tunnel.ListenAndServe("127.0.0.1:0")
+		defer tr.close()
+		if _, _, err := tunnel.connect(ctx, &tr, 100, false); err != context.Canceled {
+			t.Errorf("connect returned %v", err)
+		}
 	}()
 	select {
 	case <-done:
@@ -278,7 +284,7 @@ func TestNewTransportWhenSessionsFail(t *testing.T) {
 	}
 	defer silent.Close()
 	tunnel := sharedSocketTunnel(t, silent.LocalAddr(), nil)
-	transports := checkRetries(t, tunnel, "session creation failed", func(int) {})
+	transports := checkRetries(t, tunnel, "session creation failed", func(int, *transport) {})
 	// The second attempt can use a connection that the first one has opened.
 	for i := 1; i < len(transports); i++ {
 		if isNew := transports[i] != transports[i-1]; isNew != (i%2 == 0) {
@@ -300,12 +306,12 @@ func TestSameTransportWhileDoHResolverRefuses(t *testing.T) {
 		w.WriteHeader(http.StatusTooManyRequests)
 	})
 	tunnel := dohTunnel(t, srv.URL, nil)
-	transports := checkRetries(t, tunnel, "session creation failed", func(i int) {
-		for i < 5 && !tunnel.resolverPaused() {
+	transports := checkRetries(t, tunnel, "session creation failed", func(i int, tr *transport) {
+		for i < 5 && !tr.resolverPaused() {
 			time.Sleep(time.Millisecond)
 		}
 		if i == 4 { // the pause ends
-			conn := tunnel.resolverConn.(*HTTPPacketConn)
+			conn := tr.resolverConn.(*HTTPPacketConn)
 			conn.notBeforeLock.Lock()
 			conn.notBefore = time.Now()
 			conn.notBeforeLock.Unlock()
@@ -323,7 +329,7 @@ func TestRetryNewTransport(t *testing.T) {
 	tunnel := sharedSocketTunnel(t, addr, func(string, string, syscall.RawConn) error {
 		return errors.New("no device")
 	})
-	checkRetries(t, tunnel, "transport rebuild failed", func(int) {})
+	checkRetries(t, tunnel, "transport rebuild failed", func(int, *transport) {})
 }
 
 // sharedSocketTunnel returns a Tunnel that uses the UDP resolver at addr with a
