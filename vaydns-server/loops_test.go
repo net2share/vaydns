@@ -62,7 +62,7 @@ func TestRecvLoopTellsSessionsApart(t *testing.T) {
 	ttConn := turbotunnel.NewQueuePacketConn(turbotunnel.DummyAddr{}, 0, 8, "")
 	defer ttConn.Close()
 	ch := make(chan *record, 8)
-	go recvLoop(testDomain, server, ttConn, ch, nil, &ServerStats{}, turbotunnel.WireConfig{ClientIDSize: 2})
+	go recvLoop(testDomain, server, ttConn, newRecentAnswers(), newClientPaths(nil), ch, nil, &ServerStats{}, turbotunnel.WireConfig{ClientIDSize: 2})
 	for _, conv := range []uint32{7, 8} {
 		packet := firstPacket(conv)
 		if _, err := client.Write(testQuery(t, append([]byte{'a', 'b', byte(len(packet))}, packet...))); err != nil {
@@ -92,7 +92,7 @@ func TestSendLoopRepeats(t *testing.T) {
 	sessions.handovers[id] = &handover{packets: [][]byte{repeated, repeated}, until: time.Now().Add(time.Minute)}
 	ch := make(chan *record, 8)
 	defer close(ch)
-	go sendLoop(server, ttConn, sessions, ch, computeMaxEncodedPayload(maxUDPPayload, dns.EncodeRDataTXT), testDomain)
+	go sendLoop(server, newClientPaths(nil), ttConn, sessions, ch, computeMaxEncodedPayload(maxUDPPayload, dns.EncodeRDataTXT), testDomain)
 
 	// ask returns the packets of one response, and how long it took.
 	ask := func() (packets []string, took time.Duration) {
@@ -103,7 +103,7 @@ func TestSendLoopRepeats(t *testing.T) {
 		}
 		resp, _ := responseFor(&query, testDomain)
 		start := time.Now()
-		ch <- &record{resp, client.LocalAddr(), id, &answer{}}
+		ch <- &record{Resp: resp, Addr: client.LocalAddr(), ClientID: id, Answer: &answer{}, Size: maxUDPPayload}
 		buf := make([]byte, 4096)
 		client.SetReadDeadline(time.Now().Add(20 * time.Second))
 		n, err := client.Read(buf)

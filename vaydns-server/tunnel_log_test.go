@@ -33,7 +33,7 @@ func TestClientLog(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer dnsConn.Close()
-	go run(privkey, domain, "127.0.0.1:9", dnsConn, nil, defaultIdleTimeout, defaultKeepAlive,
+	go run(privkey, domain, "127.0.0.1:9", dnsConn, nil, nil, defaultIdleTimeout, defaultKeepAlive,
 		100, 100, turbotunnel.QueueOverflowDrop, turbotunnel.WireConfig{ClientIDSize: 2})
 
 	resolver, err := client.NewResolver(client.ResolverTypeUDP, dnsConn.LocalAddr().String())
