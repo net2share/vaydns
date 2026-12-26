@@ -48,6 +48,14 @@ func TestOldServer(t *testing.T) {
 		log.SetOutput(&out)
 		(&DNSPacketConn{rrType: test.rrType}).recvLoop(&responses{list: [][]byte{msg, msg}}, nil)
 		log.SetOutput(old)
+		// Over UDP, the client must not take them for forged ones before that.
+		resp, err := dns.MessageFromWireFormat(msg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if test.warnings > 0 && !isAnswer(&resp, nil, test.rrType) {
+			t.Errorf("type %d, %v: counts as forged", test.rrType, test.data)
+		}
 		if n := strings.Count(out.String(), "server is too old"); n != test.warnings {
 			t.Errorf("type %d, %v: %d warnings, expected %d", test.rrType, test.data, n, test.warnings)
 		}

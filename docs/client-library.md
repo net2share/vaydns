@@ -109,7 +109,7 @@ r.DialerControl = controlFunc                   // socket options callback (SO_M
 r.UDPWorkers = 200                              // concurrent UDP workers
 r.UDPSharedSocket = true                        // single socket mode
 r.UDPTimeout = 500 * time.Millisecond           // per-query timeout
-r.UDPAcceptErrors = true                        // accept non-NOERROR responses (disables forged filtering)
+r.UDPAcceptErrors = true                        // accept the first response, also an error or an empty one (disables forged filtering)
 
 // Tunnel server options
 ts.DnsttCompat = true    // original dnstt wire format

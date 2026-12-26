@@ -283,3 +283,105 @@ func TestLateSocketsGiveWay(t *testing.T) {
 	r.c.closing.Unlock()
 	r.query()
 }
+
+// Answers that cannot be from the tunnel server are most likely forged. The client
+// goes on waiting for the real one, except when there will be none, or with
+// UDPAcceptErrors.
+func TestForgedAnswers(t *testing.T) {
+	domain, err := dns.ParseName("t.example.com")
+	if err != nil {
+		t.Fatal(err)
+	}
+	payload := []byte("\x00\x04real")
+	cname, err := dns.EncodeRDataCNAME(payload, domain)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const truncated = 0x0200
+	for _, test := range []struct {
+		recordType   string
+		rrType       uint16
+		data         [][]byte
+		acceptErrors bool
+	}{
+		{"txt", dns.RRTypeTXT, [][]byte{dns.EncodeRDataTXT(payload)}, false},
+		{"null", dns.RRTypeNULL, [][]byte{payload}, false},
+		{"cname", dns.RRTypeCNAME, [][]byte{cname}, false},
+		{"a", dns.RRTypeA, dns.EncodeRDataA(payload), false},
+		{"aaaa", dns.RRTypeAAAA, dns.EncodeRDataAAAA(payload), false},
+		{"txt", dns.RRTypeTXT, nil, true},
+	} {
+		r := newTestResolver(t, nil)
+		r.c.responseTimeout = time.Minute
+		r.c.ignoreErrors = !test.acceptErrors
+		tunnel := &Tunnel{
+			TunnelServer: TunnelServer{RecordType: test.recordType},
+			resolverConn: r.c, remoteAddr: r.LocalAddr(), forgedStats: r.c.forgedStats,
+			wireConfig: turbotunnel.WireConfig{ClientIDSize: 2},
+		}
+		if err := tunnel.InitiateDNSPacketConn(domain); err != nil {
+			t.Fatal(err)
+		}
+		defer tunnel.dnsPacketConn.Close()
+		// next returns a function that answers the next query of the tunnel.
+		next := func() func(flags, rrType uint16, data ...[]byte) {
+			t.Helper()
+			tunnel.dnsPacketConn.WriteTo([]byte("data"), tunnel.remoteAddr) // no need to wait for a poll
+			r.SetReadDeadline(time.Now().Add(10 * time.Second))
+			buf := make([]byte, 4096)
+			n, addr, err := r.ReadFrom(buf)
+			if err != nil {
+				t.Fatal(err)
+			}
+			query, err := dns.MessageFromWireFormat(buf[:n])
+			if err != nil {
+				t.Fatal(err)
+			}
+			return func(flags, rrType uint16, data ...[]byte) {
+				resp := &dns.Message{ID: query.ID, Flags: 0x8180 | flags, Question: query.Question}
+				for _, data := range data {
+					resp.Answer = append(resp.Answer, dns.RR{Name: query.Question[0].Name, Type: rrType, Class: dns.ClassIN, Data: data})
+				}
+				p, err := resp.WireFormat()
+				if err != nil {
+					t.Fatal(err)
+				}
+				r.WriteTo(p, addr)
+			}
+		}
+
+		// Without another answer, the next query comes only after the timeout.
+		next()(truncated, test.rrType)
+		if test.acceptErrors {
+			next()(0, test.rrType)
+			next()
+			continue
+		}
+
+		answer := next()
+		answer(dns.RcodeNameError, test.rrType)
+		answer(0, test.rrType) // without a record
+		answer(0, dns.RRTypeMX, []byte{0, 0, 0})
+		answer(0, dns.RRTypeA, []byte{10, 10, 34, 34})
+		answer(0, dns.RRTypeA, []byte{0, 0, 0, 0})
+		time.Sleep(10 * time.Millisecond)
+		answer(0, test.rrType, test.data...)
+		received := make(chan string, 1)
+		go func() {
+			buf := make([]byte, 100)
+			n, _, _ := tunnel.dnsPacketConn.ReadFrom(buf)
+			received <- string(buf[:n])
+		}()
+		select {
+		case p := <-received:
+			if p != "real" {
+				t.Errorf("%s: received %q", test.recordType, p)
+			}
+		case <-time.After(10 * time.Second):
+			t.Errorf("%s: the real answer is lost", test.recordType)
+		}
+		if n := atomic.LoadUint64(&r.c.forgedStats.Total); n != 5 {
+			t.Errorf("%s: %d forged answers, expected 5", test.recordType, n)
+		}
+	}
+}
