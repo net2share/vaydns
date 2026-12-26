@@ -99,7 +99,7 @@ type Resolver struct {
 	UDPWorkers      int           // concurrent UDP workers (0 = DefaultUDPWorkers)
 	UDPSharedSocket bool          // use single shared socket instead of per-query
 	UDPTimeout      time.Duration // per-query response timeout (0 = DefaultUDPResponseTimeout)
-	UDPAcceptErrors bool          // pass through non-NOERROR responses (default: filter)
+	UDPAcceptErrors bool          // accept the first response, also an error or an empty one (default: filter)
 }
 
 // NewResolver creates a Resolver with the given type and address.
@@ -461,6 +461,9 @@ func (t *Tunnel) InitiateDNSPacketConn(domain dns.Name) error {
 	}
 	maxQnameLen := t.TunnelServer.effectiveMaxQnameLen()
 	rrType := t.TunnelServer.effectiveRRType()
+	if conn, ok := t.resolverConn.(*UDPPacketConn); ok {
+		conn.isAnswer = func(resp *dns.Message) bool { return isAnswer(resp, domain, rrType) }
+	}
 	t.dnsPacketConn = NewDNSPacketConn(t.resolverConn, t.remoteAddr, domain, rateLimiter, maxQnameLen, t.TunnelServer.MaxNumLabels, t.wireConfig, t.forgedStats, rrType, t.effectivePacketQueueSize(), t.effectiveQueueOverflowMode())
 	return nil
 }

@@ -243,10 +243,10 @@ and
 are ignored.
 
 .It Fl udp-accept-errors
-Accept DNS error responses (SERVFAIL, NXDOMAIN, REFUSED) instead of
-dropping them as forged.
-By default, error responses are silently dropped
-and the worker keeps waiting for a valid response until
+Accept the first response, also an error (SERVFAIL, NXDOMAIN, REFUSED)
+or an empty one, instead of dropping such responses as forged.
+By default, they are silently dropped,
+and the worker keeps waiting for an answer of the tunnel server until
 .Fl udp-timeout .
 
 .It Fl utls Oo

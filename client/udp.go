@@ -25,9 +25,9 @@ import (
 // A pool of worker goroutines dequeues packets from the embedded
 // QueuePacketConn, sends each as a DNS query on a new socket, and reads the
 // response back into the incoming queue. When ignoreErrors is true (default),
-// workers skip non-NOERROR responses and keep reading until a valid response
-// arrives or the per-query timeout expires — this defeats forged error
-// injection by censors.
+// workers skip non-NOERROR responses, and those that are not from the tunnel
+// server, and keep reading until a valid response arrives or the per-query
+// timeout expires — this defeats forged responses injected by censors.
 //
 // The socket of a query that timed out stays open for a while, because a late
 // answer carries data as well. The server alone may take a second to answer.
@@ -38,9 +38,10 @@ type UDPPacketConn struct {
 	ignoreErrors    bool
 	forgedStats     *ForgedStats
 	numWorkers      int
-	sockets         atomic.Int32        // in use by the workers
-	late            chan net.PacketConn // left to recvLate, the oldest first
-	closing         sync.Mutex          // held by closeLate
+	isAnswer        func(*dns.Message) bool // for responses without an error, nil means all; set before the first WriteTo
+	sockets         atomic.Int32            // in use by the workers
+	late            chan net.PacketConn     // left to recvLate, the oldest first
+	closing         sync.Mutex              // held by closeLate
 	*turbotunnel.QueuePacketConn
 }
 
@@ -199,7 +200,8 @@ func (c *UDPPacketConn) Close() error {
 
 // recv reads the response to a query, sets answered and queues the response for
 // the upper layer. If ignoreErrors is set, it keeps reading past non-NOERROR
-// responses until a valid one arrives or the timeout expires.
+// responses, and those that are not from the tunnel server, until a valid one
+// arrives or the timeout expires.
 func (c *UDPPacketConn) recv(conn net.PacketConn, timeout time.Duration, answered *atomic.Bool) error {
 	conn.SetReadDeadline(time.Now().Add(timeout))
 
@@ -226,6 +228,9 @@ func (c *UDPPacketConn) recv(conn net.PacketConn, timeout time.Duration, answere
 			}
 			// Pass it through — dns.go recvLoop will drop it as a safety net.
 			log.Debugf("udp worker: passing through error response (rcode=%d)", rcode)
+		} else if c.ignoreErrors && c.isAnswer != nil && !c.isAnswer(&resp) {
+			c.forgedStats.Record(dns.RcodeNoError)
+			continue
 		}
 
 		// Queue the raw wire-format response for the upper layer (dns.go recvLoop).

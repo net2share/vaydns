@@ -288,22 +288,43 @@ func fromOldServer(resp *dns.Message, rrType uint16) bool {
 	return dns.UnnumberedMultiRR(chunks)
 }
 
+// errNoTunnelAnswer means that a DNS response is not from the tunnel server.
+var errNoTunnelAnswer = errors.New("not an answer of the tunnel server")
+
+// isAnswer returns whether resp, which has no error, is an answer to a query of the
+// tunnel. The server always sends a record, so others are most likely forged.
+func isAnswer(resp *dns.Message, domain dns.Name, rrType uint16) bool {
+	if resp.Flags&0x8200 == 0x8200 {
+		// The resolver wants us to use TCP, so there will be no other response.
+		return true
+	}
+	_, err := tunnelPayload(resp, domain, rrType)
+	return err == nil || fromOldServer(resp, rrType)
+}
+
 // dnsResponsePayload extracts the downstream payload of a DNS response. It
 // returns (nil, true) when the response has a non-NoError RCODE, indicating a
 // forged or hijacked response. It returns (payload, false) on success or
 // (nil, false) when the response doesn't pass format checks.
 func dnsResponsePayload(resp *dns.Message, domain dns.Name, rrType uint16) ([]byte, bool) {
-	if resp.Flags&0x8000 != 0x8000 {
-		// QR != 1, this is not a response.
-		return nil, false
-	}
-	if resp.Flags&0x000f != dns.RcodeNoError {
-		// Non-zero RCODE indicates a forged or hijacked response.
+	if resp.Flags&0x8000 == 0x8000 && resp.Flags&0x000f != dns.RcodeNoError {
 		return nil, true
 	}
-
-	if len(resp.Answer) < 1 {
+	payload, err := tunnelPayload(resp, domain, rrType)
+	if err != nil {
 		return nil, false
+	}
+	return payload, false
+}
+
+// tunnelPayload extracts the downstream payload of a DNS response without an error.
+func tunnelPayload(resp *dns.Message, domain dns.Name, rrType uint16) ([]byte, error) {
+	if resp.Flags&0x8000 != 0x8000 {
+		// QR != 1, this is not a response.
+		return nil, errNoTunnelAnswer
+	}
+	if len(resp.Answer) < 1 {
+		return nil, errNoTunnelAnswer
 	}
 
 	// For A/AAAA, collect RDATA from all answer RRs.
@@ -311,7 +332,7 @@ func dnsResponsePayload(resp *dns.Message, domain dns.Name, rrType uint16) ([]by
 		var chunks [][]byte
 		for _, answer := range resp.Answer {
 			if answer.Type != rrType {
-				return nil, false
+				return nil, errNoTunnelAnswer
 			}
 			chunks = append(chunks, answer.Data)
 		}
@@ -323,24 +344,24 @@ func dnsResponsePayload(resp *dns.Message, domain dns.Name, rrType uint16) ([]by
 			payload, err = dns.DecodeRDataAAAA(chunks)
 		}
 		if err != nil {
-			return nil, false
+			return nil, errNoTunnelAnswer
 		}
-		return payload, false
+		return payload, nil
 	}
 
 	// All other types: single answer RR.
 	if len(resp.Answer) != 1 {
-		return nil, false
+		return nil, errNoTunnelAnswer
 	}
 	answer := resp.Answer[0]
 
 	_, ok := answer.Name.TrimSuffix(domain)
 	if !ok {
-		return nil, false
+		return nil, errNoTunnelAnswer
 	}
 
 	if answer.Type != rrType {
-		return nil, false
+		return nil, errNoTunnelAnswer
 	}
 
 	var payload []byte
@@ -362,10 +383,10 @@ func dnsResponsePayload(resp *dns.Message, domain dns.Name, rrType uint16) ([]by
 		payload, err = dns.DecodeRDataTXT(answer.Data)
 	}
 	if err != nil {
-		return nil, false
+		return nil, errNoTunnelAnswer
 	}
 
-	return payload, false
+	return payload, nil
 }
 
 // nextPacket reads the next length-prefixed packet from r. It returns a nil
