@@ -106,12 +106,12 @@ func TestFallbackLimit(t *testing.T) {
 	waitFor(t, "its forwarder to end", func() bool { return forwarders() == maxFallbackSessions })
 
 	// The limit is warned of, but not for every newcomer.
-	manager.lastWarning = time.Now()
+	manager.fullWarning.last = time.Now()
 	send(maxFallbackSessions + 1)
 	if n := warnings(); n != 1 {
 		t.Errorf("%d warnings", n)
 	}
-	manager.lastWarning = manager.lastWarning.Add(-10 * time.Second)
+	manager.fullWarning.passTime()
 	send(maxFallbackSessions + 2)
 	if n := warnings(); n != 2 {
 		t.Errorf("%d warnings 10 s later", n)

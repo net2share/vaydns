@@ -422,6 +422,7 @@ func nextPacket(r *bytes.Reader) ([]byte, error) {
 func (c *DNSPacketConn) recvLoop(transport net.PacketConn, addr net.Addr) error {
 	oldServer := false // whether we know that the server is too old
 	var lastWarning time.Time
+	var lastParseWarning time.Time // for messages that do not parse
 	for {
 		var buf [4096]byte
 		n, _, err := datagram.ReadFrom(transport, buf[:])
@@ -445,7 +446,12 @@ func (c *DNSPacketConn) recvLoop(transport net.PacketConn, addr net.Addr) error 
 		// Got a response. Try to parse it as a DNS message.
 		resp, err := dns.MessageFromWireFormat(buf[:n])
 		if err != nil {
-			log.Warnf("MessageFromWireFormat: %v", err)
+			if time.Since(lastParseWarning) >= networkErrorWarnInterval {
+				log.Warnf("MessageFromWireFormat: %v", err)
+				lastParseWarning = time.Now()
+			} else {
+				log.Debugf("MessageFromWireFormat: %v", err)
+			}
 			continue
 		}
 
@@ -482,8 +488,8 @@ func (c *DNSPacketConn) recvLoop(transport net.PacketConn, addr net.Addr) error 
 	}
 }
 
-// networkErrorWarnInterval limits the warnings about network errors. While the
-// network is down, every query fails.
+// networkErrorWarnInterval limits the warnings about network errors, and about
+// messages that do not parse. While the network is down, every query fails.
 const networkErrorWarnInterval = 10 * time.Second
 
 // isNetworkError reports whether err comes from the network, such as a missing
