@@ -51,27 +51,31 @@ func newTestServer(t *testing.T, idleTimeout time.Duration) *testServer {
 		t.Fatal(err)
 	}
 	ttConn := turbotunnel.NewQueuePacketConn(turbotunnel.DummyAddr{}, 20*time.Second, 0, "")
-	sessions := newSessionTable()
+	sessions := newSessionTable(idleTimeout)
 	ln, err := kcp.ServeConn(nil, 0, 0, sessionPacketConn{ttConn, sessions})
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { ln.Close(); ttConn.Close() })
-	go acceptSessions(ln, sessions, privkey, testMTU, echo.Addr().String(), idleTimeout, idleTimeout/5, 64)
+	go acceptSessions(ln, sessions, privkey, testMTU, echo.Addr().String(), idleTimeout/5, 64)
 	return &testServer{ttConn, sessions, noise.PubkeyFromPrivkey(privkey)}
 }
 
 // clientConn carries a client's KCP packets as its DNS queries would. While
-// deaf is set, the server's answers are lost.
+// deaf is set, the server's answers are lost, and while gone is set, the packets
+// of the client as well.
 type clientConn struct {
 	srv    *testServer
 	id     turbotunnel.ClientID
 	deaf   atomic.Bool
+	gone   atomic.Bool
 	closed chan struct{}
 }
 
 func (c *clientConn) WriteTo(p []byte, _ net.Addr) (int, error) {
-	queueKCP(c.srv.ttConn, p, c.id)
+	if !c.gone.Load() {
+		queueKCP(c.srv.ttConn, p, c.id)
+	}
 	return len(p), nil
 }
 
@@ -303,10 +307,10 @@ func TestEndedSessionsAreForgotten(t *testing.T) {
 	count := func() int {
 		srv.sessions.mu.Lock()
 		defer srv.sessions.mu.Unlock()
-		return len(srv.sessions.pending) + len(srv.sessions.accepted) + len(srv.sessions.established) + len(srv.sessions.handovers)
+		return len(srv.sessions.pending) + len(srv.sessions.accepted) + len(srv.sessions.established) + len(srv.sessions.handovers) + len(srv.sessions.timers)
 	}
-	if n := count(); n != 1 {
-		t.Fatalf("%d sessions, want 1", n)
+	if n := count(); n != 2 { // the session and its timer
+		t.Fatalf("%d sessions, want 1 with a timer", n)
 	}
 	// The client is gone without a word: the server notices when it is idle.
 	sess.Close()
@@ -317,6 +321,195 @@ func TestEndedSessionsAreForgotten(t *testing.T) {
 		time.Sleep(100 * time.Millisecond)
 	}
 	t.Errorf("%d sessions left", count())
+}
+
+// staysOpen calls send often, for three times maxSilence, and checks that conn
+// stays open.
+func staysOpen(t *testing.T, conn *kcp.UDPSession, maxSilence time.Duration, send func()) {
+	t.Helper()
+	var longest time.Duration // between two calls
+	last := time.Now()
+	for start := last; last.Sub(start) < 3*maxSilence; time.Sleep(maxSilence / 50) {
+		send()
+		now := time.Now()
+		longest = max(longest, now.Sub(last))
+		last = now
+		if isClosed(conn) {
+			if longest > maxSilence/2 {
+				t.Skipf("this machine is too slow: %v between two packets", longest)
+			}
+			t.Fatalf("closed after %v although packets arrive", now.Sub(start))
+		}
+	}
+}
+
+// mustEnd checks that conn is closed when maxSilence has passed since start. It
+// returns how much later that was, except for delays of this machine.
+func mustEnd(t *testing.T, conn *kcp.UDPSession, start time.Time, maxSilence time.Duration, meanwhile func()) time.Duration {
+	t.Helper()
+	var longest time.Duration // between two calls
+	for last := time.Now(); !isClosed(conn); {
+		if time.Since(start) > maxSilence+20*time.Second {
+			t.Fatal("still open")
+		}
+		meanwhile()
+		time.Sleep(time.Millisecond)
+		now := time.Now()
+		longest = max(longest, now.Sub(last))
+		last = now
+	}
+	d := time.Since(start)
+	if d < maxSilence {
+		if longest > 200*time.Millisecond {
+			t.Skipf("this machine is too slow: %v between two packets", longest)
+		}
+		t.Errorf("closed after only %v", d)
+	}
+	return d - maxSilence - 4*longest
+}
+
+// writeFrame writes the header of an smux frame of stream 3, and the beginning
+// of its data.
+func writeFrame(t *testing.T, w io.Writer, cmd byte, size int, data []byte) {
+	t.Helper()
+	p := binary.LittleEndian.AppendUint16([]byte{2, cmd}, uint16(size))
+	p = binary.LittleEndian.AppendUint32(p, 3)
+	if _, err := w.Write(append(p, data...)); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// On a slow or lossy path, a frame may take much longer than the idle timeout.
+// The session goes on as long as packets of it arrive.
+func TestSlowClient(t *testing.T) {
+	const idleTimeout = 500 * time.Millisecond
+	srv := newTestServer(t, idleTimeout)
+	c := newClientConn(t, srv, "ab")
+	rw, err := handshake(t, c, defaultHandshakeTimeout)
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeFrame(t, rw, 0, 0, nil) // opens the stream
+	writeFrame(t, rw, 2, 60_000, nil)
+	var conn *kcp.UDPSession
+	for start := time.Now(); conn == nil; time.Sleep(time.Millisecond) {
+		if time.Since(start) > 20*time.Second {
+			t.Fatal("no session")
+		}
+		srv.sessions.mu.Lock()
+		conn = srv.sessions.established[c.id]
+		srv.sessions.mu.Unlock()
+	}
+	p := firstPacket(conn.GetConv())
+	p[4] = kcp.IKCP_CMD_WINS // it does not even carry data
+	staysOpen(t, conn, 2*idleTimeout, func() { queueKCP(srv.ttConn, p, c.id) })
+	c.gone.Store(true)
+	mustEnd(t, conn, time.Now(), 0, func() {})
+}
+
+// Clients end a session when no frame begins for some time, so the server must not
+// send large ones.
+func TestServerFrameSize(t *testing.T) {
+	srv := newTestServer(t, 10*time.Second)
+	rw, err := handshake(t, newClientConn(t, srv, "ab"), defaultHandshakeTimeout)
+	if err != nil {
+		t.Fatal(err)
+	}
+	time.AfterFunc(20*time.Second, func() { rw.Close() })
+	const total, size = 100_000, 20_000
+	writeFrame(t, rw, 0, 0, nil)
+	go func() { // the upstream sends it back
+		for range total / size {
+			writeFrame(t, rw, 2, size, make([]byte, size))
+		}
+	}()
+	largest := 0
+	for received := 0; received < total; {
+		var header [8]byte
+		if _, err := io.ReadFull(rw, header[:]); err != nil {
+			t.Fatal(err)
+		}
+		n := int(binary.LittleEndian.Uint16(header[2:]))
+		if _, err := io.CopyN(io.Discard, rw, int64(n)); err != nil {
+			t.Fatal(err)
+		}
+		if header[1] == 2 { // data
+			largest = max(largest, n)
+			received += n
+		}
+	}
+	// Larger frames would also need a second Noise message each.
+	if largest > 4096-8 {
+		t.Errorf("largest frame: %d bytes", largest)
+	}
+}
+
+// Only packets of an established session itself keep it, and not for ever. An
+// accepted one has maxSilence to get its first data.
+func TestSilence(t *testing.T) {
+	const maxSilence = 500 * time.Millisecond
+	table := newSessionTable(maxSilence / 2)
+	accepted := newTestSession(t, sessionAddr{"ab", 1})
+	table.add(accepted)
+	start := time.Now()
+	if err := table.accept(accepted); err != nil {
+		t.Fatal(err)
+	}
+	if late := mustEnd(t, accepted, start, maxSilence, func() { table.seen(sessionAddr{"ab", 1}) }); late > maxSilence/2 {
+		t.Errorf("packets keep an accepted session %v longer", late)
+	}
+	table.remove(accepted)
+
+	establish := func(addr sessionAddr) (conn *kcp.UDPSession, client io.Writer, rw io.Reader) {
+		t.Helper()
+		conn = newTestSession(t, addr)
+		table.add(conn)
+		if err := table.accept(conn); err != nil {
+			t.Fatal(err)
+		}
+		client, server := net.Pipe()
+		t.Cleanup(func() { server.Close() })
+		rw = &smuxConn{ReadWriteCloser: server, conn: conn, sessions: table}
+		go client.Write([]byte("x"))
+		if _, err := rw.Read(make([]byte, 1)); err != nil {
+			t.Fatal(err)
+		}
+		return conn, client, rw
+	}
+	conn, _, rw := establish(sessionAddr{"ab", 2})
+	// It stays while smux does not read, even if a packet arrives.
+	table.seen(sessionAddr{"ab", 2})
+	time.Sleep(2 * maxSilence)
+	if isClosed(conn) {
+		t.Error("closed although smux does not wait for data")
+	}
+	start = time.Now()
+	go rw.Read(make([]byte, 1))
+	mustEnd(t, conn, start, maxSilence, func() {})
+	table.remove(conn)
+
+	conn, client, rw := establish(sessionAddr{"ab", 3})
+	other, _, otherRW := establish(sessionAddr{"cd", 4})
+	go io.Copy(io.Discard, rw)
+	go io.Copy(io.Discard, otherRW)
+	seen := func() {
+		table.seen(sessionAddr{"ab", 3})
+		table.seen(sessionAddr{"cd", 5})
+	}
+	staysOpen(t, conn, maxSilence, seen)
+	if !isClosed(other) {
+		t.Error("packets of another session keep it open")
+	}
+	start = time.Now()
+	client.Write([]byte("x")) // now the time that packets count starts again
+	if late := mustEnd(t, conn, start, maxStall*maxSilence, seen); late > maxSilence/2 {
+		t.Errorf("packets keep a session %v longer", late)
+	}
+	table.remove(conn)
+	table.remove(other)
+	if len(table.timers) != 0 {
+		t.Error("a timer is left")
+	}
 }
 
 func newTestSession(t *testing.T, addr net.Addr) *kcp.UDPSession {
@@ -330,12 +523,12 @@ func newTestSession(t *testing.T, addr net.Addr) *kcp.UDPSession {
 }
 
 func isClosed(conn *kcp.UDPSession) bool {
-	_, err := conn.Write([]byte("x"))
+	_, err := conn.WriteBuffers(nil)
 	return err != nil
 }
 
 func TestSessionLimits(t *testing.T) {
-	table := newSessionTable()
+	table := newSessionTable(time.Minute)
 	var conns []*kcp.UDPSession
 	add := func() *kcp.UDPSession {
 		i := uint32(len(conns))
@@ -378,7 +571,7 @@ func TestSessionLimits(t *testing.T) {
 // Two clients have the same ClientID. Until the newer one has sent data, every
 // other response repeats the answers to its handshake.
 func TestHandover(t *testing.T) {
-	table := newSessionTable()
+	table := newSessionTable(time.Minute)
 	const id = turbotunnel.ClientID("ab")
 	older, newer := newTestSession(t, sessionAddr{id, 1}), newTestSession(t, sessionAddr{id, 2})
 	repeats := func(limit int) (got string) {
@@ -491,12 +684,22 @@ func TestHandover(t *testing.T) {
 }
 
 // A session that ends without any data does not count as used.
-func TestSessionConnFailedRead(t *testing.T) {
+func TestFailedReadDoesNotEstablish(t *testing.T) {
+	table := newSessionTable(time.Minute)
+	conn := newTestSession(t, sessionAddr{"ab", 1})
+	table.add(conn)
+	if err := table.accept(conn); err != nil {
+		t.Fatal(err)
+	}
+	defer table.remove(conn)
 	client, server := net.Pipe()
 	client.Close()
-	conn := &sessionConn{ReadWriteCloser: server, onRead: func() { t.Error("onRead after a failed read") }}
-	if _, err := conn.Read(make([]byte, 1)); err == nil {
+	rw := &smuxConn{ReadWriteCloser: server, conn: conn, sessions: table}
+	if _, err := rw.Read(make([]byte, 1)); err == nil {
 		t.Error("read from a closed pipe")
+	}
+	if len(table.established) != 0 {
+		t.Error("established without data")
 	}
 }
 

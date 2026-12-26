@@ -103,7 +103,7 @@ func TestNameBasedAnswersWithSmallPayloadSize(t *testing.T) {
 		ch := make(chan *record, 1)
 		ch <- &record{resp, client.LocalAddr(), id}
 		close(ch)
-		if err := sendLoop(server, ttConn, newSessionTable(), ch, capacity, testDomain); err != nil {
+		if err := sendLoop(server, ttConn, newSessionTable(time.Minute), ch, capacity, testDomain); err != nil {
 			t.Fatal(err)
 		}
 		buf := make([]byte, 4096)

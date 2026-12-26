@@ -57,6 +57,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"os"
 	"path/filepath"
@@ -340,7 +341,7 @@ func handleStream(stream *smux.Stream, upstream string, conv uint32) error {
 
 // acceptStreams wraps a KCP session in a Noise channel and an smux.Session,
 // then awaits smux streams. It passes each stream to handleStream.
-func acceptStreams(conn *kcp.UDPSession, sessions *sessionTable, privkey []byte, upstream string, idleTimeout time.Duration, keepAlive time.Duration) error {
+func acceptStreams(conn *kcp.UDPSession, sessions *sessionTable, privkey []byte, upstream string, keepAlive time.Duration) error {
 	// Put a Noise channel on top of the KCP conn.
 	defer sessions.remove(conn)
 	rw, err := serverNoiseHandshake(conn, sessions, privkey, defaultHandshakeTimeout)
@@ -350,17 +351,18 @@ func acceptStreams(conn *kcp.UDPSession, sessions *sessionTable, privkey []byte,
 		}
 		return err
 	}
-	// The first data is proof that the client is there: only it can encrypt
-	// for this session.
-	rw = &sessionConn{ReadWriteCloser: rw, onRead: func() { sessions.establish(conn) }}
 
 	// Put an smux session on top of the encrypted Noise channel.
 	smuxConfig := smux.DefaultConfig()
 	smuxConfig.Version = 2
 	smuxConfig.KeepAliveInterval = keepAlive
-	smuxConfig.KeepAliveTimeout = idleTimeout
+	smuxConfig.KeepAliveTimeout = math.MaxInt64  // the session table ends it instead
 	smuxConfig.MaxStreamBuffer = 1 * 1024 * 1024 // default is 65536
-	sess, err := smux.Server(rw, smuxConfig)
+	// Clients end a session when no frame begins for some time, and on a slow
+	// path, one of 32 KB (the default) takes too long. With its header of 8
+	// bytes, a full frame fits into one Noise message of 4096.
+	smuxConfig.MaxFrameSize = 4096 - 8
+	sess, err := smux.Server(&smuxConn{ReadWriteCloser: rw, conn: conn, sessions: sessions}, smuxConfig)
 	if err != nil {
 		return err
 	}
@@ -406,7 +408,7 @@ func serverNoiseHandshake(conn *kcp.UDPSession, sessions *sessionTable, privkey 
 
 // acceptSessions listens for incoming KCP connections and passes them to
 // acceptStreams.
-func acceptSessions(ln *kcp.Listener, sessions *sessionTable, privkey []byte, mtu int, upstream string, idleTimeout time.Duration, keepAlive time.Duration, kcpWindowSize int) error {
+func acceptSessions(ln *kcp.Listener, sessions *sessionTable, privkey []byte, mtu int, upstream string, keepAlive time.Duration, kcpWindowSize int) error {
 	for {
 		conn, err := ln.AcceptKCP()
 		if err != nil {
@@ -436,7 +438,7 @@ func acceptSessions(ln *kcp.Listener, sessions *sessionTable, privkey []byte, mt
 				log.Debugf("session %08x closed", conn.GetConv())
 				conn.Close()
 			}()
-			err := acceptStreams(conn, sessions, privkey, upstream, idleTimeout, keepAlive)
+			err := acceptStreams(conn, sessions, privkey, upstream, keepAlive)
 			if errors.Is(err, errTooManyPending) {
 				log.Debugf("session %08x: %v", conn.GetConv(), err)
 			} else if err != nil && !errors.Is(err, io.ErrClosedPipe) {
@@ -1310,14 +1312,14 @@ func run(privkey []byte, domain dns.Name, upstream string, dnsConn net.PacketCon
 
 	// Start up the virtual PacketConn for turbotunnel.
 	ttConn := turbotunnel.NewQueuePacketConn(turbotunnel.DummyAddr{}, idleTimeout*2, queueSize, queueOverflowMode)
-	sessions := newSessionTable()
+	sessions := newSessionTable(idleTimeout)
 	ln, err := kcp.ServeConn(nil, 0, 0, sessionPacketConn{ttConn, sessions})
 	if err != nil {
 		return fmt.Errorf("opening KCP listener: %v", err)
 	}
 	defer ln.Close()
 	go func() {
-		err := acceptSessions(ln, sessions, privkey, mtu, upstream, idleTimeout, keepAlive, kcpWindowSize)
+		err := acceptSessions(ln, sessions, privkey, mtu, upstream, keepAlive, kcpWindowSize)
 		if err != nil {
 			log.Warnf("accept sessions: %v", err)
 		}
@@ -1404,10 +1406,10 @@ Example:
 	flag.StringVar(&fallbackAddrString, "fallback", "", "UDP endpoint to forward non-DNS packets to (e.g., 127.0.0.1:8888)")
 	flag.StringVar(&domainArg, "domain", "", "tunnel domain (e.g., t.example.com)")
 	flag.StringVar(&upstream, "upstream", "", "TCP address to forward tunneled connections to (e.g., 127.0.0.1:8000)")
-	// idle-timeout: if no data is received from a client for this long,
-	// the tunnel session is considered dead and torn down. Should match
-	// the client's -idle-timeout.
-	flag.StringVar(&idleTimeoutStr, "idle-timeout", defaultIdleTimeout.String(), "session idle timeout (e.g. 10s, 1m); tears down sessions with no data within this period")
+	// idle-timeout: if no packet is received from a client for twice this
+	// long, the tunnel session is considered dead and torn down. Should
+	// match the client's -idle-timeout.
+	flag.StringVar(&idleTimeoutStr, "idle-timeout", defaultIdleTimeout.String(), "session idle timeout (e.g. 10s, 1m); a session ends after twice this time without any packet from the client")
 	// keepalive: how often smux sends keepalive pings. Must be shorter than
 	// idle-timeout. Should match the client's -keepalive value.
 	flag.StringVar(&keepAliveStr, "keepalive", defaultKeepAlive.String(), "keepalive ping interval (e.g. 2s, 500ms); must be less than idle-timeout")
