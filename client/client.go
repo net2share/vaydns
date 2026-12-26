@@ -1007,7 +1007,7 @@ func DNSNameCapacity(domain dns.Name, maxQnameLen int, maxNumLabels int) int {
 }
 
 // SampleUTLSDistribution parses a weighted distribution string (e.g.,
-// "3*Firefox,2*Chrome,1*iOS") and randomly selects a ClientHelloID.
+// "3*Chrome,2*Firefox") and randomly selects a ClientHelloID.
 func SampleUTLSDistribution(spec string) (*utls.ClientHelloID, error) {
 	weights, labels, err := parseWeightedList(spec)
 	if err != nil {

@@ -280,7 +280,9 @@ it uses
 in both cases.
 Use
 .Fl help
-to see all available fingerprint names.
+to see all available fingerprint names and the default distribution.
+Those of iOS 13 and later, and of Safari, do not work with Cloudflare over DoH,
+because of a bug in uTLS.
 
 .It Fl dnstt-compat
 Enable original dnstt wire protocol compatibility.

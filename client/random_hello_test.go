@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"slices"
+	"strings"
 	"testing"
 
 	utls "github.com/refraction-networking/utls"
@@ -191,5 +192,41 @@ func TestRandomHelloSCT(t *testing.T) {
 				}
 			}
 		}
+	}
+}
+
+// The names that people may have in their -utls lists.
+func TestFingerprintNames(t *testing.T) {
+	var names []string
+	for _, entry := range utlsClientHelloIDMap {
+		names = append(names, entry.Label+"="+entry.ID.Str())
+	}
+	const expected = "random=Randomized-ALPN-0 " +
+		"Firefox=Firefox-120 Firefox_55=Firefox-55 Firefox_56=Firefox-56 Firefox_63=Firefox-63 Firefox_65=Firefox-65 " +
+		"Firefox_99=Firefox-99 Firefox_102=Firefox-102 Firefox_105=Firefox-105 Firefox_120=Firefox-120 " +
+		"Chrome=Chrome-133 Chrome_58=Chrome-58 Chrome_62=Chrome-62 Chrome_70=Chrome-70 Chrome_72=Chrome-72 " +
+		"Chrome_83=Chrome-83 Chrome_87=Chrome-87 Chrome_96=Chrome-96 Chrome_100=Chrome-100 Chrome_102=Chrome-102 " +
+		"Chrome_120=Chrome-120 Chrome_131=Chrome-131 Chrome_133=Chrome-133 " +
+		"iOS=iOS-14 iOS_11_1=iOS-111 iOS_12_1=iOS-12.1 iOS_13=iOS-13 iOS_14=iOS-14 " +
+		"Safari=Safari-16.0 Safari_16=Safari-16.0"
+	if got := strings.Join(names, " "); got != expected {
+		t.Errorf("got %s", got)
+	}
+}
+
+// Every fingerprint gets through a handshake with an ordinary server.
+func TestAllFingerprints(t *testing.T) {
+	server := httptest.NewUnstartedServer(http.NotFoundHandler())
+	server.EnableHTTP2 = true
+	server.StartTLS()
+	defer server.Close()
+	for _, entry := range utlsClientHelloIDMap {
+		id := UTLSLookup(entry.Label)
+		conn, err := UTLSDialContext(context.Background(), "tcp", server.Listener.Addr().String(), &utls.Config{InsecureSkipVerify: true}, id)
+		if err != nil {
+			t.Errorf("%s: %v", entry.Label, err)
+			continue
+		}
+		conn.Close()
 	}
 }
