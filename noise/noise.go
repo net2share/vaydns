@@ -103,6 +103,13 @@ func (s *socket) Read(p []byte) (int, error) {
 	return s.recvPipe.Read(p)
 }
 
+// Close closes the receive pipe, which ends the goroutine of newSocket, and the
+// underlying transport.
+func (s *socket) Close() error {
+	s.recvPipe.Close()
+	return s.ReadWriteCloser.Close()
+}
+
 // Write writes encrypted data from the wrapped io.Writer.
 func (s *socket) Write(p []byte) (int, error) {
 	total := 0
