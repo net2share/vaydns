@@ -27,6 +27,11 @@ import (
 	log "github.com/sirupsen/logrus"
 )
 
+// fakeTCPConn is a connection that only has an address.
+type fakeTCPConn struct{ net.Conn }
+
+func (fakeTCPConn) RemoteAddr() net.Addr { return &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 53} }
+
 // newTestTCPQueries accepts DNS over TCP. The function that it returns opens a
 // connection.
 func newTestTCPQueries(t *testing.T, maxConns int, timeout time.Duration) (*tcpQueries, func() net.Conn) {
@@ -279,7 +284,7 @@ func TestResponseSizes(t *testing.T) {
 					}
 					noOPT := bytes.Clone(query[:len(query)-11])
 					noOPT[11] = 0 // additional records
-					tcpAddr := &tcpConn{responses: make(chan []byte, 1)}
+					tcpAddr := &tcpConn{Conn: fakeTCPConn{}, responses: make(chan []byte, 1)}
 					conn := &messages{queries: [][]byte{ask(size), noOPT, ask(size), ask(4096)}, addrs: []net.Addr{udp, udp, tcpAddr, udp}}
 					var queries *tcpQueries
 					if tcp != "none" {
@@ -298,7 +303,7 @@ func TestResponseSizes(t *testing.T) {
 					if tcp == "works" { // also for this client
 						paths.get(id, func(path *clientPath) { path.overTCP = time.Now() })
 					}
-					if err := recvLoop(testDomain, conn, ttConn, newRecentAnswers(), paths, ch, nil, &ServerStats{}, turbotunnel.WireConfig{ClientIDSize: 2}); err != io.EOF {
+					if err := recvLoop(testDomain, conn, ttConn, newRecentAnswers(), paths, newShortNames(), ch, nil, &ServerStats{}, turbotunnel.WireConfig{ClientIDSize: 2}); err != io.EOF {
 						t.Fatal(err)
 					}
 					close(ch)
@@ -357,7 +362,7 @@ func TestResponseSizesLater(t *testing.T) {
 	defer close(ch)
 	capacity := computeMaxEncodedPayload(maxUDPPayload, dns.EncodeRDataTXT)
 	go sendLoop(server, newClientPaths(nil), ttConn, newSessionTable(time.Minute), ch, capacity, testDomain)
-	large := &tcpConn{responses: make(chan []byte, 1)}
+	large := &tcpConn{Conn: fakeTCPConn{}, responses: make(chan []byte, 1)}
 	ask := func(ans *answer, addr net.Addr, size int) {
 		t.Helper()
 		query, err := dns.MessageFromWireFormat(testQuery(t, []byte(id)))

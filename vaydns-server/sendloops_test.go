@@ -241,7 +241,7 @@ func TestSendLoopsRoundTrip(t *testing.T) {
 	ch := make(chan *record, 8)
 	go func() {
 		defer close(ch)
-		recvLoop(testDomain, server, ttConn, newRecentAnswers(), paths, ch, nil, &ServerStats{}, turbotunnel.WireConfig{ClientIDSize: 2})
+		recvLoop(testDomain, server, ttConn, newRecentAnswers(), paths, newShortNames(), ch, nil, &ServerStats{}, turbotunnel.WireConfig{ClientIDSize: 2})
 	}()
 	go sendLoops(server, paths, ttConn, newSessionTable(time.Minute), ch, 1000, testDomain)
 	ttConn.WriteTo(kcpSegment(7, kcp.IKCP_CMD_PUSH, 0, 0, 10), id)
@@ -304,7 +304,7 @@ func TestRepeatedRecords(t *testing.T) {
 		conn.queries, conn.addrs = append(conn.queries, testQuery(t, []byte(question))), append(conn.addrs, &net.UDPAddr{})
 	}
 	ch := make(chan *record, 5)
-	recvLoop(testDomain, conn, ttConn, newRecentAnswers(), newClientPaths(nil), ch, nil, &ServerStats{}, turbotunnel.WireConfig{ClientIDSize: 2})
+	recvLoop(testDomain, conn, ttConn, newRecentAnswers(), newClientPaths(nil), newShortNames(), ch, nil, &ServerStats{}, turbotunnel.WireConfig{ClientIDSize: 2})
 	for i, repeated := range []bool{false, true, false, false, true} {
 		if rec := <-ch; rec.Repeated != repeated {
 			t.Errorf("query %d: repeated %v", i, rec.Repeated)
