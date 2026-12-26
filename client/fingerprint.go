@@ -56,7 +56,7 @@ func (p fingerprint) String() string {
 	return p.id.Client + " " + p.id.Version
 }
 
-// NewUTLSFingerprints parses a list such as "3*Firefox,2*Chrome,1*iOS,none", and
+// NewUTLSFingerprints parses a list such as "3*Chrome,2*Firefox,none", and
 // chooses one of its fingerprints. See UTLSClientHelloIDMap for the names.
 func NewUTLSFingerprints(spec string) (*UTLSFingerprints, error) {
 	weights, labels, err := parseWeightedList(spec)

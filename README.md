@@ -235,7 +235,7 @@ These reduce upstream throughput but improve compatibility. The minimum effectiv
 The client uses [uTLS](https://github.com/refraction-networking/utls) to disguise its TLS fingerprint. The `-utls` flag accepts a comma-separated list of fingerprints, optionally weighted:
 
 ```sh
-./vaydns-client -utls '3*Firefox,2*Chrome,1*iOS' ...
+./vaydns-client -utls '3*Chrome,2*Firefox' ...
 ./vaydns-client -utls Firefox ...
 ./vaydns-client -utls random ...   # fully randomized fingerprint
 ./vaydns-client -utls none ...     # native Go TLS (less covert, more compatible)
@@ -245,7 +245,9 @@ The client chooses one of them at random when it starts. If the TLS handshake fa
 
 With `none`, DoH goes through the proxy from the environment variable `HTTPS_PROXY`, if there is one, and the log says so. With a fingerprint, the client connects directly. For a DoH URL with `http://`, it uses `HTTP_PROXY` in both cases.
 
-Run `./vaydns-client -help` to see all available fingerprint names.
+Run `./vaydns-client -help` to see all available fingerprint names and the default list. The names `Chrome`, `Firefox`, `iOS`, and `Safari` stand for the newest version that uTLS has.
+
+The fingerprints `iOS`, `iOS_13`, `iOS_14`, `Safari`, and `Safari_16` do not work with Cloudflare over DoH, because of [a bug in uTLS](https://github.com/refraction-networking/utls/issues/274). If it takes 10 seconds or more to connect, try `-utls Firefox`: the first message of new Chrome versions does not fit into one packet, and some networks drop it.
 
 ## Proxy examples
 

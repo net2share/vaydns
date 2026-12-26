@@ -48,11 +48,15 @@ var utlsClientHelloIDMap = []struct {
 	{"Chrome_100", &utls.HelloChrome_100},
 	{"Chrome_102", &utls.HelloChrome_102},
 	{"Chrome_120", &utls.HelloChrome_120},
+	{"Chrome_131", &utls.HelloChrome_131},
+	{"Chrome_133", &utls.HelloChrome_133},
 	{"iOS", &utls.HelloIOS_Auto},
 	{"iOS_11_1", &utls.HelloIOS_11_1},
 	{"iOS_12_1", &utls.HelloIOS_12_1},
 	{"iOS_13", &utls.HelloIOS_13},
 	{"iOS_14", &utls.HelloIOS_14},
+	{"Safari", &utls.HelloSafari_Auto},
+	{"Safari_16", &utls.HelloSafari_16_0},
 }
 
 // UTLSLookup returns a *utls.ClientHelloID by case-insensitive label match,
