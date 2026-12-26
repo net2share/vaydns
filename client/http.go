@@ -6,9 +6,13 @@ import (
 	"fmt"
 	"io"
 	"mime"
+	"net"
 	"net/http"
+	"net/netip"
+	"net/url"
 	"slices"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -241,6 +245,21 @@ func (conn *dohConn) works(now time.Time) bool {
 	return now.Sub(conn.answered) < workingTime
 }
 
+// bracketIPv6 adds the missing brackets to a URL such as https://::1:443/dns-query.
+// Without them, net/http does not find its HTTP/2 connections again, and opens new
+// ones without a pause.
+func bracketIPv6(urlString string) string {
+	u, err := url.Parse(urlString)
+	if err != nil || u.Port() == "" || strings.HasPrefix(u.Host, "[") {
+		return urlString
+	}
+	if ip, err := netip.ParseAddr(u.Hostname()); err != nil || !ip.Is6() {
+		return urlString
+	}
+	u.Host = net.JoinHostPort(u.Hostname(), u.Port())
+	return u.String()
+}
+
 // NewHTTPPacketConn creates a new HTTPPacketConn configured to use the HTTP
 // server at urlString as a DNS over HTTP resolver. rt is the http.RoundTripper
 // that will be used to make requests. urlString should include any necessary
@@ -255,7 +274,7 @@ func NewHTTPPacketConn(rt http.RoundTripper, urlString string, numSenders int, q
 // over rts.
 func newHTTPPacketConn(rts []http.RoundTripper, limit *dohLimit, numConns, perConn int, queueSize int, overflowMode turbotunnel.QueueOverflowMode) *HTTPPacketConn {
 	c := &HTTPPacketConn{
-		urlString:       limit.urlString,
+		urlString:       bracketIPv6(limit.urlString),
 		limit:           limit,
 		perConn:         perConn,
 		freed:           make(chan struct{}, 1),

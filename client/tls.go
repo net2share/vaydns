@@ -16,7 +16,8 @@ import (
 	"github.com/net2share/vaydns/turbotunnel"
 )
 
-// dialTimeout limits one attempt to connect to a DoT resolver.
+// dialTimeout limits one attempt to connect to a DoT resolver, or to a DoH one with
+// uTLS.
 const dialTimeout = 30 * time.Second
 
 // tlsHandshakeTimeout limits the TLS handshake with a DoT or DoH resolver. Some
