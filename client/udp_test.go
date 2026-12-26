@@ -1,0 +1,285 @@
+package client
+
+import (
+	"encoding/binary"
+	"errors"
+	"net"
+	"sync/atomic"
+	"syscall"
+	"testing"
+	"time"
+
+	"github.com/net2share/vaydns/dns"
+	"github.com/net2share/vaydns/turbotunnel"
+)
+
+const testUDPTimeout = 50 * time.Millisecond
+
+// testResolver receives the queries of a UDPPacketConn with one worker.
+type testResolver struct {
+	net.PacketConn
+	t *testing.T
+	c *UDPPacketConn
+}
+
+func newTestResolver(t *testing.T, dialerControl func(network, address string, c syscall.RawConn) error) *testResolver {
+	t.Helper()
+	conn, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { conn.Close() })
+	c, _, err := NewUDPPacketConn(conn.LocalAddr(), dialerControl, 1, testUDPTimeout, true, 32, turbotunnel.QueueOverflowDrop)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { c.Close() })
+	return &testResolver{conn, t, c}
+}
+
+// query lets c send a query and returns its source address.
+func (r *testResolver) query() net.Addr {
+	r.t.Helper()
+	r.c.WriteTo([]byte("query"), r.LocalAddr())
+	r.SetReadDeadline(time.Now().Add(10 * time.Second))
+	_, addr, err := r.ReadFrom(make([]byte, 100))
+	if err != nil {
+		r.t.Fatal(err)
+	}
+	return addr
+}
+
+// answer sends an empty DNS message with the given ID.
+func (r *testResolver) answer(addr net.Addr, id, rcode uint16) {
+	p := make([]byte, 12)
+	binary.BigEndian.PutUint16(p, id)
+	binary.BigEndian.PutUint16(p[2:], 0x8000|rcode)
+	r.WriteTo(p, addr)
+}
+
+// received returns the ID of the next answer that c passes on.
+func (r *testResolver) received() uint16 {
+	r.t.Helper()
+	ch := make(chan uint16, 1)
+	go func() {
+		p := make([]byte, 100)
+		if _, _, err := r.c.ReadFrom(p); err == nil {
+			ch <- binary.BigEndian.Uint16(p)
+		}
+	}()
+	select {
+	case id := <-ch:
+		return id
+	case <-time.After(10 * time.Second):
+		r.t.Fatal("no answer received")
+		return 0
+	}
+}
+
+// waitIdle waits until the worker has given up on its query.
+func (r *testResolver) waitIdle() {
+	r.t.Helper()
+	for i := 0; r.c.sockets.Load() != 0; i++ {
+		if i == 1000 {
+			r.t.Fatal("the worker still waits for an answer")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+func TestLateAnswer(t *testing.T) {
+	r := newTestResolver(t, nil)
+	addr := r.query()
+	r.waitIdle()
+	time.Sleep(4 * testUDPTimeout)
+	r.answer(addr, 1, dns.RcodeServerFailure) // forged
+	r.answer(addr, 2, dns.RcodeNoError)
+	if id := r.received(); id != 2 {
+		t.Errorf("received answer %d, expected 2", id)
+	}
+	if n := atomic.LoadUint64(&r.c.forgedStats.Total); n != 1 {
+		t.Errorf("%d forged answers counted, expected 1", n)
+	}
+}
+
+// A worker does not pause between queries whose answers arrive late.
+func TestNoPauseWithLateAnswers(t *testing.T) {
+	r := newTestResolver(t, nil)
+	const queries = 8
+	start := time.Now()
+	addr := r.query()
+	for i := 1; i < queries; i++ {
+		next := r.query()
+		r.answer(addr, uint16(i), dns.RcodeNoError)
+		addr = next
+	}
+	if d := time.Since(start); d < (queries-1)*testUDPTimeout || d > 40*testUDPTimeout {
+		t.Errorf("%d queries took %v, expected about %v", queries, d, (queries-1)*testUDPTimeout)
+	}
+}
+
+// Without answers, the pauses get longer.
+func TestPauseWithoutAnswers(t *testing.T) {
+	r := newTestResolver(t, nil)
+	start := time.Now()
+	for i := 0; i < 4; i++ {
+		r.query()
+	}
+	if d, least := time.Since(start), 3*testUDPTimeout+700*time.Millisecond; d < least {
+		t.Errorf("four queries took %v, expected at least %v", d, least)
+	}
+
+	// An answer ends the pauses, and they start short again.
+	r.answer(r.query(), 1, dns.RcodeNoError)
+	start = time.Now()
+	for i := 0; i < 3; i++ {
+		r.query()
+	}
+	if d := time.Since(start); d > 700*time.Millisecond {
+		t.Errorf("three queries after an answer took %v, expected about %v", d, 2*testUDPTimeout+300*time.Millisecond)
+	}
+}
+
+// When answers come in time, a single lost query is enough for a pause: the path may
+// be full.
+func TestPauseAfterLoss(t *testing.T) {
+	r := newTestResolver(t, nil)
+	r.answer(r.query(), 1, dns.RcodeNoError)
+	r.received()
+	start := time.Now()
+	r.query()
+	r.query()
+	if d, least := time.Since(start), testUDPTimeout+100*time.Millisecond; d < least {
+		t.Errorf("the next query came after %v, expected at least %v", d, least)
+	}
+}
+
+func TestPauseAfterErrors(t *testing.T) {
+	var attempts atomic.Int32
+	r := newTestResolver(t, func(network, address string, c syscall.RawConn) error {
+		if attempts.Add(1) <= 6 { // two attempts for each of three queries
+			return syscall.EMFILE
+		}
+		return nil
+	})
+	start := time.Now()
+	for i := 0; i < 3; i++ {
+		r.c.WriteTo([]byte("query"), r.LocalAddr())
+	}
+	r.query()
+	if d := time.Since(start); d < 700*time.Millisecond {
+		t.Errorf("no pauses after three errors: %v", d)
+	}
+}
+
+// Sockets are closed after an answer, after a late one and after an error.
+func TestSocketsAreClosed(t *testing.T) {
+	var sockets []syscall.RawConn
+	r := newTestResolver(t, func(network, address string, c syscall.RawConn) error {
+		sockets = append(sockets, c)
+		return nil
+	})
+	closed := func(i int) bool { return sockets[i].Control(func(uintptr) {}) != nil }
+
+	r.answer(r.query(), 0, dns.RcodeNoError)
+	r.waitIdle()
+	if !closed(0) {
+		t.Error("the socket is open after an answer")
+	}
+	addr := r.query()
+	r.waitIdle()
+	if closed(1) {
+		t.Error("the socket was closed before the late answer")
+	}
+	r.answer(addr, 1, dns.RcodeNoError)
+	for i := 0; !closed(1); i++ {
+		if i == 1000 {
+			t.Fatal("the socket is open after a late answer")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	r.c.WriteTo(make([]byte, 1<<16), r.LocalAddr()) // too long
+	r.query()
+	r.waitIdle()
+	if !closed(2) {
+		t.Error("the socket is open after an error")
+	}
+}
+
+// Only the latest sockets stay open for a late answer.
+func TestLateSocketsAreLimited(t *testing.T) {
+	r := newTestResolver(t, nil)
+	var addrs []net.Addr
+	for i := 0; i < 5; i++ {
+		addrs = append(addrs, r.query())
+	}
+	r.waitIdle()
+	for i, addr := range addrs {
+		r.answer(addr, uint16(i), dns.RcodeNoError)
+	}
+	const limit = 2 // twice the number of workers
+	for i := len(addrs) - limit; i < len(addrs); i++ {
+		if id := r.received(); id < uint16(len(addrs)-limit) {
+			t.Errorf("received answer %d, expected only the last %d", id, limit)
+		}
+	}
+	if n := cap(r.c.late); n != limit {
+		t.Errorf("up to %d sockets wait for a late answer, expected %d", n, limit)
+	}
+}
+
+func isClosed(conn net.PacketConn) bool {
+	return errors.Is(conn.SetDeadline(time.Now().Add(time.Minute)), net.ErrClosed)
+}
+
+func TestCloseWithLateSockets(t *testing.T) {
+	r := newTestResolver(t, nil)
+	r.query()
+	r.waitIdle()
+	if n := len(r.c.late); n != 1 {
+		t.Fatalf("%d sockets wait for a late answer, expected 1", n)
+	}
+	late := <-r.c.late
+	if isClosed(late) {
+		t.Fatal("the socket was closed too early")
+	}
+	r.c.late <- late
+	r.query() // the worker still waits for the answer when c is closed
+	r.c.Close()
+	if !isClosed(late) {
+		t.Error("the socket is still open after Close")
+	}
+	r.waitIdle()
+	if n := len(r.c.late); n != 0 {
+		t.Errorf("%d sockets are still open after Close", n)
+	}
+}
+
+// Late sockets give way when no socket can be opened, for example because of too
+// many open files. If another worker closes them already, the next attempt waits
+// for it.
+func TestLateSocketsGiveWay(t *testing.T) {
+	var r *testResolver
+	var attempts atomic.Int32
+	r = newTestResolver(t, func(network, address string, c syscall.RawConn) error {
+		attempts.Add(1)
+		if len(r.c.late) > 0 {
+			return syscall.EMFILE
+		}
+		return nil
+	})
+	r.query()
+	r.waitIdle()
+	r.query()
+	r.waitIdle()
+
+	attempts.Store(0)
+	r.c.closing.Lock()
+	r.c.WriteTo([]byte("query"), r.LocalAddr())
+	time.Sleep(4 * testUDPTimeout)
+	if n := attempts.Load(); n > 1 {
+		t.Errorf("%d attempts while the sockets are being closed, expected 1", n)
+	}
+	r.c.closing.Unlock()
+	r.query()
+}

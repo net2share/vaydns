@@ -765,7 +765,7 @@ func (t *Tunnel) ListenAndServe(listenAddr string) error {
 		sessionAlive := true
 		for sessionAlive {
 			ln.SetDeadline(time.Now().Add(t.SessionCheckInterval))
-			local, err := accept(ln, t.reservedFiles(int(locals.Load())))
+			local, err := t.accept(ln, int(locals.Load()))
 			if err != nil {
 				if ne, ok := err.(net.Error); ok && ne.Temporary() {
 					if !ne.Timeout() {
@@ -844,7 +844,17 @@ func (t *Tunnel) reservedFiles(locals int) int {
 }
 
 // accept is like ln.Accept, but it already returns an error about too many open
-// files when fewer than reserved more files can be opened.
+// files when fewer than t.reservedFiles(locals) more files can be opened. Sockets
+// that only wait for a late DNS answer make room first.
+func (t *Tunnel) accept(ln *net.TCPListener, locals int) (net.Conn, error) {
+	conn, err := accept(ln, t.reservedFiles(locals))
+	if c, ok := t.resolverConn.(*UDPPacketConn); ok && (errors.Is(err, syscall.EMFILE) || errors.Is(err, syscall.ENFILE)) {
+		c.closeLate()
+		conn, err = accept(ln, t.reservedFiles(locals))
+	}
+	return conn, err
+}
+
 func accept(ln *net.TCPListener, reserved int) (net.Conn, error) {
 	if err := checkFreeFiles(reserved); err != nil {
 		return nil, &net.OpError{Op: "accept", Net: "tcp", Addr: ln.Addr(), Err: err}

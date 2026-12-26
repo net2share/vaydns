@@ -222,6 +222,8 @@ Default:
 
 .It Fl udp-timeout Ar DURATION
 Per-query UDP response timeout.
+Then the worker goes on with the next query.
+A response that arrives within 5 seconds of the query can still be used.
 Only applies when using
 .Fl udp
 without
