@@ -103,7 +103,7 @@ func TestSendLoopRepeats(t *testing.T) {
 		}
 		resp, _ := responseFor(&query, testDomain)
 		start := time.Now()
-		ch <- &record{resp, client.LocalAddr(), id}
+		ch <- &record{resp, client.LocalAddr(), id, &answer{}}
 		buf := make([]byte, 4096)
 		client.SetReadDeadline(time.Now().Add(20 * time.Second))
 		n, err := client.Read(buf)
