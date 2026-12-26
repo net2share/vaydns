@@ -2,8 +2,10 @@ package main
 
 import (
 	"bufio"
+	"net"
 	"os"
 	"os/exec"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -22,6 +24,17 @@ func TestMain(m *testing.M) {
 
 func TestStart(t *testing.T) {
 	const started = "effective MTU" // logged after all checks
+	const itself = "is an address that the server itself listens on"
+	// An address of this machine that is not a loopback one, if it has one.
+	own := "127.0.0.1"
+	addrs, _ := net.InterfaceAddrs()
+	for _, a := range addrs {
+		if ipNet, ok := a.(*net.IPNet); ok && !ipNet.IP.IsLoopback() && ipNet.IP.To4() != nil {
+			own = ipNet.IP.String()
+			break
+		}
+	}
+	// PORT stands for a free port, and OWN for this address.
 	for _, test := range []struct {
 		args     string
 		expected string // part of the output
@@ -51,31 +64,101 @@ func TestStart(t *testing.T) {
 		{"-dnstt-compat -keepalive 10s", started, true},
 		{"-dnstt-compat -keepalive 2m", "-keepalive (2m0s) must be less than -idle-timeout (2m0s)", false},
 		{"-dnstt-compat -idle-timeout 10s", "-keepalive (10s) must be less than -idle-timeout (10s)", false},
+		{"-udp 127.0.0.1:PORT -fallback 127.0.0.1:PORT", itself, false},
+		{"-udp :PORT -fallback 127.0.0.1:PORT", itself, false},
+		{"-udp :PORT -fallback OWN:PORT", itself, false},
+		{"-udp 127.0.0.1:PORT -fallback 127.0.0.2:PORT", started, true},
 	} {
 		t.Run(test.args, func(t *testing.T) {
-			args := append([]string{"-udp", "127.0.0.1:0", "-domain", "t.example.com",
-				"-privkey", strings.Repeat("01", 32), "-upstream", "127.0.0.1:9"}, strings.Fields(test.args)...)
-			cmd := exec.Command(os.Args[0], args...)
-			cmd.Env = append(os.Environ(), runServer+"=1")
-			stderr, err := cmd.StderrPipe()
-			if err != nil {
-				t.Fatal(err)
-			}
-			if err := cmd.Start(); err != nil {
-				t.Fatal(err)
-			}
-			defer cmd.Wait()
-			defer cmd.Process.Kill()
-			timer := time.AfterFunc(20*time.Second, func() { cmd.Process.Kill() })
-			defer timer.Stop()
-
-			var output string
-			for lines := bufio.NewScanner(stderr); !strings.Contains(output, started) && lines.Scan(); {
-				output += lines.Text() + "\n"
+			output := "opening UDP listener"
+			for try := 0; try < 3 && strings.Contains(output, "opening UDP listener"); try++ { // the port may be taken again
+				output = runServerProgram(t, started, strings.NewReplacer("PORT", freePort(t), "OWN", own).Replace(test.args))
 			}
 			if !strings.Contains(output, test.expected) || strings.Contains(output, started) != test.starts {
 				t.Errorf("expected %q, got:\n%s", test.expected, output)
 			}
 		})
+	}
+}
+
+// runServerProgram starts a server with args, and stops it when it has logged started.
+// It returns the log.
+func runServerProgram(t *testing.T, started, args string) (output string) {
+	t.Helper()
+	cmd := exec.Command(os.Args[0], append([]string{"-udp", "127.0.0.1:0", "-domain", "t.example.com",
+		"-privkey", strings.Repeat("01", 32), "-upstream", "127.0.0.1:9"}, strings.Fields(args)...)...)
+	cmd.Env = append(os.Environ(), runServer+"=1")
+	stderr, err := cmd.StderrPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer cmd.Wait()
+	defer cmd.Process.Kill()
+	timer := time.AfterFunc(20*time.Second, func() { cmd.Process.Kill() })
+	defer timer.Stop()
+	for lines := bufio.NewScanner(stderr); !strings.Contains(output, started) && lines.Scan(); {
+		output += lines.Text() + "\n"
+	}
+	return output
+}
+
+// freePort returns a UDP port that nobody uses at the moment.
+func freePort(t *testing.T) string {
+	t.Helper()
+	conn, err := net.ListenPacket("udp", ":0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	return strconv.Itoa(conn.LocalAddr().(*net.UDPAddr).Port)
+}
+
+func TestIsListenAddr(t *testing.T) {
+	local := []net.Addr{
+		&net.IPNet{IP: net.ParseIP("192.0.2.1")},
+		&net.IPNet{IP: net.ParseIP("2001:db8::1")},
+	}
+	for _, test := range []struct {
+		listen, addr string
+		expected     bool
+	}{
+		{"127.0.0.1:53", "127.0.0.1:53", true},
+		{"192.0.2.1:53", "192.0.2.1:53", true},
+		{"[2001:db8::1]:53", "[2001:db8::1]:53", true},
+		{"127.0.0.1:53", "127.0.0.1:5353", false},
+		{"127.0.0.1:53", "127.0.0.2:53", false},
+		{"192.0.2.1:53", "127.0.0.1:53", false},
+		{"[::1]:53", ":53", true},
+		{"[::1]:53", "0.0.0.0:53", true},
+		{"192.0.2.1:53", ":53", false},
+		// Listening on all addresses, as with -udp :53.
+		{"[::]:53", "127.0.0.1:53", true},
+		{"[::]:53", "127.0.1.1:53", true},
+		{"[::]:53", "[::1]:53", true},
+		{"[::]:53", ":53", true},
+		{"[::]:53", "0.0.0.0:53", true},
+		{"[::]:53", "[::]:53", true},
+		{"0.0.0.0:53", "127.0.0.1:53", true},
+		{"[::]:53", "192.0.2.1:53", true},
+		{"[::]:53", "[2001:db8::1]:53", true},
+		{"[::]:53", "192.0.2.2:53", false},
+		{"[::]:53", "[2001:db8::2]:53", false},
+		{"[::]:53", "127.0.0.1:8888", false},
+		{"[::]:53", "192.0.2.1:8888", false},
+	} {
+		listen, err := net.ResolveUDPAddr("udp", test.listen)
+		if err != nil {
+			t.Fatal(err)
+		}
+		addr, err := net.ResolveUDPAddr("udp", test.addr)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := isListenAddr(addr, listen, local); got != test.expected {
+			t.Errorf("listening on %s, %s: got %v, expected %v", test.listen, test.addr, got, test.expected)
+		}
 	}
 }
