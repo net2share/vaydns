@@ -123,6 +123,7 @@ Default:
 Some recursive resolvers only support a maximum of 512.
 You will know you need to use this option when you see messages like:
 .Dl FORMERR: requester payload size 512 is too small (minimum 1232)
+Values above 4096 count as 4096, the largest response that clients accept.
 
 .It Fl idle-timeout Ar DURATION
 Session idle timeout.
