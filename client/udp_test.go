@@ -79,7 +79,12 @@ func (r *testResolver) received() uint16 {
 // waitIdle waits until the worker has given up on its query.
 func (r *testResolver) waitIdle() {
 	r.t.Helper()
-	for i := 0; r.c.sockets.Load() != 0; i++ {
+	idle := func() bool {
+		r.c.closing.Lock()
+		defer r.c.closing.Unlock()
+		return int(r.c.sockets.Load()) == len(r.c.idle)
+	}
+	for i := 0; !idle(); i++ {
 		if i == 1000 {
 			r.t.Fatal("the worker still waits for an answer")
 		}
@@ -303,17 +308,21 @@ func TestForgedAnswers(t *testing.T) {
 		rrType       uint16
 		data         [][]byte
 		acceptErrors bool
+		perSocket    int
 	}{
-		{"txt", dns.RRTypeTXT, [][]byte{dns.EncodeRDataTXT(payload)}, false},
-		{"null", dns.RRTypeNULL, [][]byte{payload}, false},
-		{"cname", dns.RRTypeCNAME, [][]byte{cname}, false},
-		{"a", dns.RRTypeA, dns.EncodeRDataA(payload), false},
-		{"aaaa", dns.RRTypeAAAA, dns.EncodeRDataAAAA(payload), false},
-		{"txt", dns.RRTypeTXT, nil, true},
+		{"txt", dns.RRTypeTXT, [][]byte{dns.EncodeRDataTXT(payload)}, false, 1},
+		{"null", dns.RRTypeNULL, [][]byte{payload}, false, 1},
+		{"cname", dns.RRTypeCNAME, [][]byte{cname}, false, 1},
+		{"a", dns.RRTypeA, dns.EncodeRDataA(payload), false, 1},
+		{"aaaa", dns.RRTypeAAAA, dns.EncodeRDataAAAA(payload), false, 1},
+		{"txt", dns.RRTypeTXT, nil, true, 1},
+		{"txt", dns.RRTypeTXT, [][]byte{dns.EncodeRDataTXT(payload)}, false, 10},
+		{"txt", dns.RRTypeTXT, nil, true, keepSocket},
 	} {
 		r := newTestResolver(t, nil)
 		r.c.responseTimeout = time.Minute
 		r.c.ignoreErrors = !test.acceptErrors
+		r.c.perSocket = test.perSocket
 		tunnel := &Tunnel{
 			TunnelServer: TunnelServer{RecordType: test.recordType},
 			resolverConn: r.c, remoteAddr: r.LocalAddr(), forgedStats: r.c.forgedStats,

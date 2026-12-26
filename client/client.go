@@ -100,6 +100,13 @@ type Resolver struct {
 	UDPSharedSocket bool          // use single shared socket instead of per-query
 	UDPTimeout      time.Duration // per-query response timeout (0 = DefaultUDPResponseTimeout)
 	UDPAcceptErrors bool          // accept the first response, also an error or an empty one (default: filter)
+
+	// UDPQueriesPerSocket is how many queries a worker sends from one socket,
+	// and so from one source port, before it opens a new one (0 = 1). With -1
+	// a worker keeps its socket until the socket fails, and does not pause after
+	// a query without answer: only for a resolver on the same computer. It has
+	// no effect with UDPSharedSocket.
+	UDPQueriesPerSocket int
 }
 
 // NewResolver creates a Resolver with the given type and address.
@@ -395,6 +402,7 @@ func (t *Tunnel) InitiateResolverConnection() error {
 			if err != nil {
 				return err
 			}
+			conn.perSocket = r.UDPQueriesPerSocket
 			t.forgedStats = forgedStats
 			t.resolverConn = conn
 		}
@@ -845,7 +853,7 @@ func (t *Tunnel) reservedFiles(locals int) int {
 
 // accept is like ln.Accept, but it already returns an error about too many open
 // files when fewer than t.reservedFiles(locals) more files can be opened. Sockets
-// that only wait for a late DNS answer make room first.
+// that only wait for a late DNS answer, and those of idle workers, make room first.
 func (t *Tunnel) accept(ln *net.TCPListener, locals int) (net.Conn, error) {
 	conn, err := accept(ln, t.reservedFiles(locals))
 	if c, ok := t.resolverConn.(*UDPPacketConn); ok && (errors.Is(err, syscall.EMFILE) || errors.Is(err, syscall.ENFILE)) {

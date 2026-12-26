@@ -8,13 +8,19 @@ import (
 	"time"
 )
 
-// The sockets that wait for a late answer do not keep local connections away,
-// even if they take all files while accept waits.
+// The sockets that wait for a late answer, and those of idle workers, do not keep
+// local connections away, even if they take all files while accept waits.
 func TestAcceptClosesLateSockets(t *testing.T) {
 	for _, test := range []struct {
 		name  string
 		delay time.Duration
-	}{{"before", 0}, {"meanwhile", 200 * time.Millisecond}} {
+		idle  bool
+	}{
+		{"before", 0, false},
+		{"meanwhile", 200 * time.Millisecond, false},
+		{"idle before", 0, true},
+		{"idle meanwhile", 200 * time.Millisecond, true},
+	} {
 		t.Run(test.name, func(t *testing.T) {
 			ln, err := net.ListenTCP("tcp", &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)})
 			if err != nil {
@@ -35,7 +41,7 @@ func TestAcceptClosesLateSockets(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer syscall.Setrlimit(syscall.RLIMIT_NOFILE, &limit)
-			c := &UDPPacketConn{numWorkers: 100, late: make(chan net.PacketConn, 256)}
+			c := &UDPPacketConn{numWorkers: 100, late: make(chan net.PacketConn, 256), idle: make(map[*keptSocket]bool)}
 			defer c.closeLate()
 			useAllFiles := func() {
 				for {
@@ -47,7 +53,14 @@ func TestAcceptClosesLateSockets(t *testing.T) {
 						t.Error(err)
 						return
 					}
-					c.late <- conn
+					if test.idle {
+						c.sockets.Add(1)
+						c.closing.Lock()
+						c.idle[&keptSocket{conn: conn}] = true
+						c.closing.Unlock()
+					} else {
+						c.late <- conn
+					}
 				}
 			}
 			if test.delay == 0 {
