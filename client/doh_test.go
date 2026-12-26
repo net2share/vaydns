@@ -325,7 +325,7 @@ func TestDoHParallelRequests(t *testing.T) {
 					t.Errorf("%d connections with %d requests at the same time, expected 4 with 8", opened, most)
 				}
 			}
-			tunnel.closeTransportLayers()
+			tunnel.transport.close()
 			eventually(t, "a connection is still open", func() bool { return srv.closed.Load() == srv.opened.Load() })
 		})
 	}
@@ -698,7 +698,7 @@ func TestDoHNewConnectionAfterReconnect(t *testing.T) {
 					conn.WriteTo([]byte("slow"), turbotunnel.DummyAddr{})
 					eventually(t, "no request is under way", func() bool { return srv.underWay.Load() == 1 })
 				}
-				tunnel.closeTransportLayers()
+				tunnel.transport.close()
 				if slow {
 					time.Sleep(20 * time.Millisecond)
 					release <- struct{}{}
@@ -885,7 +885,7 @@ func TestDoHFewerRequestsAfterRefusal(t *testing.T) {
 	var conn *HTTPPacketConn
 	reconnect := func() {
 		t.Helper()
-		tunnel.closeTransportLayers()
+		tunnel.transport.close()
 		conn = connect(t, tunnel)
 		exchange(t, conn, 1)
 	}

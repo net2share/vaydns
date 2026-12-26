@@ -1,7 +1,6 @@
 package main
 
 import (
-	"encoding/hex"
 	"fmt"
 	"io"
 	"net"
@@ -17,9 +16,6 @@ import (
 	log "github.com/sirupsen/logrus"
 
 	"github.com/net2share/vaydns/client"
-	"github.com/net2share/vaydns/dns"
-	"github.com/net2share/vaydns/noise"
-	"github.com/net2share/vaydns/turbotunnel"
 )
 
 const (
@@ -61,56 +57,13 @@ func runClient(t *testing.T, resolverAddr, pubkey, listenAddr string) {
 // acceptedLine is what the client logs for every connection it accepts.
 var acceptedLine = regexp.MustCompile(`msg="stream [0-9a-f]+:[0-9]+ ready"`)
 
-// echo sends a message over conn and waits until it comes back.
-func echo(conn net.Conn) error {
-	conn.SetDeadline(time.Now().Add(20 * time.Second))
-	if _, err := conn.Write([]byte("message")); err != nil {
-		return err
-	}
-	_, err := io.ReadFull(conn, make([]byte, len("message")))
-	return err
-}
-
 func TestClientWithoutFreeFiles(t *testing.T) {
 	const env = "VAYDNS_TEST_CLIENT"
 	if args := strings.Fields(os.Getenv(env)); len(args) == 3 {
 		runClient(t, args[0], args[1], args[2])
 	}
 
-	// A server, with an upstream that sends back what it receives.
-	upstream, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer upstream.Close()
-	go func() {
-		for {
-			conn, err := upstream.Accept()
-			if err != nil {
-				return
-			}
-			go func() {
-				defer conn.Close()
-				io.Copy(conn, conn)
-			}()
-		}
-	}()
-	privkey, err := noise.GeneratePrivkey()
-	if err != nil {
-		t.Fatal(err)
-	}
-	pubkey := hex.EncodeToString(noise.PubkeyFromPrivkey(privkey))
-	domain, err := dns.ParseName("t.example.com")
-	if err != nil {
-		t.Fatal(err)
-	}
-	dnsConn, err := net.ListenPacket("udp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer dnsConn.Close()
-	go run(privkey, domain, upstream.Addr().String(), dnsConn, nil, nil, defaultIdleTimeout, defaultKeepAlive,
-		100, 100, turbotunnel.QueueOverflowDrop, turbotunnel.WireConfig{ClientIDSize: 2})
+	resolverAddr, pubkey := newEchoServer(t)
 
 	// The client. It listens on a port that was free a moment ago, on an
 	// address that no other process uses.
@@ -126,7 +79,7 @@ func TestClientWithoutFreeFiles(t *testing.T) {
 	}
 	defer logFile.Close()
 	cmd := exec.Command(os.Args[0], "-test.run=^TestClientWithoutFreeFiles$")
-	cmd.Env = append(os.Environ(), fmt.Sprintf("%s=%v %s %s", env, dnsConn.LocalAddr(), pubkey, addr))
+	cmd.Env = append(os.Environ(), fmt.Sprintf("%s=%s %s %s", env, resolverAddr, pubkey, addr))
 	cmd.Stdout, cmd.Stderr = logFile, logFile
 	stdin, err := cmd.StdinPipe()
 	if err != nil {

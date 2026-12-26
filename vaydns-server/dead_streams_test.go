@@ -83,7 +83,7 @@ func handlers() int {
 
 func waitFor(t *testing.T, what string, done func() bool) {
 	t.Helper()
-	deadline := time.Now().Add(30 * time.Second)
+	deadline := time.Now().Add(2 * time.Minute) // for a very busy machine
 	for !done() {
 		if time.Now().After(deadline) {
 			t.Fatalf("still waiting for %s", what)

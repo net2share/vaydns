@@ -79,6 +79,8 @@ return t.ListenAndServe("127.0.0.1:7000") // blocks, handles reconnection
 
 `ListenAndServe` opens a local TCP listener, creates tunnel sessions with automatic reconnection on failure, and forwards connections through the tunnel.
 
+To stop it, call `t.Close()` from another goroutine: it closes the listener and all connections, and `ListenAndServe` returns an error that wraps `net.ErrClosed`. Or use `ListenAndServeContext`, which also ends when its context is done. Data that a slow program has not taken yet is lost then. A closed tunnel can be started again; change its settings only after `ListenAndServe` has returned. Do not mix `ListenAndServe` with the single steps on one tunnel: each has a session of its own.
+
 ## Key types
 
 | Type | Description |
