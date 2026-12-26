@@ -136,7 +136,7 @@ Required.
 
 .It Fl idle-timeout Ar DURATION
 Session idle timeout.
-If no data is received from the server within this period,
+If no data is received from the server for 1.5 times this period,
 the session is considered dead and the client reconnects.
 Must match the server's
 .Fl idle-timeout .

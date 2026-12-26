@@ -34,32 +34,7 @@ func TestSmuxFrameSize(t *testing.T) {
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
-			privkey, err := noise.GeneratePrivkey()
-			if err != nil {
-				t.Fatal(err)
-			}
-			addr := turbotunnel.DummyAddr{}
-			client := turbotunnel.NewQueuePacketConn(addr, 0, 0, "")
-			server := turbotunnel.NewQueuePacketConn(addr, 0, 0, "")
-			defer server.Close()
-			for from, to := range map[*turbotunnel.QueuePacketConn]*turbotunnel.QueuePacketConn{client: server, server: client} {
-				go func() {
-					for {
-						select {
-						case p := <-from.OutgoingQueue(addr):
-							to.QueueIncoming(p, addr)
-						case <-from.Closed():
-							return
-						}
-					}
-				}()
-			}
-			ln, err := kcp.ServeConn(nil, 0, 0, server)
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer ln.Close()
-
+			tunnel, ln, privkey := newTunnelInMemory(t)
 			const upload = 100_000
 			largest := make(chan int, 1)
 			go func() {
@@ -90,9 +65,6 @@ func TestSmuxFrameSize(t *testing.T) {
 				largest <- size
 			}()
 
-			tunnel := &Tunnel{transport: transport{remoteAddr: addr, dnsPacketConn: &DNSPacketConn{QueuePacketConn: client}}}
-			tunnel.TunnelServer.decodedNoisePubKey = noise.PubkeyFromPrivkey(privkey)
-			defer tunnel.Close()
 			if err := open(tunnel); err != nil {
 				t.Fatal(err)
 			}
@@ -137,7 +109,7 @@ func TestStalledStreams(t *testing.T) {
 		}
 	}()
 
-	tunnel := &Tunnel{noiseChannel: clientConn}
+	tunnel := &Tunnel{noiseChannel: clientConn, live: newLiveness()}
 	defer tunnel.Close()
 	if err := tunnel.InitiateSmuxSession(); err != nil {
 		t.Fatal(err)
@@ -165,4 +137,36 @@ func TestStalledStreams(t *testing.T) {
 	if err := read(3 << 20); err != nil {
 		t.Fatalf("with %d stalled streams: %v", stalled, err)
 	}
+}
+
+// newTunnelInMemory returns a tunnel whose packets go straight to a server's KCP
+// listener, and that server's private key.
+func newTunnelInMemory(t *testing.T) (*Tunnel, *kcp.Listener, []byte) {
+	privkey, err := noise.GeneratePrivkey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := turbotunnel.DummyAddr{}
+	client := turbotunnel.NewQueuePacketConn(addr, 0, 0, "")
+	server := turbotunnel.NewQueuePacketConn(addr, 0, 0, "")
+	for from, to := range map[*turbotunnel.QueuePacketConn]*turbotunnel.QueuePacketConn{client: server, server: client} {
+		go func() {
+			for {
+				select {
+				case p := <-from.OutgoingQueue(addr):
+					to.QueueIncoming(p, addr)
+				case <-from.Closed():
+					return
+				}
+			}
+		}()
+	}
+	ln, err := kcp.ServeConn(nil, 0, 0, server)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tunnel := &Tunnel{transport: transport{remoteAddr: addr, dnsPacketConn: &DNSPacketConn{QueuePacketConn: client}}}
+	tunnel.TunnelServer.decodedNoisePubKey = noise.PubkeyFromPrivkey(privkey)
+	t.Cleanup(func() { tunnel.Close(); ln.Close(); server.Close() })
+	return tunnel, ln, privkey
 }
