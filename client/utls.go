@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
 	"sync"
 
@@ -85,6 +86,10 @@ func UTLSDialContext(ctx context.Context, network, addr string, config *utls.Con
 		return nil, err
 	}
 	uconn := utls.UClient(conn, config, *id)
+	if err := fixRandomHello(uconn); err != nil {
+		uconn.Close()
+		return nil, err
+	}
 	// We must call Handshake before returning, or else the UConn may not
 	// actually use the selected ClientHelloID. It depends on whether a Read
 	// or a Write happens first. If a Read happens first, the connection
@@ -97,6 +102,56 @@ func UTLSDialContext(ctx context.Context, network, addr string, config *utls.Con
 		return nil, err
 	}
 	return uconn, nil
+}
+
+// fixRandomHello takes out of a randomized hello what would make the handshake
+// fail: X25519MLKEM768 without its key share and a P-256 key share next to an
+// X25519 one, which uTLS cannot handle if the server picks them, and key shares
+// for groups that are not listed, which OpenSSL refuses. uTLS draws the two
+// lists independently. With TLS 1.3, it also takes out SCT if the hello asks for
+// OCSP as well: when a server such as Cloudflare sends the SCTs first, uTLS
+// computes a wrong hash (https://github.com/refraction-networking/utls/pull/445).
+// Other hellos are left as they are.
+func fixRandomHello(uconn *utls.UConn) error {
+	switch uconn.ClientHelloID.Client {
+	case utls.HelloRandomized.Client, utls.HelloRandomizedALPN.Client, utls.HelloRandomizedNoALPN.Client:
+	default:
+		return nil
+	}
+	// Generate the hello now, so that it can be changed before it is sent.
+	if err := uconn.BuildHandshakeState(); err != nil {
+		return err
+	}
+	var curves *utls.SupportedCurvesExtension
+	shares := &utls.KeyShareExtension{} // hellos below TLS 1.3 have none
+	tls13, ocsp := false, false
+	for _, ext := range uconn.Extensions {
+		switch ext := ext.(type) {
+		case *utls.SupportedCurvesExtension:
+			curves = ext
+		case *utls.KeyShareExtension:
+			shares, tls13 = ext, true
+		case *utls.StatusRequestExtension:
+			ocsp = true
+		}
+	}
+	if tls13 && ocsp {
+		uconn.Extensions = slices.DeleteFunc(uconn.Extensions, func(ext utls.TLSExtension) bool {
+			_, isSCT := ext.(*utls.SCTExtension)
+			return isSCT
+		})
+	}
+	has := func(group utls.CurveID) bool {
+		return slices.ContainsFunc(shares.KeyShares, func(s utls.KeyShare) bool { return s.Group == group })
+	}
+	if !has(utls.X25519MLKEM768) {
+		curves.Curves = slices.DeleteFunc(curves.Curves, func(c utls.CurveID) bool { return c == utls.X25519MLKEM768 })
+	}
+	shares.KeyShares = slices.DeleteFunc(shares.KeyShares, func(s utls.KeyShare) bool { return !slices.Contains(curves.Curves, s.Group) })
+	if has(utls.X25519) {
+		shares.KeyShares = slices.DeleteFunc(shares.KeyShares, func(s utls.KeyShare) bool { return s.Group == utls.CurveP256 })
+	}
+	return nil
 }
 
 // The goal of utlsRoundTripper is: provide an http.RoundTripper abstraction
