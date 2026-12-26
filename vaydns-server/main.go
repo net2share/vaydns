@@ -2,7 +2,7 @@
 //
 // Usage:
 //
-//	vaydns-server -gen-key [-privkey-file PRIVKEYFILE] [-pubkey-file PUBKEYFILE]
+//	vaydns-server -gen-key [-force] [-privkey-file PRIVKEYFILE] [-pubkey-file PUBKEYFILE]
 //	vaydns-server -udp ADDR [-privkey PRIVKEY|-privkey-file PRIVKEYFILE] [-fallback FALLBACKADDR] -domain DOMAIN -upstream UPSTREAMADDR
 //
 // Example:
@@ -17,7 +17,8 @@
 // To generate a persistent server private key, first run with the -gen-key
 // option. By default the generated private and public keys are printed to
 // standard output. To save them to files instead, use the -privkey-file and
-// -pubkey-file options.
+// -pubkey-file options. A file that exists and is not empty is replaced only
+// with -force.
 //
 //	vaydns-server -gen-key
 //	vaydns-server -gen-key -privkey-file server.key -pubkey-file server.pub
@@ -158,10 +159,22 @@ func (s *ServerStats) log() {
 // privkeyFilename and pubkeyFilename are respectively empty, it prints the
 // corresponding key to standard output; otherwise it saves the key to the given
 // file name. The private key is saved with mode 0400 and the public key is
-// saved with 0666 (before umask). Existing files are overwritten and keep their
-// mode. In case of any error, it attempts to delete any files it has created
+// saved with 0666 (before umask). If one of the files exists and is not empty,
+// both stay as they are, unless force is set. Existing files that are written
+// keep their mode. With force, an existing file is replaced by a new one once
+// both keys are written, where that is possible; other hard links of it keep the
+// old key. In case of any error, it attempts to delete any files it has created
 // before returning.
-func generateKeypair(privkeyFilename, pubkeyFilename string) (err error) {
+func generateKeypair(privkeyFilename, pubkeyFilename string, force bool) (err error) {
+	// Check both files before anything is written.
+	if !force {
+		for _, filename := range []string{privkeyFilename, pubkeyFilename} {
+			if err := checkNotOverwritten(filename); err != nil {
+				return err
+			}
+		}
+	}
+
 	// Filenames to delete in case of error (avoid leaving partially written
 	// files).
 	var toDelete []string
@@ -183,6 +196,14 @@ func generateKeypair(privkeyFilename, pubkeyFilename string) (err error) {
 	}
 	pubkey := noise.PubkeyFromPrivkey(privkey)
 
+	// Whether two names are of one file is found out below for new ones.
+	differentFiles := errors.New("the private and the public key need different files")
+	if a, err := os.Stat(privkeyFilename); err == nil && a.Mode().IsRegular() {
+		if b, err := os.Stat(pubkeyFilename); err == nil && os.SameFile(a, b) {
+			return differentFiles
+		}
+	}
+
 	// Open both files before writing, so that existing keys stay as they are
 	// if one of them cannot be opened.
 	open := func(filename string, perm os.FileMode) (*os.File, error) {
@@ -201,40 +222,53 @@ func generateKeypair(privkeyFilename, pubkeyFilename string) (err error) {
 		}
 		return f, err
 	}
-	var privkeyFile, pubkeyFile *os.File
-	if privkeyFilename != "" {
-		privkeyFile, err = open(privkeyFilename, 0400)
-		if err != nil {
+	privFile := &keyFile{name: privkeyFilename, perm: 0400, key: privkey}
+	pubFile := &keyFile{name: pubkeyFilename, perm: 0666, key: pubkey}
+	defer privFile.discard()
+	defer pubFile.discard()
+	for _, file := range []*keyFile{privFile, pubFile} {
+		if file.name == "" {
+			continue
+		}
+		if file == pubFile && privFile.f != nil && isSameRegularFile(privFile.f, file.name) {
+			return differentFiles
+		}
+		// With force, an existing file is not touched before both keys are
+		// written.
+		if force {
+			if file.replacement, err = prepareReplacement(file.name, keyLine(file.key)); err != nil {
+				return err
+			}
+			if file.replacement != nil {
+				continue
+			}
+		}
+		created := len(toDelete)
+		if file.f, err = open(file.name, file.perm); err != nil {
 			return err
 		}
-		defer privkeyFile.Close()
-	}
-	if pubkeyFilename != "" {
-		if privkeyFile != nil && isSameRegularFile(privkeyFile, pubkeyFilename) {
-			return errors.New("the private and the public key need different files")
-		}
-		pubkeyFile, err = open(pubkeyFilename, 0666)
-		if err != nil {
-			return err
-		}
-		defer pubkeyFile.Close()
+		file.created = len(toDelete) > created
 	}
 
 	// The public key is written first, so that an existing private key stays if
 	// that fails. Where both go to one stream, the private key stays first.
-	files := []struct {
-		f   *os.File
-		key []byte
-	}{{pubkeyFile, pubkey}, {privkeyFile, privkey}}
-	if privkeyFile != nil && pubkeyFile != nil && isSameStream(privkeyFile, pubkeyFile) {
+	files := []*keyFile{pubFile, privFile}
+	if privFile.f != nil && pubFile.f != nil && isSameStream(privFile.f, pubFile.f) {
 		slices.Reverse(files)
 	}
 	for _, file := range files {
 		if file.f != nil {
+			// Whether a file that stays gets a new key.
+			info, err := file.f.Stat()
+			stays := !file.created && err == nil && info.Mode().IsRegular()
 			if err := writeKeyFile(file.f, file.key); err != nil {
-				return err
+				return mismatch(err, pubFile, privFile)
 			}
+			file.changed = stays
 		}
+	}
+	if err := replaceKeyFiles(pubFile, privFile); err != nil {
+		return mismatch(err, pubFile, privFile)
 	}
 
 	// All good, allow the written files to remain.
@@ -252,6 +286,17 @@ func generateKeypair(privkeyFilename, pubkeyFilename string) (err error) {
 	}
 
 	return nil
+}
+
+// checkNotOverwritten returns an error if writing a key to filename would
+// overwrite something. That is not so for a new or empty file, or for a device
+// or a pipe.
+func checkNotOverwritten(filename string) error {
+	info, err := os.Stat(filename)
+	if err != nil || !info.Mode().IsRegular() || info.Size() == 0 {
+		return nil // opening it reports other errors
+	}
+	return fmt.Errorf("%s exists and is not empty; -force replaces it", filename)
 }
 
 // isSameRegularFile reports whether filename names the regular file f.
@@ -272,7 +317,12 @@ func isSameStream(a, b *os.File) bool {
 // cut to the length of the key only after that, so that it keeps its content if
 // the write fails.
 func writeKeyFile(f *os.File, key []byte) error {
-	err := noise.WriteKey(f, key)
+	return writeKeyContent(f, keyLine(key))
+}
+
+// writeKeyContent is writeKeyFile with the key in the form of a file.
+func writeKeyContent(f *os.File, content []byte) error {
+	_, err := f.Write(content)
 	var info os.FileInfo
 	if err == nil {
 		info, err = f.Stat()
@@ -1453,6 +1503,7 @@ var version = "dev"
 func main() {
 	var showVersion bool
 	var genKey bool
+	var force bool
 	var domainArg string
 	var upstream string
 	var privkeyFilename string
@@ -1471,7 +1522,7 @@ func main() {
 
 	flag.Usage = func() {
 		fmt.Fprintf(flag.CommandLine.Output(), `Usage:
-  %[1]s -gen-key -privkey-file PRIVKEYFILE -pubkey-file PUBKEYFILE
+  %[1]s -gen-key [-force] -privkey-file PRIVKEYFILE -pubkey-file PUBKEYFILE
   %[1]s -udp ADDR -privkey-file PRIVKEYFILE [-fallback FALLBACKADDR] -domain DOMAIN -upstream UPSTREAMADDR
 
 Example:
@@ -1483,6 +1534,7 @@ Example:
 		flag.PrintDefaults()
 	}
 	flag.BoolVar(&genKey, "gen-key", false, "generate a server keypair; print to stdout or save to files")
+	flag.BoolVar(&force, "force", false, "with -gen-key, replace key files that exist and are not empty")
 	flag.IntVar(&maxUDPPayload, "mtu", maxUDPPayload, "maximum size of DNS responses")
 	flag.StringVar(&privkeyString, "privkey", "", fmt.Sprintf("server private key (%d hex digits)", noise.KeyLen*2))
 	flag.StringVar(&privkeyFilename, "privkey-file", "", "read server private key from file (with -gen-key, write to file)")
@@ -1536,7 +1588,7 @@ Example:
 			flag.Usage()
 			os.Exit(1)
 		}
-		if err := generateKeypair(privkeyFilename, pubkeyFilename); err != nil {
+		if err := generateKeypair(privkeyFilename, pubkeyFilename, force); err != nil {
 			fmt.Fprintf(os.Stderr, "cannot generate keypair: %v\n", err)
 			os.Exit(1)
 		}
@@ -1611,6 +1663,10 @@ Example:
 
 		if pubkeyFilename != "" {
 			fmt.Fprintf(os.Stderr, "-pubkey-file may only be used with -gen-key\n")
+			os.Exit(1)
+		}
+		if force {
+			fmt.Fprintf(os.Stderr, "-force may only be used with -gen-key\n")
 			os.Exit(1)
 		}
 

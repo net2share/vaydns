@@ -6,6 +6,7 @@ import (
 	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"testing"
 
@@ -15,34 +16,52 @@ import (
 func TestGenerateKeypairFullDisk(t *testing.T) {
 	privkey := filepath.Join(t.TempDir(), "server.key")
 	writeTestFile(t, privkey, "old key\n")
-	if err := generateKeypair(privkey, "/dev/full"); err == nil {
+	if err := generateKeypair(privkey, "/dev/full", true); err == nil {
 		t.Fatal("expected an error")
 	}
 	checkContent(t, privkey, "old key\n")
 }
 
-// The limit of the file size counts for a whole process, so the key is written
-// by one of its own.
+// Written in place, the public key is first. If the private one then fails, the
+// message says that they do not belong together.
+func TestGenerateKeypairHalfWritten(t *testing.T) {
+	pubkey := filepath.Join(t.TempDir(), "server.pub")
+	writeTestFile(t, pubkey, "")
+	err := generateKeypair("/dev/full", pubkey, false)
+	if err == nil || !strings.Contains(err.Error(), "only "+pubkey+" has its new key") {
+		t.Errorf("got %v", err)
+	}
+	// Nothing is left of a file that was new.
+	err = generateKeypair("/dev/full", pubkey+".new", false)
+	if err == nil || strings.Contains(err.Error(), "new key") {
+		t.Errorf("new file: got %v", err)
+	}
+}
+
+// The limit of the file size counts for a whole process, so the keys are written
+// by one of its own. A full disk fails in the same way.
 func TestGenerateKeypairFailedWrite(t *testing.T) {
 	const env = "VAYDNS_TEST_KEY"
-	if name := os.Getenv(env); name != "" {
+	if dir := os.Getenv(env); dir != "" {
 		signal.Ignore(syscall.SIGXFSZ)
-		if err := syscall.Setrlimit(syscall.RLIMIT_FSIZE, &syscall.Rlimit{}); err != nil {
+		if err := syscall.Setrlimit(syscall.RLIMIT_FSIZE, &syscall.Rlimit{Cur: 10, Max: 10}); err != nil {
 			t.Fatal(err)
 		}
-		if err := generateKeypair(name, ""); err == nil {
+		if err := generateKeypair(filepath.Join(dir, "server.key"), filepath.Join(dir, "server.pub"), true); err == nil {
 			t.Fatal("expected an error")
 		}
 		return
 	}
-	privkey := filepath.Join(t.TempDir(), "server.key")
-	writeTestFile(t, privkey, "old key\n")
+	dir := t.TempDir()
+	privkey, pubkey := oldKeys(t, dir, 0400, 0444)
 	cmd := exec.Command(os.Args[0], "-test.run=^TestGenerateKeypairFailedWrite$")
-	cmd.Env = append(os.Environ(), env+"="+privkey)
+	cmd.Env = append(os.Environ(), env+"="+dir)
 	if out, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("%v: %s", err, out)
 	}
 	checkContent(t, privkey, "old key\n")
+	checkContent(t, pubkey, "old pubkey\n")
+	checkOnly(t, dir, "server.key", "server.pub")
 }
 
 // Both keys on one stream come in the same order as before.
@@ -57,7 +76,7 @@ func TestGenerateKeypairOneStream(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer f.Close()
-	if err := generateKeypair(name, name); err != nil {
+	if err := generateKeypair(name, name, false); err != nil {
 		t.Fatal(err)
 	}
 	r := bufio.NewReader(f)

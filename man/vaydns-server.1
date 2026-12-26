@@ -14,6 +14,7 @@
 
 .Nm
 .Fl gen-key
+.Op Fl force
 .Op Fl privkey-file Ar FILENAME
 .Op Fl pubkey-file Ar FILENAME
 
@@ -61,6 +62,13 @@ to a file.
 
 .It Fl gen-key
 Generate a server keypair.
+
+.It Fl force
+With
+.Fl gen-key ,
+replace key files that exist and are not empty.
+Without this option, both files stay as they are
+if one of them is such a file.
 
 .It Fl privkey-file Ar FILENAME
 With

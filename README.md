@@ -131,6 +131,7 @@ sudo ip6tables -t nat -I PREROUTING -i eth0 -p udp --dport 53 -j REDIRECT --to-p
 | `-privkey-file PATH` | Server private key file                                           | —          |
 | `-privkey HEX`       | Server private key as hex string                                  | —          |
 | `-gen-key`           | Generate a new keypair and exit                                   | —          |
+| `-force`             | With `-gen-key`, replace key files that exist and are not empty   | `false`    |
 | `-mtu N`             | Max UDP payload size for responses                                | `1232`     |
 | `-idle-timeout D`    | Session idle timeout (must match client)                          | `10s`      |
 | `-keepalive D`       | Keepalive ping interval (must match client, must be < idle-timeout) | `2s`      |
@@ -335,6 +336,8 @@ Generate and save keys to files:
 ```sh
 ./vaydns-server -gen-key -privkey-file server.key -pubkey-file server.pub
 ```
+
+If one of the files exists and is not empty, both stay as they are. `-force` replaces them. On Windows, a new file gets the permissions of its folder, not those of the one that it replaces: if you restricted those, set them again.
 
 Or use hex strings directly:
 
