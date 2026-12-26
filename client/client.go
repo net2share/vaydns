@@ -27,9 +27,11 @@ import (
 	"net/http"
 	"net/netip"
 	"net/url"
+	"os"
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -715,6 +717,8 @@ func (t *Tunnel) ListenAndServe(listenAddr string) error {
 		sem = make(chan struct{}, t.MaxStreams)
 	}
 
+	var lastWarning time.Time // about an error of accept
+	var locals atomic.Int32   // open local connections
 	for {
 		// Rebuild the transport stack from the resolver upward.
 		var transportErrCh <-chan error
@@ -756,9 +760,20 @@ func (t *Tunnel) ListenAndServe(listenAddr string) error {
 		sessionAlive := true
 		for sessionAlive {
 			ln.SetDeadline(time.Now().Add(t.SessionCheckInterval))
-			local, err := ln.Accept()
+			local, err := accept(ln, t.reservedFiles(int(locals.Load())))
 			if err != nil {
-				if ne, ok := err.(net.Error); ok && ne.Timeout() {
+				if ne, ok := err.(net.Error); ok && ne.Temporary() {
+					if !ne.Timeout() {
+						// For example, too many open files. This
+						// can last long, so do not warn each time.
+						logf := log.Debugf
+						if time.Since(lastWarning) >= 10*time.Second {
+							logf = log.Warnf
+							lastWarning = time.Now()
+						}
+						logf("%v; retrying in %v", err, t.SessionCheckInterval)
+						time.Sleep(t.SessionCheckInterval)
+					}
 					select {
 					case <-sessDone:
 						sessionAlive = false
@@ -788,7 +803,9 @@ func (t *Tunnel) ListenAndServe(listenAddr string) error {
 			default:
 			}
 
+			locals.Add(1)
 			go func(sess *smux.Session, conv uint32) {
+				defer locals.Add(-1)
 				if sem != nil {
 					sem <- struct{}{}
 					defer func() { <-sem }()
@@ -806,6 +823,43 @@ func (t *Tunnel) ListenAndServe(listenAddr string) error {
 		conn.Close()
 		t.closeTransportLayers()
 	}
+}
+
+// reservedFiles returns how many more files must be left for the connection to
+// the resolver when there are the given number of local connections. By default,
+// each query has a socket of its own, so every UDP worker needs a file. If there
+// are too few for that, the workers get as many as the local connections.
+func (t *Tunnel) reservedFiles(locals int) int {
+	const least = 16
+	c, ok := t.resolverConn.(*UDPPacketConn)
+	if !ok {
+		return least
+	}
+	return min(max(least, locals), c.numWorkers) - int(c.sockets.Load())
+}
+
+// accept is like ln.Accept, but it already returns an error about too many open
+// files when fewer than reserved more files can be opened.
+func accept(ln *net.TCPListener, reserved int) (net.Conn, error) {
+	if err := checkFreeFiles(reserved); err != nil {
+		return nil, &net.OpError{Op: "accept", Net: "tcp", Addr: ln.Addr(), Err: err}
+	}
+	return ln.Accept()
+}
+
+// checkFreeFiles returns an error if fewer than n more files can be opened.
+func checkFreeFiles(n int) error {
+	for ; n > 0; n -= 2 {
+		r, w, err := os.Pipe()
+		if errors.Is(err, syscall.EMFILE) || errors.Is(err, syscall.ENFILE) {
+			return errors.Unwrap(err)
+		}
+		if err == nil {
+			defer r.Close()
+			defer w.Close()
+		}
+	}
+	return nil
 }
 
 // createSession creates a KCP+Noise+smux session (used by ListenAndServe).
