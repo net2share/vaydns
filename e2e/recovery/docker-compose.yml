@@ -16,7 +16,7 @@ services:
     volumes:
       - keys:/keys
     command: >
-      sh -c "vaydns-server -gen-key -privkey-file /keys/server.key -pubkey-file /keys/server.pub"
+      sh -c "vaydns-server -gen-key -force -privkey-file /keys/server.key -pubkey-file /keys/server.pub"
 
   dns:
     image: coredns/coredns
