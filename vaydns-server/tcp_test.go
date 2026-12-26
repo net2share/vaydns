@@ -579,6 +579,26 @@ func smallResolver(t *testing.T, server string, overTCP, tooLarge *atomic.Int32)
 	return front.LocalAddr().String()
 }
 
+// listenUDPAndTCP listens on the same port for both. A port that is free for UDP may
+// be in use for TCP, so it tries several.
+func listenUDPAndTCP(t *testing.T) (net.PacketConn, net.Listener) {
+	t.Helper()
+	for i := 0; ; i++ {
+		conn, err := net.ListenPacket("udp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		ln, err := net.Listen("tcp", conn.LocalAddr().String())
+		if err == nil {
+			return conn, ln
+		}
+		conn.Close()
+		if i == 20 {
+			t.Fatal(err)
+		}
+	}
+}
+
 // A tunnel works through a resolver that needs DNS over TCP.
 func TestTunnelOverTCP(t *testing.T) {
 	upstream, err := net.Listen("tcp", "127.0.0.1:0")
@@ -595,15 +615,8 @@ func TestTunnelOverTCP(t *testing.T) {
 			go func() { defer conn.Close(); io.Copy(conn, conn) }()
 		}
 	}()
-	dnsConn, err := net.ListenPacket("udp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
+	dnsConn, dnsListener := listenUDPAndTCP(t)
 	addr := dnsConn.LocalAddr().String()
-	dnsListener, err := net.Listen("tcp", addr)
-	if err != nil {
-		t.Fatal(err)
-	}
 	privkey, err := noise.GeneratePrivkey()
 	if err != nil {
 		t.Fatal(err)

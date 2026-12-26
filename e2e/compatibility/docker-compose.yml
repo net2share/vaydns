@@ -1,0 +1,280 @@
+# The variables come from run.sh.
+networks:
+  dns-net:
+    internal: true # no query can get to the real DNS
+    ipam:
+      config:
+        - subnet: 192.0.2.0/24 # for examples only, so it is free on every machine
+  backend-net:
+    internal: true
+
+volumes:
+  keys:
+
+configs:
+  Corefile:
+    content: |
+      . {
+          file /root.zone
+      }
+  root.zone:
+    content: |
+      .                        300 SOA a.root-servers.net. nobody.invalid. 1 300 300 300 300
+      .                        300 NS  a.root-servers.net.
+      a.root-servers.net.      300 A   192.0.2.10
+      default.example.com.     300 NS  ns.default.example.com.
+      ns.default.example.com.  300 A   192.0.2.20
+      sized.example.com.       300 NS  ns.sized.example.com.
+      ns.sized.example.com.    300 A   192.0.2.21
+      released.example.com.    300 NS  ns.released.example.com.
+      ns.released.example.com. 300 A   192.0.2.22
+      compat.example.com.      300 NS  ns.compat.example.com.
+      ns.compat.example.com.   300 A   192.0.2.23
+      dnstt.example.com.       300 NS  ns.dnstt.example.com.
+      ns.dnstt.example.com.    300 A   192.0.2.24
+      a.example.com.           300 NS  ns.a.example.com.
+      ns.a.example.com.        300 A   192.0.2.25
+      aaaa.example.com.        300 NS  ns.aaaa.example.com.
+      ns.aaaa.example.com.     300 A   192.0.2.26
+      tcp.example.com.         300 NS  ns.tcp.example.com.
+      ns.tcp.example.com.      300 A   192.0.2.27
+  root.hints:
+    content: |
+      .                   300 NS a.root-servers.net.
+      a.root-servers.net. 300 A  192.0.2.10
+  named.conf:
+    content: |
+      tls local {
+          cert-file "/keys/tls.crt";
+          key-file "/tmp/tls.key";
+      };
+      options {
+          directory "/tmp";
+          listen-on { any; };
+          listen-on port 853 tls local { any; };
+          listen-on port 443 tls local http default { any; };
+          allow-recursion { any; };
+          dnssec-validation no;
+      };
+      server 192.0.2.27 {
+          tcp-only yes;
+      };
+      zone "." {
+          type hint;
+          file "/etc/root.hints";
+      };
+  unbound.conf:
+    content: |
+      server:
+          interface: 0.0.0.0
+          access-control: 0.0.0.0/0 allow
+          root-hints: /etc/root.hints
+          do-ip6: no
+  kresd.conf:
+    content: |
+      net.ipv6 = false
+      net.listen("0.0.0.0", 53, { kind = "dns" })
+      modules = { "hints > iterate" }
+      hints.root({ ["a.root-servers.net."] = "192.0.2.10" })
+      trust_anchors.remove(".")
+  nginx.conf:
+    content: |
+      server {
+          listen 80;
+          root /tmp;
+          dav_methods PUT;
+          client_max_body_size 10m;
+      }
+
+x-current: &current
+  build:
+    context: ../..
+    dockerfile: Dockerfile
+
+# The last release, and dnstt.
+x-released: &released
+  build:
+    dockerfile_inline: |
+      FROM golang:${GOLANG} AS dnstt
+      RUN CGO_ENABLED=0 go install www.bamsoftware.com/git/dnstt.git/dnstt-client@${DNSTT} www.bamsoftware.com/git/dnstt.git/dnstt-server@${DNSTT}
+      FROM alpine:${ALPINE}
+      RUN apk add --no-cache curl
+      COPY --from=dnstt /go/bin/* /usr/local/bin/
+      ARG TARGETARCH
+      ADD --chmod=755 https://github.com/net2share/vaydns/releases/download/${RELEASE}/vaydns-client-linux-$${TARGETARCH} /usr/local/bin/vaydns-client
+      ADD --chmod=755 https://github.com/net2share/vaydns/releases/download/${RELEASE}/vaydns-server-linux-$${TARGETARCH} /usr/local/bin/vaydns-server
+
+x-resolver: &resolver
+  build:
+    dockerfile_inline: |
+      FROM alpine:${ALPINE}
+      RUN apk add --no-cache bind unbound knot-resolver openssl
+  configs:
+    - source: root.hints
+      target: /etc/root.hints
+    - source: named.conf
+      target: /etc/named.conf
+    - source: unbound.conf
+      target: /etc/unbound.conf
+    - source: kresd.conf
+      target: /etc/kresd.conf
+
+x-keys: &keys
+  volumes:
+    - keys:/keys
+  depends_on:
+    keygen:
+      condition: service_completed_successfully
+
+services:
+  keygen:
+    <<: *current
+    volumes:
+      - keys:/keys
+    command: vaydns-server -gen-key -privkey-file /keys/server.key -pubkey-file /keys/server.pub
+
+  backend:
+    image: nginx:${NGINX}
+    networks:
+      - backend-net
+    configs:
+      - source: nginx.conf
+        target: /etc/nginx/conf.d/default.conf
+
+  root:
+    image: coredns/coredns:${COREDNS}
+    networks:
+      dns-net:
+        ipv4_address: 192.0.2.10
+    configs:
+      - Corefile
+      - root.zone
+    command: ["-conf", "/Corefile"]
+
+  bind:
+    <<: *resolver
+    networks:
+      dns-net:
+        ipv4_address: 192.0.2.11
+    volumes:
+      - keys:/keys
+    command: >
+      sh -c "openssl req -x509 -newkey rsa:2048 -nodes -subj /CN=bind -addext subjectAltName=IP:192.0.2.11
+      -keyout /tmp/tls.key -out /keys/tls.crt && exec named -g -c /etc/named.conf"
+    healthcheck:
+      test: dig @127.0.0.1 version.bind txt ch
+      interval: 1s
+
+  unbound:
+    <<: *resolver
+    networks:
+      dns-net:
+        ipv4_address: 192.0.2.12
+    command: unbound -d -c /etc/unbound.conf
+
+  knot:
+    <<: *resolver
+    networks:
+      dns-net:
+        ipv4_address: 192.0.2.13
+    command: kresd -n -c /etc/kresd.conf /tmp
+
+  # Each server has the domain NAME.example.com.
+  server-default:
+    <<: [*current, *keys]
+    networks:
+      dns-net:
+        ipv4_address: 192.0.2.20
+      backend-net:
+    command: >
+      vaydns-server -udp :53 -privkey-file /keys/server.key
+      -domain default.example.com -upstream backend:80
+
+  server-sized:
+    <<: [*current, *keys]
+    networks:
+      dns-net:
+        ipv4_address: 192.0.2.21
+      backend-net:
+    command: >
+      vaydns-server -udp :53 -privkey-file /keys/server.key
+      -domain sized.example.com -upstream backend:80 -clientid-size ${RELEASE_CLIENTID_SIZE}
+
+  server-released:
+    <<: [*released, *keys]
+    networks:
+      dns-net:
+        ipv4_address: 192.0.2.22
+      backend-net:
+    command: >
+      vaydns-server -udp :53 -privkey-file /keys/server.key
+      -domain released.example.com -upstream backend:80
+
+  server-compat:
+    <<: [*current, *keys]
+    networks:
+      dns-net:
+        ipv4_address: 192.0.2.23
+      backend-net:
+    command: >
+      vaydns-server -udp :53 -privkey-file /keys/server.key
+      -domain compat.example.com -upstream backend:80 -dnstt-compat
+
+  server-dnstt:
+    <<: [*released, *keys]
+    networks:
+      dns-net:
+        ipv4_address: 192.0.2.24
+      backend-net:
+    command: dnstt-server -udp :53 -privkey-file /keys/server.key dnstt.example.com backend:80
+
+  server-a:
+    <<: [*current, *keys]
+    networks:
+      dns-net:
+        ipv4_address: 192.0.2.25
+      backend-net:
+    command: >
+      vaydns-server -udp :53 -privkey-file /keys/server.key
+      -domain a.example.com -upstream backend:80 -record-type a
+
+  server-aaaa:
+    <<: [*current, *keys]
+    networks:
+      dns-net:
+        ipv4_address: 192.0.2.26
+      backend-net:
+    command: >
+      vaydns-server -udp :53 -privkey-file /keys/server.key
+      -domain aaaa.example.com -upstream backend:80 -record-type aaaa
+
+  server-tcp: # BIND asks it over TCP only
+    <<: [*current, *keys]
+    networks:
+      dns-net:
+        ipv4_address: 192.0.2.27
+      backend-net:
+    command: >
+      vaydns-server -udp :53 -privkey-file /keys/server.key
+      -domain tcp.example.com -upstream backend:80
+
+  client:
+    <<: [*current, *keys]
+    networks:
+      - dns-net
+    environment:
+      SSL_CERT_FILE: /keys/tls.crt
+    depends_on:
+      keygen:
+        condition: service_completed_successfully
+      bind:
+        condition: service_healthy
+    init: true
+    command: sleep infinity
+
+  client-released:
+    <<: [*released, *keys]
+    networks:
+      - dns-net
+    init: true
+    command: sleep infinity
