@@ -121,10 +121,13 @@ func NewName(labels [][]byte) (Name, error) {
 			return nil, ErrLabelTooLong
 		}
 	}
-	// Check the total length.
-	builder := newMessageBuilder()
-	builder.WriteName(name)
-	if len(builder.Bytes()) > 255 {
+	// Check the total length: a length octet for every label, and the root
+	// label.
+	length := 1
+	for _, label := range labels {
+		length += 1 + len(label)
+	}
+	if length > 255 {
 		return nil, ErrNameTooLong
 	}
 	return name, nil
@@ -549,22 +552,29 @@ func (builder *messageBuilder) Bytes() []byte {
 // compression pointers to previously written names if possible.
 func (builder *messageBuilder) WriteName(name Name) {
 	// https://tools.ietf.org/html/rfc1035#section-3.1
+	if len(name) == 0 {
+		builder.w.WriteByte(0)
+		return
+	}
+	// suffix is the wire format of name[i:]. The cache uses it as the key.
+	suffix := string(name.WireFormat())
 	for i := range name {
 		// Has this suffix already been encoded in the message?
-		if ptr, ok := builder.nameCache[name[i:].String()]; ok && ptr&0x3fff == ptr {
+		if ptr, ok := builder.nameCache[suffix]; ok && ptr&0x3fff == ptr {
 			// If so, we can write a compression pointer.
 			binary.Write(&builder.w, binary.BigEndian, uint16(0xc000|ptr))
 			return
 		}
 		// Not cached; we must encode this label verbatim. Store a cache
 		// entry pointing to the beginning of it.
-		builder.nameCache[name[i:].String()] = builder.w.Len()
+		builder.nameCache[suffix] = builder.w.Len()
 		length := len(name[i])
 		if length == 0 || length > 63 {
 			panic(length)
 		}
 		builder.w.WriteByte(byte(length))
 		builder.w.Write(name[i])
+		suffix = suffix[1+length:]
 	}
 	builder.w.WriteByte(0)
 }
