@@ -511,6 +511,11 @@ func (t *Tunnel) smuxConfig() *smux.Config {
 	config.KeepAliveInterval = t.KeepAlive
 	config.KeepAliveTimeout = t.IdleTimeout
 	config.MaxStreamBuffer = 1 * 1024 * 1024
+	// Data for a program that has stopped reading, such as a paused download,
+	// stays in the receive buffer, up to MaxStreamBuffer for each stream. When
+	// the buffer is full, all streams are blocked, so there must be room for
+	// more than a few of them. The memory is only used while they wait.
+	config.MaxReceiveBuffer = 16 * 1024 * 1024
 	// Other streams have to wait until a frame is sent. With the default of 32
 	// KB, an upload would make every small request wait for seconds. With its
 	// header of 8 bytes, a full frame fits into one Noise message of 4096.

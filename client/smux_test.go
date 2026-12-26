@@ -3,12 +3,14 @@ package client
 import (
 	"encoding/binary"
 	"io"
+	"net"
 	"testing"
 	"time"
 
 	"github.com/net2share/vaydns/noise"
 	"github.com/net2share/vaydns/turbotunnel"
 	"github.com/xtaci/kcp-go/v5"
+	"github.com/xtaci/smux"
 )
 
 // A small request has to wait until the current frame of an upload is sent, so
@@ -106,5 +108,60 @@ func TestSmuxFrameSize(t *testing.T) {
 				t.Errorf("largest frame: %d bytes", n)
 			}
 		})
+	}
+}
+
+// Streams that nobody reads from must not block the others.
+func TestStalledStreams(t *testing.T) {
+	clientConn, serverConn := net.Pipe()
+	server, err := smux.Server(serverConn, (&Tunnel{KeepAlive: time.Second, IdleTimeout: time.Minute}).smuxConfig())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer server.Close()
+	go func() {
+		for {
+			stream, err := server.AcceptStream()
+			if err != nil {
+				return
+			}
+			go func() {
+				// Wait for a request: what arrives before OpenStream
+				// has returned is lost.
+				_, err := stream.Read(make([]byte, 1))
+				for err == nil {
+					_, err = stream.Write(make([]byte, 100_000))
+				}
+			}()
+		}
+	}()
+
+	tunnel := &Tunnel{noiseChannel: clientConn}
+	defer tunnel.Close()
+	if err := tunnel.InitiateSmuxSession(); err != nil {
+		t.Fatal(err)
+	}
+	read := func(n int64) error {
+		stream, err := tunnel.OpenStream()
+		if err != nil {
+			return err
+		}
+		if _, err := stream.Write([]byte{1}); err != nil {
+			return err
+		}
+		stream.SetReadDeadline(time.Now().Add(20 * time.Second))
+		_, err = io.CopyN(io.Discard, stream, n)
+		return err
+	}
+	// After the first byte, the server may send a full MaxStreamBuffer.
+	const stalled = 15
+	for i := 0; i < stalled; i++ {
+		if err := read(1); err != nil {
+			t.Fatalf("with %d stalled streams: %v", i, err)
+		}
+	}
+	// The streams take turns, so the others are full before this one is done.
+	if err := read(3 << 20); err != nil {
+		t.Fatalf("with %d stalled streams: %v", stalled, err)
 	}
 }
