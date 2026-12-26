@@ -490,7 +490,6 @@ func (t *Tunnel) InitiateKCPConn(mtu int) error {
 	if err != nil {
 		return fmt.Errorf("opening KCP conn: %v", err)
 	}
-	log.Infof("session %08x ready", conn.GetConv())
 	conn.SetStreamMode(true)
 	conn.SetNoDelay(0, 0, 0, 1)
 	conn.SetWindowSize(t.effectiveKCPWindowSize(), t.effectiveKCPWindowSize())
@@ -506,15 +505,17 @@ func (t *Tunnel) InitiateKCPConn(mtu int) error {
 // InitiateNoiseChannel performs the Noise protocol handshake with a timeout.
 // The timeout is controlled by HandshakeTimeout (default 15s).
 func (t *Tunnel) InitiateNoiseChannel() error {
-	if t.kcpConn == nil {
+	conn := t.kcpConn // Close may take it away meanwhile
+	if conn == nil {
 		return errors.New("KCP connection is not initialized")
 	}
 	t.applyDefaults()
-	rw, err := noiseHandshake(t.kcpConn, t.TunnelServer.decodedNoisePubKey, t.HandshakeTimeout)
+	rw, err := noiseHandshake(conn, t.TunnelServer.decodedNoisePubKey, t.HandshakeTimeout)
 	if err != nil {
 		return err
 	}
 	t.noiseChannel = rw
+	log.Infof("session %08x ready", conn.GetConv())
 	return nil
 }
 
@@ -744,6 +745,7 @@ func (t *Tunnel) ListenAndServe(listenAddr string) error {
 	}
 	defer ln.Close()
 	defer t.closeTransportLayers()
+	log.Infof("listening on %v", ln.Addr())
 
 	var sem chan struct{}
 	if t.MaxStreams > 0 {
@@ -752,8 +754,10 @@ func (t *Tunnel) ListenAndServe(listenAddr string) error {
 
 	var lastWarning time.Time // about an error of accept
 	var locals atomic.Int32   // open local connections
+	connected := false
 	for {
-		conn, sess := t.connect(mtu)
+		conn, sess := t.connect(mtu, !connected)
+		connected = true
 		transportErrCh := t.dnsPacketConn.TransportErrors()
 		sessDone := sess.CloseChan()
 		conv := conn.GetConv()
@@ -874,8 +878,9 @@ func checkFreeFiles(n int) error {
 }
 
 // connect builds the transport stack and creates a session on it. It retries
-// with exponential backoff until it succeeds.
-func (t *Tunnel) connect(mtu int) (*kcp.UDPSession, *smux.Session) {
+// with exponential backoff until it succeeds. If hint is set, the first failure
+// also logs which settings to check.
+func (t *Tunnel) connect(mtu int, hint bool) (*kcp.UDPSession, *smux.Session) {
 	sessionDelay := t.ReconnectMinDelay
 	for {
 		// Rebuild the transport stack from the resolver upward.
@@ -899,6 +904,10 @@ func (t *Tunnel) connect(mtu int) (*kcp.UDPSession, *smux.Session) {
 				return conn, sess
 			}
 			log.Warnf("session creation failed: %v; retrying in %v", err, sessionDelay)
+			if hint {
+				log.Warnf("if this continues, check that the server is running and that the domain, public key, record type, client ID size and dnstt compatibility match it, or try another resolver")
+				hint = false
+			}
 			time.Sleep(sessionDelay)
 			sessionDelay = min(2*sessionDelay, t.ReconnectMaxDelay)
 		}
@@ -917,7 +926,6 @@ func (t *Tunnel) createSession(mtu int) (*kcp.UDPSession, *smux.Session, error) 
 	if err != nil {
 		return nil, nil, fmt.Errorf("opening KCP conn: %v", err)
 	}
-	log.Infof("session %08x ready", conn.GetConv())
 	conn.SetStreamMode(true)
 	conn.SetNoDelay(0, 0, 0, 1)
 	conn.SetWindowSize(t.effectiveKCPWindowSize(), t.effectiveKCPWindowSize())
@@ -937,6 +945,7 @@ func (t *Tunnel) createSession(mtu int) (*kcp.UDPSession, *smux.Session, error) 
 		conn.Close()
 		return nil, nil, fmt.Errorf("opening smux session: %v", err)
 	}
+	log.Infof("session %08x ready", conn.GetConv())
 
 	return conn, sess, nil
 }

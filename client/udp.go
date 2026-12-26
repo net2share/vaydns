@@ -42,6 +42,8 @@ type UDPPacketConn struct {
 	sockets         atomic.Int32            // in use by the workers
 	late            chan net.PacketConn     // left to recvLate, the oldest first
 	closing         sync.Mutex              // held by closeLate
+	warning         sync.Mutex              // protects lastWarning
+	lastWarning     time.Time               // about a network error
 	*turbotunnel.QueuePacketConn
 }
 
@@ -116,6 +118,17 @@ func (c *UDPPacketConn) sendLoop() {
 	}
 }
 
+// warn logs a network error, but not more often than networkErrorWarnInterval
+// for all workers together.
+func (c *UDPPacketConn) warn(err error) {
+	c.warning.Lock()
+	defer c.warning.Unlock()
+	if time.Since(c.lastWarning) >= networkErrorWarnInterval {
+		log.Warnf("udp worker: %v", err)
+		c.lastWarning = time.Now()
+	}
+}
+
 // sendRecv sends a single DNS query on a fresh UDP socket and waits for the
 // response. When the timeout expires, it leaves the socket to recvLate. Returns
 // an error if the query could not be sent or the socket failed.
@@ -129,7 +142,7 @@ func (c *UDPPacketConn) sendRecv(p []byte, answered *atomic.Bool) error {
 		conn, err = lc.ListenPacket(context.Background(), "udp", "")
 	}
 	if err != nil {
-		log.Warnf("udp worker: ListenPacket: %v", err)
+		c.warn(err)
 		return err
 	}
 	c.sockets.Add(1)
@@ -138,7 +151,7 @@ func (c *UDPPacketConn) sendRecv(p []byte, answered *atomic.Bool) error {
 	_, err = conn.WriteTo(p, c.remoteAddr)
 	if err != nil {
 		conn.Close()
-		log.Warnf("udp worker: WriteTo: %v", err)
+		c.warn(err)
 		return err
 	}
 
