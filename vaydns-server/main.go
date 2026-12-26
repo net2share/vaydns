@@ -32,8 +32,9 @@
 //
 // The -mtu option controls the maximum size of response UDP payloads.
 // Queries that do not advertise requester support for responses of at least
-// this size at least this size will be responded to with a FORMERR. The default
-// value is maxUDPPayload.
+// this size will be responded to with a FORMERR. With the record types cname,
+// ns, mx and srv, whose responses are smaller, that is only true for queries
+// with long names. The default value is maxUDPPayload.
 //
 // The -fallback option specifies a UDP address (host:port). If an incoming
 // packet is not a valid DNS message, it will be forwarded to this address.
@@ -99,6 +100,10 @@ const (
 
 	// How long a fallback session can be idle before being torn down.
 	fallbackIdleTimeout = 2 * time.Minute
+
+	// How long after a client's last query for full-size responses one for
+	// smaller responses counts as repeated by the resolver.
+	fullSizeTime = 2 * time.Second
 )
 
 var (
@@ -518,7 +523,6 @@ func responseFor(query *dns.Message, domain dns.Name) (*dns.Message, []byte) {
 	// indication that the requester does not implement any part of this
 	// specification and that the responder MUST NOT include an OPT record
 	// in its response."
-	payloadSize := 0
 	for _, rr := range query.Additional {
 		if rr.Type != dns.RRTypeOPT {
 			continue
@@ -551,14 +555,8 @@ func responseFor(query *dns.Message, domain dns.Name) (*dns.Message, []byte) {
 			log.Debugf("BADVERS: EDNS version %d != 0", version)
 			return resp, nil
 		}
-
-		payloadSize = int(rr.Class)
 	}
-	if payloadSize < 512 {
-		// https://tools.ietf.org/html/rfc6891#section-6.1.1 "Values
-		// lower than 512 MUST be treated as equal to 512."
-		payloadSize = 512
-	}
+	payloadSize := requesterPayloadSize(query)
 	// We will return RcodeFormatError if payloadSize is too small, but
 	// first, check the name in order to set the AA bit properly.
 
@@ -616,13 +614,51 @@ func responseFor(query *dns.Message, domain dns.Name) (*dns.Message, []byte) {
 	// problem with processing the OPT record itself, such as an option
 	// value that is badly formatted or that includes out-of-range values, a
 	// FORMERR MUST be returned."
-	if payloadSize < maxUDPPayload {
+	if minimum := minPayloadSize(question.Name); payloadSize < minimum {
 		resp.Flags |= dns.RcodeFormatError
-		log.Debugf("FORMERR: requester payload size %d is too small (minimum %d)", payloadSize, maxUDPPayload)
+		log.Debugf("FORMERR: requester payload size %d is too small (minimum %d)", payloadSize, minimum)
 		return resp, nil
 	}
 
 	return resp, payload
+}
+
+// requesterPayloadSize returns the size of responses that a query allows.
+func requesterPayloadSize(query *dns.Message) int {
+	// https://tools.ietf.org/html/rfc6891#section-6.1.1 "Values lower than
+	// 512 MUST be treated as equal to 512."
+	size := 512
+	for _, rr := range query.Additional {
+		if rr.Type == dns.RRTypeOPT {
+			size = max(size, int(rr.Class))
+		}
+	}
+	return size
+}
+
+// minPayloadSize returns the size of responses that a query for name has to
+// allow at least.
+func minPayloadSize(name dns.Name) int {
+	if !nameBased(recordType) {
+		return maxUDPPayload
+	}
+	const (
+		header = 12
+		answer = 2 + 10 + 6 + 255 // pointer to name, fixed fields, SRV header, longest name
+		opt    = 11
+	)
+	question := len(name.WireFormat()) + 4
+	return min(maxUDPPayload, header+question+answer+opt)
+}
+
+// nameBased returns whether an answer holds its data in one name, which makes it
+// smaller than answers of the other types.
+func nameBased(recordType uint16) bool {
+	switch recordType {
+	case dns.RRTypeCNAME, dns.RRTypeNS, dns.RRTypeMX, dns.RRTypeSRV:
+		return true
+	}
+	return false
 }
 
 // record represents a DNS message appropriate for a response to a previously
@@ -769,6 +805,14 @@ func (m *FallbackManager) forwardReplies(proxyConn net.PacketConn, clientAddr ne
 // sendLoop over ch. Invalid DNS packets are passed to the FallbackManager.
 func recvLoop(domain dns.Name, dnsConn net.PacketConn, ttConn *turbotunnel.QueuePacketConn, ch chan<- *record, fallbackMgr *FallbackManager, stats *ServerStats, wireConfig turbotunnel.WireConfig) error {
 	var pause time.Duration // after the next temporary error
+
+	// The clients that have sent a query for full-size responses recently, if
+	// smaller ones are possible.
+	fullSize := ttlcache.New(ttlcache.WithTTL[turbotunnel.ClientID, struct{}](fullSizeTime),
+		ttlcache.WithCapacity[turbotunnel.ClientID, struct{}](1<<16))
+	go fullSize.Start() // removes expired ones
+	defer fullSize.Stop()
+
 	for {
 		var buf [4096]byte
 		n, addr, err := dnsConn.ReadFrom(buf[:])
@@ -809,6 +853,20 @@ func recvLoop(domain dns.Name, dnsConn net.PacketConn, ttConn *turbotunnel.Queue
 		} else {
 			clientID = turbotunnel.ClientID(string(payload[:wireConfig.ClientIDSize]))
 			payload = payload[wireConfig.ClientIDSize:]
+			if size := requesterPayloadSize(&query); size >= maxUDPPayload {
+				if nameBased(recordType) {
+					fullSize.Set(clientID, struct{}{}, ttlcache.DefaultTTL)
+				}
+			} else if fullSize.Has(clientID) {
+				// A resolver such as BIND announces less when it repeats
+				// a query. The client may not wait for it any more, and
+				// would lose the packets in the response. Those in the
+				// query are old, and an old ACK would tell KCP that the
+				// round trip is long.
+				resp.Flags |= dns.RcodeFormatError
+				payload = nil
+				log.Debugf("FORMERR: requester payload size %d in a repeated query", size)
+			}
 			// Pull out the packets contained in the payload.
 			r := bytes.NewReader(payload)
 			for {
@@ -1574,7 +1632,7 @@ Example:
 				explicitFlags[f.Name] = true
 			})
 			if explicitFlags["mtu"] {
-				log.Warnf("-mtu has no effect with -record-type %s; capacity is bounded by the DNS name length limit (255 bytes)", recordTypeStr)
+				log.Warnf("-mtu does not change the capacity with -record-type %s, which is bounded by the DNS name length limit (255 bytes)", recordTypeStr)
 			}
 		}
 
