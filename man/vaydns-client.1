@@ -179,6 +179,8 @@ Default:
 .It Fl reconnect-max Ar DURATION
 Maximum backoff delay.
 Must be >= reconnect-min.
+While a local connection is waiting, the delay is at most 5 seconds,
+but not shorter than reconnect-min.
 Default:
 .Cm 30s .
 
