@@ -342,6 +342,9 @@ func (rt *utlsRoundTripper) makeRoundTripper(req *http.Request) (http.RoundTripp
 		// IdleConnTimeout, before overriding DialTLSContext.
 		tr := newDoHTransport().(*http.Transport)
 		tr.DialTLSContext = dialTLSContext
+		// Through a proxy, http.Transport does not call DialTLSContext for the
+		// resolver, but makes TLS connections of its own, without the fingerprint.
+		tr.Proxy = nil
 		return tr, nil
 	}
 }

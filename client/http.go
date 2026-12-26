@@ -142,6 +142,9 @@ func (b *backOff) start(now time.Time, shortest time.Duration) {
 	b.until = now.Add(b.duration)
 }
 
+// logProxy is for logging the proxy only once.
+var logProxy sync.Once
+
 // newDoHTransport returns a copy of http.DefaultTransport for one DoH resolver
 // connection. With connections of its own, a reconnect cannot end up on an old
 // connection that died without a reset.
@@ -157,6 +160,16 @@ func newDoHTransport() http.RoundTripper {
 		// net/http has made this TLSClientConfig because the original
 		// supports HTTP/2. The copy needs this setting for that.
 		tr.ForceAttemptHTTP2 = true
+	}
+	if proxy := tr.Proxy; proxy != nil {
+		tr.Proxy = func(req *http.Request) (*url.URL, error) {
+			u, err := proxy(req)
+			if u != nil {
+				// Without the user name and the password.
+				logProxy.Do(func() { log.Infof("DoH goes through the proxy %s://%s", u.Scheme, u.Host) })
+			}
+			return u, err
+		}
 	}
 	if tr.MaxConnsPerHost == 0 {
 		// A dial goes on when another connection has already served its
