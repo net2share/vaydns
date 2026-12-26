@@ -6,7 +6,8 @@ cd "$(dirname "$0")"
 failed=0
 total=0
 
-for rt in txt cname a aaaa mx ns srv; do
+# Not caa: CoreDNS removes the backslashes from its data.
+for rt in txt null cname a aaaa mx ns srv; do
     total=$((total + 1))
     echo ""
     echo "========================================"

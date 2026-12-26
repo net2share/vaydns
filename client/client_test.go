@@ -29,20 +29,20 @@ func TestDNSNameCapacity(t *testing.T) {
 
 func TestDNSNameCapacityWithMaxQnameLen(t *testing.T) {
 	testCases := []struct {
-		name          string
-		domainStr     string
-		maxQnameLen   int
-		maxNumLabels  int
-		expectNonZero bool
+		name         string
+		domainStr    string
+		maxQnameLen  int
+		maxNumLabels int
+		expected     int
 	}{
-		{"default limits", "t.example.com", 0, 0, true},
-		{"max qname 200", "t.example.com", 200, 0, true},
-		{"max qname 100", "short.io", 100, 0, true},
-		{"max num labels 1", "d.example.org", 0, 1, true},
-		{"max num labels 2", "d.example.org", 0, 2, true},
-		{"both limits", "d.example.org", 150, 2, true},
-		{"very short qname - edge", "x.io", 20, 0, false},
-		{"qname exactly domain size", "example.com", 12, 0, false},
+		{"default limits", "t.example.com", 0, 0, 146},
+		{"max qname 200", "t.example.com", 200, 0, 114},
+		{"max qname 100", "short.io", 100, 0, 55},
+		{"max num labels 1", "d.example.org", 0, 1, 39},
+		{"max num labels 2", "d.example.org", 0, 2, 78},
+		{"both limits", "d.example.org", 150, 2, 78},
+		{"very short qname - edge", "x.io", 20, 0, 8},
+		{"qname exactly domain size", "example.com", 12, 0, 0},
 	}
 
 	for _, tc := range testCases {
@@ -54,12 +54,10 @@ func TestDNSNameCapacityWithMaxQnameLen(t *testing.T) {
 
 			capacity := DNSNameCapacity(domain, tc.maxQnameLen, tc.maxNumLabels)
 
-			if tc.expectNonZero && capacity <= 0 {
-				t.Errorf("expected positive capacity, got %d", capacity)
+			if capacity != tc.expected {
+				t.Errorf("domain=%s maxQnameLen=%d maxNumLabels=%d: expected capacity %d, got %d",
+					tc.domainStr, tc.maxQnameLen, tc.maxNumLabels, tc.expected, capacity)
 			}
-
-			t.Logf("domain=%s maxQnameLen=%d maxNumLabels=%d -> capacity=%d",
-				tc.domainStr, tc.maxQnameLen, tc.maxNumLabels, capacity)
 		})
 	}
 }

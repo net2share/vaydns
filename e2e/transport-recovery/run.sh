@@ -16,7 +16,7 @@ echo "--- Waiting for SOCKS tunnel (up to 30s) ---"
 for i in $(seq 1 30); do
     if docker compose exec -T client curl -s \
         --socks5-hostname localhost:7000 --proxy-user user:pass \
-        --connect-timeout 5 http://heavy/ 2>/dev/null | grep -q "Welcome to nginx"; then
+        --connect-timeout 5 --max-time 10 http://heavy/ 2>/dev/null | grep -q "Welcome to nginx"; then
         echo ""
         echo "--- Tunnel is up ---"
         break
@@ -35,11 +35,17 @@ done
 # The server is still running — only the DNS path is broken.
 echo "--- Killing DNS resolver (poisoning transport) ---"
 docker compose kill dns
-sleep 5
+sleep 25 # more than twice the idle timeout, so that the session ends
 
 # Restart the DNS resolver.
 echo "--- Restarting DNS resolver ---"
 docker start "$(docker compose ps -a -q dns)"
+
+if ! docker compose logs client 2>&1 | grep "closed, reconnecting"; then
+    docker compose logs client
+    echo "=== FAIL (the client did not notice the outage) ==="
+    exit 1
+fi
 
 # Verify recovery within 30s.
 # The client must rebuild its transport stack to recover.
@@ -48,7 +54,7 @@ recovery_start=$SECONDS
 for i in $(seq 1 30); do
     if docker compose exec -T client curl -s \
         --socks5-hostname localhost:7000 --proxy-user user:pass \
-        --connect-timeout 3 http://heavy/ 2>/dev/null | grep -q "Welcome to nginx"; then
+        --connect-timeout 3 --max-time 10 http://heavy/ 2>/dev/null | grep -q "Welcome to nginx"; then
         recovery_elapsed=$((SECONDS - recovery_start))
         echo ""
         echo "  Recovered after ~${recovery_elapsed}s"
