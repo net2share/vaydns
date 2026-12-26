@@ -58,6 +58,8 @@ import (
 	"io"
 	"net"
 	"os"
+	"path/filepath"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -141,8 +143,9 @@ func (s *ServerStats) log() {
 // privkeyFilename and pubkeyFilename are respectively empty, it prints the
 // corresponding key to standard output; otherwise it saves the key to the given
 // file name. The private key is saved with mode 0400 and the public key is
-// saved with 0666 (before umask). In case of any error, it attempts to delete
-// any files it has created before returning.
+// saved with 0666 (before umask). Existing files are overwritten and keep their
+// mode. In case of any error, it attempts to delete any files it has created
+// before returning.
 func generateKeypair(privkeyFilename, pubkeyFilename string) (err error) {
 	// Filenames to delete in case of error (avoid leaving partially written
 	// files).
@@ -165,35 +168,57 @@ func generateKeypair(privkeyFilename, pubkeyFilename string) (err error) {
 	}
 	pubkey := noise.PubkeyFromPrivkey(privkey)
 
+	// Open both files before writing, so that existing keys stay as they are
+	// if one of them cannot be opened.
+	open := func(filename string, perm os.FileMode) (*os.File, error) {
+		f, err := os.OpenFile(filename, os.O_RDWR|os.O_CREATE|os.O_EXCL, perm)
+		if err == nil {
+			toDelete = append(toDelete, filename)
+		} else if errors.Is(err, os.ErrExist) {
+			// This also creates the target of a link that has none.
+			_, statErr := os.Stat(filename)
+			f, err = os.OpenFile(filename, os.O_RDWR|os.O_CREATE, perm)
+			if err == nil && errors.Is(statErr, os.ErrNotExist) {
+				if target, err := filepath.EvalSymlinks(filename); err == nil {
+					toDelete = append(toDelete, target)
+				}
+			}
+		}
+		return f, err
+	}
+	var privkeyFile, pubkeyFile *os.File
 	if privkeyFilename != "" {
-		// Save the privkey to a file.
-		f, err := os.OpenFile(privkeyFilename, os.O_RDWR|os.O_CREATE, 0400)
+		privkeyFile, err = open(privkeyFilename, 0400)
 		if err != nil {
 			return err
 		}
-		toDelete = append(toDelete, privkeyFilename)
-		err = noise.WriteKey(f, privkey)
-		if err2 := f.Close(); err == nil {
-			err = err2
+		defer privkeyFile.Close()
+	}
+	if pubkeyFilename != "" {
+		if privkeyFile != nil && isSameRegularFile(privkeyFile, pubkeyFilename) {
+			return errors.New("the private and the public key need different files")
 		}
+		pubkeyFile, err = open(pubkeyFilename, 0666)
 		if err != nil {
 			return err
 		}
+		defer pubkeyFile.Close()
 	}
 
-	if pubkeyFilename != "" {
-		// Save the pubkey to a file.
-		f, err := os.Create(pubkeyFilename)
-		if err != nil {
-			return err
-		}
-		toDelete = append(toDelete, pubkeyFilename)
-		err = noise.WriteKey(f, pubkey)
-		if err2 := f.Close(); err == nil {
-			err = err2
-		}
-		if err != nil {
-			return err
+	// The public key is written first, so that an existing private key stays if
+	// that fails. Where both go to one stream, the private key stays first.
+	files := []struct {
+		f   *os.File
+		key []byte
+	}{{pubkeyFile, pubkey}, {privkeyFile, privkey}}
+	if privkeyFile != nil && pubkeyFile != nil && isSameStream(privkeyFile, pubkeyFile) {
+		slices.Reverse(files)
+	}
+	for _, file := range files {
+		if file.f != nil {
+			if err := writeKeyFile(file.f, file.key); err != nil {
+				return err
+			}
 		}
 	}
 
@@ -212,6 +237,41 @@ func generateKeypair(privkeyFilename, pubkeyFilename string) (err error) {
 	}
 
 	return nil
+}
+
+// isSameRegularFile reports whether filename names the regular file f.
+func isSameRegularFile(f *os.File, filename string) bool {
+	a, errA := f.Stat()
+	b, errB := os.Stat(filename)
+	return errA == nil && errB == nil && a.Mode().IsRegular() && os.SameFile(a, b)
+}
+
+// isSameStream reports whether a and b are one file.
+func isSameStream(a, b *os.File) bool {
+	infoA, errA := a.Stat()
+	infoB, errB := b.Stat()
+	return errA == nil && errB == nil && os.SameFile(infoA, infoB)
+}
+
+// writeKeyFile writes key over the content of f and closes f. A regular file is
+// cut to the length of the key only after that, so that it keeps its content if
+// the write fails.
+func writeKeyFile(f *os.File, key []byte) error {
+	err := noise.WriteKey(f, key)
+	var info os.FileInfo
+	if err == nil {
+		info, err = f.Stat()
+	}
+	if err == nil && info.Mode().IsRegular() {
+		var n int64
+		if n, err = f.Seek(0, io.SeekCurrent); err == nil {
+			err = f.Truncate(n)
+		}
+	}
+	if err2 := f.Close(); err == nil {
+		err = err2
+	}
+	return err
 }
 
 // readKeyFromFile reads a key from a named file.
