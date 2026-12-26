@@ -70,6 +70,7 @@ import (
 
 	"github.com/jellydator/ttlcache/v3"
 	"github.com/net2share/vaydns/dns"
+	"github.com/net2share/vaydns/internal/datagram"
 	"github.com/net2share/vaydns/noise"
 	"github.com/net2share/vaydns/turbotunnel"
 	"github.com/xtaci/kcp-go/v5"
@@ -824,7 +825,7 @@ func recvLoop(domain dns.Name, dnsConn net.PacketConn, ttConn *turbotunnel.Queue
 	answers := newRecentAnswers()
 	for {
 		var buf [4096]byte
-		n, addr, err := dnsConn.ReadFrom(buf[:])
+		n, addr, err := datagram.ReadFrom(dnsConn, buf[:])
 		if err != nil {
 			if err, ok := err.(net.Error); ok && err.Temporary() {
 				log.Warnf("ReadFrom temporary error: %v; retrying in %v", err, pause)

@@ -13,6 +13,7 @@ import (
 	log "github.com/sirupsen/logrus"
 
 	"github.com/net2share/vaydns/dns"
+	"github.com/net2share/vaydns/internal/datagram"
 	"github.com/net2share/vaydns/turbotunnel"
 )
 
@@ -204,7 +205,7 @@ func (c *UDPPacketConn) recv(conn net.PacketConn, timeout time.Duration, answere
 
 	var buf [4096]byte
 	for {
-		n, _, err := conn.ReadFrom(buf[:])
+		n, _, err := datagram.ReadFrom(conn, buf[:])
 		if err != nil {
 			// Timeout or other read error — give up on this query.
 			return err
