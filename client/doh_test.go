@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"slices"
 	"strings"
@@ -1264,6 +1265,55 @@ func TestDoHContentType(t *testing.T) {
 		contentType = value
 		if _, err := conn.send(conn.conns[0], []byte("query")); (err == nil) != ok {
 			t.Errorf("%+q: got error %v", value, err)
+		}
+	}
+}
+
+// Requests without a TLS fingerprint go through the proxy of http.DefaultTransport,
+// which is logged once, without the password. Those with one do not.
+func TestDoHProxy(t *testing.T) {
+	var requests atomic.Int32
+	proxy := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { requests.Add(1) }))
+	defer proxy.Close()
+	proxyURL, err := url.Parse(proxy.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	proxyURL.User = url.UserPassword("user", "secret")
+	defer func(saved http.RoundTripper) { http.DefaultTransport = saved }(http.DefaultTransport)
+	http.DefaultTransport = &http.Transport{Proxy: http.ProxyURL(proxyURL)}
+	var output bytes.Buffer
+	defer log.SetOutput(log.StandardLogger().Out)
+	log.SetOutput(&output)
+	logProxy = sync.Once{}
+	post := func(rt http.RoundTripper, url string) {
+		t.Helper()
+		resp, err := rt.RoundTrip(httptest.NewRequest("POST", url, nil))
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+	}
+
+	for range 3 {
+		post(newDoHTransport(), "http://resolver.example/dns-query")
+	}
+	if n := requests.Load(); n != 3 {
+		t.Errorf("%d of 3 requests went through the proxy", n)
+	}
+	if got := output.String(); strings.Count(got, "proxy "+proxy.URL) != 1 || strings.Contains(got, "user") {
+		t.Errorf("log: %s", got)
+	}
+
+	for _, proto := range []string{"HTTP/1.1", "HTTP/2"} {
+		srv := newDoHServer(t, proto, slowAnswer)
+		rt := NewUTLSRoundTripper(&utls.Config{InsecureSkipVerify: true}, &utls.HelloFirefox_120)
+		for range 3 {
+			post(rt, srv.URL)
+			rt.CloseIdleConnections()
+		}
+		if n := srv.requests.Load(); n != 3 || requests.Load() != 3 {
+			t.Errorf("%s: %d of 3 requests went to the resolver directly", proto, n)
 		}
 	}
 }

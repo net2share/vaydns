@@ -102,3 +102,27 @@ func TestDnsttCompatRecordType(t *testing.T) {
 		t.Errorf("the client asks for type %d", got)
 	}
 }
+
+// Without a TLS fingerprint, DoH uses the proxy from the environment. The log says so,
+// but does not show the password.
+func TestDoHProxy(t *testing.T) {
+	proxy, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer proxy.Close()
+	t.Setenv("HTTPS_PROXY", "http://user:secret@"+proxy.Addr().String())
+	t.Setenv("NO_PROXY", "")
+	t.Setenv("no_proxy", "")
+	expected := "DoH goes through the proxy http://" + proxy.Addr().String()
+	lines := startClient(t, "", "-doh", "https://resolver.example/dns-query", "-utls", "none", "-log-level", "debug")
+	for lines.Scan() {
+		if strings.Contains(lines.Text(), "secret") {
+			t.Errorf("the log shows the password: %s", lines.Text())
+		}
+		if strings.Contains(lines.Text(), expected) {
+			return
+		}
+	}
+	t.Errorf("the log does not say %q", expected)
+}

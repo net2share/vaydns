@@ -241,6 +241,8 @@ The client uses [uTLS](https://github.com/refraction-networking/utls) to disguis
 ./vaydns-client -utls none ...     # native Go TLS (less covert, more compatible)
 ```
 
+With `none`, DoH goes through the proxy from the environment variable `HTTPS_PROXY`, if there is one, and the log says so. With a fingerprint, the client connects directly. For a DoH URL with `http://`, it uses `HTTP_PROXY` in both cases.
+
 Run `./vaydns-client -help` to see all available fingerprint names.
 
 ## Proxy examples
