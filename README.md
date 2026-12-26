@@ -34,11 +34,13 @@ VayDNS is an application-layer tunnel that runs in userspace. It connects a loca
 ### 1. Build
 
 ```sh
-go build -o vaydns-server ./vaydns-server
-go build -o vaydns-client ./vaydns-client
+go build -o bin/ ./vaydns-server ./vaydns-client
+cd bin
 ```
 
-This needs Go 1.27 or later. On macOS, building and the released binaries from v0.3.0 on need macOS 13 or later.
+Building needs Go 1.27 or later. Run the commands below in this directory.
+
+Binaries for Linux, macOS and Windows are on the [releases page](https://github.com/net2share/vaydns/releases). Rename them to `vaydns-server` and `vaydns-client`, and make them executable. On macOS, building and the released binaries from v0.3.0 on need macOS 13 or later.
 
 ### 2. Generate keys
 
@@ -49,6 +51,8 @@ This needs Go 1.27 or later. On macOS, building and the released binaries from v
 Copy `server.pub` to the client. Keep `server.key` on the server only.
 
 ### 3. Run the server
+
+First set up the [DNS zone](#dns-zone-setup) and [port 53](#port-forwarding). For a test without them, give the client the address of the server: `-udp 203.0.113.2:5300`.
 
 ```sh
 ./vaydns-server -udp :5300 -privkey-file server.key \
@@ -154,6 +158,8 @@ for proto in udp tcp; do
 done
 ```
 
+Replace `eth0` with your network interface.
+
 Most queries come over UDP. Resolvers use TCP for responses that are too large for them over UDP, and some also after timeouts. If TCP does not work then, a resolver such as Knot Resolver may not use the server again for an hour or more.
 
 If another program on the machine uses TCP port 53, add `-tcp none`, and leave `tcp` out of the rules above. Otherwise it depends on the order of the start which of the two gets the port.
@@ -171,6 +177,7 @@ If another program on the machine uses TCP port 53, add `-tcp none`, and leave `
 | `-privkey-file PATH` | Server private key file                                           | —          |
 | `-privkey HEX`       | Server private key as hex string. Other users of the machine can see it in the list of processes, so prefer `-privkey-file`. | —          |
 | `-gen-key`           | Generate a new keypair and exit                                   | —          |
+| `-pubkey-file PATH`  | With `-gen-key`, write the public key to this file                | —          |
 | `-force`             | With `-gen-key`, replace key files that exist and are not empty   | `false`    |
 | `-mtu N`             | Max UDP payload size for responses                                | `1232`     |
 | `-idle-timeout D`    | Session idle timeout (must match client)                          | `10s`      |
@@ -179,10 +186,11 @@ If another program on the machine uses TCP port 53, add `-tcp none`, and leave `
 | `-dnstt-compat`      | Use original dnstt wire format (8-byte ClientID, padding prefixes). Also sets `-idle-timeout` to 2m and `-keepalive` to 10s unless explicitly overridden. | `false`    |
 | `-clientid-size N`   | ClientID size in bytes (ignored when `-dnstt-compat` is set)       | `4`        |
 | `-record-type TYPE`  | DNS record type for downstream data: `txt`, `null`, `cname`, `a`, `aaaa`, `mx`, `ns`, `srv`, `caa`. Must match the client. Ignored (forced to `txt`) when `-dnstt-compat` is set. | `txt`      |
-| `-queue-size N`      | Packet queue size for transport and DNS layers                    | `512`      |
+| `-queue-size N`      | Packet queue size for transport and DNS layers, at least 32       | `512`      |
 | `-kcp-window-size N` | KCP send/receive window size in packets (0 = queue-size/2)        | `0`        |
 | `-queue-overflow MODE` | Queue overflow behavior: `drop` (silent discard) or `block` (backpressure) | `drop`     |
 | `-log-level LEVEL`   | Log level: debug, info, warning, error                            | `info`     |
+| `-v`                 | Print the version and exit                                        | —          |
 
 ### Client flags
 
@@ -253,7 +261,7 @@ These flags apply to all transports (UDP, DoH, DoT) on the client side. The serv
 | `-kcp-window-size N`   | KCP send/receive window size in packets (0 = queue-size/2). Must be <= queue-size. | `0`     |
 | `-queue-overflow MODE` | Queue overflow behavior: `drop` (silent discard, KCP retransmits) or `block` (backpressure). | `drop`  |
 
-> **Note:** `drop` is the correct default for most deployments. It matches the original dnstt design where KCP handles retransmission of locally dropped packets. `block` mode applies backpressure instead of dropping — this can help in some censored network conditions but may slow down UDP transport significantly. Both client and server can use different modes independently.
+> **Note:** Keep the default, `drop`: KCP sends lost packets again. `block` waits instead of dropping, but with the default sizes the queue hardly ever overflows, because KCP has at most `-kcp-window-size` packets under way. The client and the server can use different modes.
 
 #### QNAME constraints
 
@@ -279,11 +287,12 @@ These reduce upstream throughput but improve compatibility. The minimum effectiv
 | Flag               | Description                                                | Default         |
 | ------------------ | ---------------------------------------------------------- | --------------- |
 | `-rps N`           | Rate limit outgoing DNS queries per second (0 = unlimited). Uses a token bucket with 1-second burst allowance. Useful for resolvers that block clients above a limit. Below 5, even small requests can take many seconds or fail. | `0`             |
-| `-dnstt-compat`    | Use original dnstt wire format (8-byte ClientID, padding prefixes). Sets `-max-qname-len` to 253 unless explicitly overridden. Forces `-record-type` to `txt` with a warning if another type is set. | `false`         |
+| `-dnstt-compat`    | Use original dnstt wire format (8-byte ClientID, padding prefixes). Sets `-max-qname-len` to 253, `-idle-timeout` to 2m and `-keepalive` to 10s unless explicitly overridden. Forces `-record-type` to `txt` with a warning if another type is set. | `false`         |
 | `-clientid-size N` | ClientID size in bytes (ignored when `-dnstt-compat` is set) | `4`             |
 | `-record-type TYPE` | DNS record type for downstream data: `txt`, `null`, `cname`, `a`, `aaaa`, `mx`, `ns`, `srv`, `caa`. Must match the server. | `txt`           |
 | `-utls SPEC`       | TLS fingerprint distribution (see below)                   | weighted random |
 | `-log-level LEVEL` | Log level: debug, info, warning, error                     | `info`          |
+| `-v`               | Print the version and exit                                 | —               |
 
 ### TLS fingerprinting (client)
 
@@ -303,6 +312,14 @@ With `none`, DoH goes through the proxy from the environment variable `HTTPS_PRO
 Run `./vaydns-client -help` to see all available fingerprint names and the default list. The names `Chrome`, `Firefox`, `iOS`, and `Safari` stand for the newest version that uTLS has.
 
 The fingerprints `iOS`, `iOS_13`, `iOS_14`, `Safari`, and `Safari_16` do not work with Cloudflare over DoH, because of [a bug in uTLS](https://github.com/refraction-networking/utls/issues/274). If it takes 10 seconds or more to connect, try `-utls Firefox`: the first message of new Chrome versions does not fit into one packet, and some networks drop it.
+
+### Resolver notes
+
+- With `-dot`, use a resolver that can answer queries out of order ([RFC 7766, section 7](https://www.rfc-editor.org/rfc/rfc7766#section-7)). CoreDNS answers the queries of a connection one after another: downloads are slow and uploads time out.
+- BIND 9.11 accepts only 512 bytes over UDP at first and after lost packets. Open TCP port 53 of the server for it: without TCP, small requests can then take more than a second.
+- `-record-type ns` behind BIND 9.18 or 9.20 needs `-max-num-labels 1` on the client, which more than halves the upload speed.
+- `-record-type caa` does not work through CoreDNS and AdGuard dnsproxy, because they remove backslashes from the data.
+- After the server was down for some minutes, Unbound can take another ten minutes until it asks the server again. BIND does so within seconds, and Knot Resolver too if TCP port 53 of the server is open.
 
 ## Proxy examples
 
@@ -437,12 +454,12 @@ Downstream (server → client) payload depends on the UDP response size. The `-m
 ```
 
 - Default: `1232` bytes (safe for most EDNS(0) resolvers)
-- Larger: clients cannot connect through resolvers that accept only smaller responses, and many accept at most 1232 bytes. Above about 1452 bytes, responses are also split into IP fragments, which some networks drop. The maximum is `4096`.
+- Larger: the tunnel connects, but larger transfers stop behind resolvers that accept only smaller responses, and many accept at most 1232 bytes. Only with `-dot` or `-doh` and an open TCP port 53 of the server do they work. Above about 1452 bytes, responses are also split into IP fragments, which some networks drop. The maximum is `4096`.
 - Smaller: less bandwidth, but some resolvers accept only `512` bytes
 
 With the record types `cname`, `ns`, `mx` and `srv`, responses are small anyway, and a larger `-mtu` does not make room for more data.
 
-The smallest `-mtu` is 730 for `a`, 450 for `aaaa`, and about 380 for `txt`, `null` and `caa`. The types `cname`, `ns`, `mx` and `srv` need about 400 bytes, more with a long tunnel domain, which can have up to 118 characters with them.
+The smallest `-mtu` is 730 for `a`, 450 for `aaaa`, and about 380 for `txt`, `null` and `caa`. The types `cname`, `ns`, `mx` and `srv` need about 400 bytes, and up to 554 with a larger `-max-qname-len`. The tunnel domain can have up to 118 characters with them.
 
 A resolver that accepts less gets the larger responses over TCP, which is slower. If TCP port 53 cannot be opened, use `-mtu 512` for clients behind such resolvers.
 
@@ -462,7 +479,7 @@ By default, VayDNS uses a leaner wire protocol than dnstt (4-byte ClientID, no p
   -pubkey-file server.pub -domain t.example.com -listen 127.0.0.1:7000
 ```
 
-Both sides must use the same mode — mixing compat and non-compat will fail silently.
+Both sides must use the same mode, otherwise the client never connects; its log then says which settings to check.
 
 The `-clientid-size` flag sets the size of the ClientID without the dnstt padding format. It is ignored when `-dnstt-compat` is set. Both sides must use the same size, otherwise the client cannot connect. The default is 4 since v0.3.0 and was 2 before: if you update only one side, add `-clientid-size 2` there.
 
@@ -515,7 +532,7 @@ The `client` package (`github.com/net2share/vaydns/client`) provides a reusable 
 
 ## E2E tests
 
-End-to-end tests run the full tunnel stack in Docker containers. Requires Docker.
+End-to-end tests run the full tunnel stack in Docker containers. Requires Docker. Run them in the root of the repository.
 
 ```sh
 # Run all tests
@@ -526,6 +543,7 @@ bash e2e/tunnel/run.sh           # basic tunnel (TXT, default)
 bash e2e/tunnel/run.sh cname     # tunnel with CNAME records
 bash e2e/socks-download/run.sh   # 10MB file download via SOCKS5
 bash e2e/recovery/run.sh         # server crash recovery
+bash e2e/transport-recovery/run.sh  # resolver restart
 bash e2e/compatibility/run.sh    # last release and dnstt, several resolvers
 ```
 

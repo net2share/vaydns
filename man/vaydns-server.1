@@ -1,23 +1,23 @@
 .\" https://man.openbsd.org/mdoc.7
-.Dd 2026-03-22
+.Dd 2026-12-26
 .Dt VAYDNS-SERVER 1
 .Os
-
-
+.
+.
 .Sh NAME
-
+.
 .Nm vaydns-server
 .Nd DNS tunnel server
-
-
+.
+.
 .Sh SYNOPSIS
-
+.
 .Nm
 .Fl gen-key
 .Op Fl force
 .Op Fl privkey-file Ar FILENAME
 .Op Fl pubkey-file Ar FILENAME
-
+.Pp
 .Nm
 .Fl udp Ar ADDR : Ns Ar PORT
 .Op Fl tcp Ar ADDR : Ns Ar PORT | Cm none
@@ -25,10 +25,10 @@
 .Op Fl mtu Ar MTU
 .Fl domain Ar DOMAIN
 .Fl upstream Ar UPSTREAMADDR : Ns Ar UPSTREAMPORT
-
-
+.
+.
 .Sh DESCRIPTION
-
+.
 .Nm
 is the server portion of a DNS tunnel.
 It receives DNS messages at
@@ -42,9 +42,9 @@ acts as the authoritative name server for the domain given by
 and communicates with an instance of
 .Xr vaydns-client 1
 via a recursive resolver.
-
+.
 .Ss GENERATING A SERVER KEYPAIR
-
+.
 The tunnel client
 encrypts and authenticates the tunneled connection
 using the server's public key.
@@ -58,44 +58,44 @@ and
 options to save the generated private key,
 public key, or both,
 to a file.
-
+.
 .Bl -tag
-
+.
 .It Fl gen-key
 Generate a server keypair.
-
+.
 .It Fl force
 With
 .Fl gen-key ,
 replace key files that exist and are not empty.
 Without this option, both files stay as they are
 if one of them is such a file.
-
+.
 .It Fl privkey-file Ar FILENAME
 With
 .Fl gen-key ,
 save the generated private key to
 .Ar FILENAME .
-
+.
 .It Fl pubkey-file Ar FILENAME
 With
 .Fl gen-key ,
 save the generated public key to
 .Ar FILENAME .
-
+.
 .El
-
+.
 .Pp
 On the server, you only need to store the private key, because
 .Nm
 can derive the public key from the private key.
 The client only needs to have the server's public key
 and should not know the server's private key.
-
+.
 .Ss RUNNING THE SERVER
-
+.
 .Bl -tag
-
+.
 .It Fl udp Ar ADDR : Ns Ar PORT
 Listen for incoming DNS messages at the given address.
 Required.
@@ -105,7 +105,7 @@ when operating with a recursive intermediate resolver,
 unless you have made some other provision for forwarding
 port 53 to
 .Ar PORT .
-
+.
 .It Fl tcp Ar ADDR : Ns Ar PORT | Cm none
 Listen for DNS over TCP at the given address, or not at all with
 .Cm none .
@@ -119,27 +119,27 @@ in the same way as UDP port 53.
 Use
 .Cm none
 if another program needs this TCP port.
-
+.
 .It Fl domain Ar DOMAIN
 Tunnel domain.
 Required.
-
+.
 .It Fl upstream Ar ADDR
 TCP address to forward tunneled connections to.
 Required.
-
+.
 .It Fl privkey Ar HEX
 Server private key as a string of 64 hexadecimal digits.
 Other users of the machine can see it in the list of processes,
 so prefer
 .Fl privkey-file .
-
+.
 .It Fl privkey-file Ar FILENAME
 Read the server private key from
 .Ar FILENAME .
 The file should contain 64 hexadecimal digits and an
 optional trailing newline character.
-
+.
 .It Fl mtu Ar MTU
 Never send UDP payloads larger than
 .Ar MTU
@@ -167,7 +167,7 @@ and about 380 for
 .Cm null
 and
 .Cm caa .
-
+.
 .It Fl idle-timeout Ar DURATION
 Session idle timeout.
 A session ends after twice this time without any packet from the client,
@@ -183,7 +183,7 @@ Default:
 .Cm 2m
 with
 .Fl dnstt-compat ) .
-
+.
 .It Fl keepalive Ar DURATION
 Keepalive ping interval.
 Must be less than
@@ -196,7 +196,7 @@ Default:
 .Cm 10s
 with
 .Fl dnstt-compat ) .
-
+.
 .It Fl fallback Ar ADDR
 UDP endpoint to forward non-DNS packets to.
 If an incoming packet is not a valid DNS message,
@@ -204,7 +204,7 @@ it will be forwarded to this address.
 This allows another service to share the same UDP port.
 There are at most 4096 senders at a time;
 when one more comes, the one that has been silent the longest is dropped.
-
+.
 .It Fl dnstt-compat
 Enable original dnstt wire protocol compatibility.
 Uses 8-byte ClientIDs and the padding-aware upstream packet format,
@@ -217,7 +217,7 @@ to 10s.
 When set, the
 .Fl clientid-size
 option is ignored.
-
+.
 .It Fl clientid-size Ar N
 Set the ClientID size in bytes.
 The client must use the same.
@@ -227,14 +227,61 @@ Default:
 Ignored when
 .Fl dnstt-compat
 is set.
-
+.
+.It Fl record-type Ar TYPE
+DNS record type for downstream data:
+.Cm txt ,
+.Cm null ,
+.Cm cname ,
+.Cm a ,
+.Cm aaaa ,
+.Cm mx ,
+.Cm ns ,
+.Cm srv ,
+or
+.Cm caa .
+Must match the client's
+.Fl record-type .
+With
+.Fl dnstt-compat ,
+the type is always
+.Cm txt .
+Default:
+.Cm txt .
+.
+.It Fl queue-size Ar N
+Packet queue size for the transport and DNS layers, at least 32.
+Default:
+.Cm 512 .
+.
+.It Fl kcp-window-size Ar N
+KCP send and receive window size in packets.
+Must not be larger than
+.Fl queue-size .
+0 means half of
+.Fl queue-size .
+Default:
+.Cm 0 .
+.
+.It Fl queue-overflow Ar MODE
+What to do with a packet when a queue is full:
+.Cm drop
+discards it, and KCP sends it again later;
+.Cm block
+waits.
+Default:
+.Cm drop .
+.
 .It Fl log-level Ar LEVEL
 Log level: debug, info, warning, error.
 Default:
-.Cm warning .
-
+.Cm info .
+.
+.It Fl v
+Print the version and exit.
+.
 .El
-
+.
 .Pp
 If no private key is provided via
 .Fl privkey
@@ -243,10 +290,10 @@ or
 .Nm
 generates a temporary keypair on each start
 and logs the public key to standard error.
-
-
+.
+.
 .Sh EXAMPLES
-
+.
 Generate a keypair.
 Save the private key to the file
 .Cm server.key
@@ -255,48 +302,48 @@ and the public key to
 Copy
 .Pa server.pub
 to the client.
-
+.
 .Bd -literal -offset indent
 vaydns-server -gen-key -privkey-file server.key \e
   -pubkey-file server.pub
 .Ed
-
+.
 .Pp
 Accept DNS messages at the UDP address
 .Cm 0.0.0.0:5300 ,
 decode the streams contained therein,
 and forward the streams as TCP connections to
 .Cm 127.0.0.1:8000 .
-
+.
 .Bd -literal -offset indent
 vaydns-server -udp 0.0.0.0:5300 -privkey-file server.key \e
   -domain t.example.com -upstream 127.0.0.1:8000
 .Ed
-
+.
 .Pp
 Accept connections from original dnstt clients:
-
+.
 .Bd -literal -offset indent
 vaydns-server -udp 0.0.0.0:5300 -dnstt-compat \e
   -privkey-file server.key -domain t.example.com \e
   -upstream 127.0.0.1:8000
 .Ed
-
+.
 .Pp
 Forward non-DNS traffic to a fallback service:
-
+.
 .Bd -literal -offset indent
 vaydns-server -udp 0.0.0.0:5300 -privkey-file server.key \e
   -fallback 127.0.0.1:8888 -domain t.example.com \e
   -upstream 127.0.0.1:8000
 .Ed
-
-
+.
+.
 .Sh DIAGNOSTICS
-
+.
 .Nm
 writes running logs to standard error.
-
+.Pp
 At startup,
 .Nm
 logs its public key.
@@ -304,33 +351,45 @@ This string can be used with the
 .Fl pubkey
 option in
 .Xr vaydns-client 1 .
-
-.Dl pubkey 14ca15f53660e248d289d9302f992c4bee518f2361d6343dafa7b417b5a3d752
-
+.
+.Bd -literal -offset indent
+pubkey 14ca15f53660e248d289d9302f992c4bee518f2361d6343dafa7b417b5a3d752
+.Ed
+.
 .Pp
 At startup,
 .Nm
 logs the effective MTU, which is the amount of useful payload capacity
 in each DNS response after accounting for encoding overhead.
-This number will vary depending on the length of the
+This number depends on
+.Fl record-type
+and
+.Fl mtu ,
+and with
+.Cm cname ,
+.Cm ns ,
+.Cm mx
+and
+.Cm srv
+on the length of
 .Fl domain
-value and the value of
+instead of
 .Fl mtu .
-
+.
 .Dl effective MTU 932
-
+.
 .Pp
 If a response is larger than the recursive resolver's stated maximum
 UDP payload size, the resolver has to ask again over TCP.
 If no query arrives over TCP,
 .Nm
 will log this warning:
-
+.
 .Dl resolvers need DNS over TCP for large responses, but no query has arrived over TCP; is port 53 open for TCP?
-
-
+.
+.
 .Sh SEE ALSO
-
+.
 .Xr vaydns-client 1
-
+.Pp
 .Lk https://github.com/net2share/vaydns
