@@ -66,8 +66,8 @@ func UTLSLookup(label string) *utls.ClientHelloID {
 
 // UTLSDialContext connects to the given network address and initiates a TLS
 // handshake with the provided ClientHelloID, and returns the resulting TLS
-// connection. The handshake may take at most 10 seconds, or less if ctx ends
-// earlier.
+// connection. The TCP connection may take at most 30 seconds and the handshake 10,
+// or less if ctx ends earlier.
 func UTLSDialContext(ctx context.Context, network, addr string, config *utls.Config, id *utls.ClientHelloID) (*utls.UConn, error) {
 	// Set the SNI from addr, if not already set.
 	if config == nil {
@@ -82,7 +82,8 @@ func UTLSDialContext(ctx context.Context, network, addr string, config *utls.Con
 		}
 		config.ServerName = host
 	}
-	dialer := &net.Dialer{}
+	// net/http lets a dial go on when the request that started it has ended.
+	dialer := &net.Dialer{Timeout: dialTimeout}
 	conn, err := dialer.DialContext(ctx, network, addr)
 	if err != nil {
 		return nil, err

@@ -234,6 +234,64 @@ func requestsEnd(t *testing.T, conn *HTTPPacketConn) {
 	}
 }
 
+// net/http has to find its HTTP/2 connection again if the brackets are missing.
+func TestDoHIPv6WithoutBrackets(t *testing.T) {
+	for _, fingerprint := range []*utls.ClientHelloID{nil, &utls.HelloFirefox_120} {
+		t.Run(fmt.Sprintf("fingerprint %v", fingerprint != nil), func(t *testing.T) {
+			ln, err := net.Listen("tcp", "[::1]:0")
+			if err != nil {
+				t.Skip(err)
+			}
+			accepted := &silentListener{Listener: ln, silent: func(int) bool { return false }}
+			srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.ProtoMajor != 2 {
+					t.Errorf("got a request over %s", r.Proto)
+				}
+				answer(w)
+			}))
+			srv.Listener.Close()
+			srv.Listener = accepted
+			srv.EnableHTTP2 = true
+			srv.StartTLS()
+			defer srv.Close()
+
+			port := ln.Addr().(*net.TCPAddr).Port
+			tunnel := dohTunnel(t, fmt.Sprintf("https://::1:%d/dns-query", port), fingerprint)
+			defer tunnel.Close()
+			conn := connect(t, tunnel)
+			for range 5 {
+				exchange(t, conn, 1)
+			}
+			if n := accepted.accepted(); n != 1 {
+				t.Errorf("%d connections for one request at a time", n)
+			}
+		})
+	}
+}
+
+func TestBracketIPv6(t *testing.T) {
+	for _, test := range [][2]string{
+		{"https://2001:db8::1:443/dns-query", "https://[2001:db8::1]:443/dns-query"},
+		{"https://user:secret@::1:8443/a%2Fb?c=d", "https://user:secret@[::1]:8443/a%2Fb?c=d"},
+		{"https://[2001:db8::1]:443/dns-query", ""},
+		{"https://[2001:db8::1]/dns-query", ""},
+		{"https://resolver.example:443/dns-query", ""},
+		{"https://192.0.2.1/dns-query", ""},
+		{"http://:8080/", ""},
+		{"http://::/dns-query", ""},
+		{"other:resolver", ""},
+		{"%", ""},
+	} {
+		expected := test[1]
+		if expected == "" {
+			expected = test[0] // unchanged
+		}
+		if got := bracketIPv6(test[0]); got != expected {
+			t.Errorf("%s: got %s, expected %s", test[0], got, expected)
+		}
+	}
+}
+
 func TestDoHParallelRequests(t *testing.T) {
 	for _, test := range connections {
 		t.Run(fmt.Sprintf("%s, fingerprint %v", test.proto, test.fingerprint != nil), func(t *testing.T) {

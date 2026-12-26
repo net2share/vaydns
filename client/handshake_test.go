@@ -339,8 +339,9 @@ func TestFailedHandshakeClosesConnection(t *testing.T) {
 	}
 }
 
-// The end of a request must also end the HTTP/2 dial that it started.
-func TestDoHDialEndsWithRequest(t *testing.T) {
+// A request must end in time also while it waits for an HTTP/2 dial. The dial itself
+// goes on for later requests, until the handshake times out.
+func TestDoHRequestEndsDuringDial(t *testing.T) {
 	srv, _ := newSilentServer(t, true, func(n int) bool { return n != 2 },
 		func(w http.ResponseWriter, r *http.Request) {})
 	rt := NewUTLSRoundTripper(&utls.Config{InsecureSkipVerify: true}, &utls.HelloFirefox_120)
