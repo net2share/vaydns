@@ -276,7 +276,32 @@ Known TLS fingerprints for -utls are:
 		os.Exit(1)
 	}
 
+	// Apply -dnstt-compat overrides.
+	if compatDnstt {
+		if recordTypeStr != "txt" {
+			log.Warnf("-dnstt-compat forces record-type to txt; ignoring -record-type %s", recordTypeStr)
+			recordTypeStr = "txt"
+		}
+		explicitFlags := make(map[string]bool)
+		flag.Visit(func(f *flag.Flag) {
+			explicitFlags[f.Name] = true
+		})
+		if !explicitFlags["max-qname-len"] {
+			maxQnameLen = 253
+		}
+		if !explicitFlags["idle-timeout"] {
+			idleTimeout = client.DnsttIdleTimeout
+		}
+		if !explicitFlags["keepalive"] {
+			keepAlive = client.DnsttKeepAlive
+		}
+	}
+
 	// Validate.
+	if keepAlive < 0 {
+		fmt.Fprintf(os.Stderr, "-keepalive (%s) must not be negative\n", keepAlive)
+		os.Exit(1)
+	}
 	if keepAlive >= idleTimeout {
 		fmt.Fprintf(os.Stderr, "-keepalive (%s) must be less than -idle-timeout (%s)\n", keepAlive, idleTimeout)
 		os.Exit(1)
@@ -319,32 +344,6 @@ Known TLS fingerprints for -utls are:
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "invalid -queue-overflow: %v\n", err)
 		os.Exit(1)
-	}
-
-	// Apply -dnstt-compat overrides.
-	if compatDnstt {
-		if recordTypeStr != "txt" {
-			log.Warnf("-dnstt-compat forces record-type to txt; ignoring -record-type %s", recordTypeStr)
-			recordTypeStr = "txt"
-		}
-		explicitFlags := make(map[string]bool)
-		flag.Visit(func(f *flag.Flag) {
-			explicitFlags[f.Name] = true
-		})
-		if !explicitFlags["max-qname-len"] {
-			maxQnameLen = 253
-		}
-		if !explicitFlags["idle-timeout"] {
-			idleTimeout = client.DnsttIdleTimeout
-		}
-		if !explicitFlags["keepalive"] {
-			keepAlive = client.DnsttKeepAlive
-		}
-		// Re-validate after overrides.
-		if keepAlive >= idleTimeout {
-			fmt.Fprintf(os.Stderr, "-keepalive (%s) must be less than -idle-timeout (%s)\n", keepAlive, idleTimeout)
-			os.Exit(1)
-		}
 	}
 
 	// Build resolver.

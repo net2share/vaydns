@@ -25,6 +25,10 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/netip"
+	"net/url"
+	"slices"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -102,6 +106,62 @@ func NewResolver(resolverType ResolverType, resolverAddr string) (Resolver, erro
 		ResolverType: resolverType,
 		ResolverAddr: resolverAddr,
 	}, nil
+}
+
+// checkAddr returns an error if the address can never work, for example because
+// the port is missing. Without this check it would be retried forever.
+func (r *Resolver) checkAddr() error {
+	invalid := func(err error) error {
+		if strings.Contains(r.ResolverAddr, "@") {
+			return errors.New("invalid resolver address, hidden because it may contain a password")
+		}
+		return fmt.Errorf("invalid resolver address %q: %w", r.ResolverAddr, err)
+	}
+	network, host, port := "tcp", "", ""
+	needHost := true // for TLS; otherwise an empty host is this computer
+	if r.ResolverType == ResolverTypeDOH {
+		u, err := url.Parse(r.ResolverAddr)
+		if err != nil {
+			return invalid(fmt.Errorf("%w; expected a URL such as https://HOST/PATH", errors.Unwrap(err)))
+		}
+		if r.RoundTripper != nil {
+			return nil // It may support other URLs.
+		}
+		if u.Scheme != "https" && u.Scheme != "http" {
+			return invalid(errors.New("expected a URL such as https://HOST/PATH"))
+		}
+		whole, _ := netip.ParseAddr(u.Host)      // an IPv6 address if the brackets are missing
+		u.Host = strings.TrimSuffix(u.Host, ":") // as http.NewRequest does
+		needHost = u.Scheme == "https" || u.Host == ""
+		host, port = u.Hostname(), u.Port()
+		if port == "" {
+			port = "443" // or 80, both are valid
+		}
+		// Without brackets, the last part of an IPv6 address is the port.
+		if _, err := netip.ParseAddr(host); err != nil && host != "" && (whole.Is6() || strings.Contains(host, ":")) {
+			return invalid(errors.New("an IPv6 address must be in brackets"))
+		}
+	} else {
+		if r.ResolverType == ResolverTypeUDP {
+			network, needHost = "udp", false
+		}
+		var err error
+		host, port, err = net.SplitHostPort(r.ResolverAddr)
+		if err != nil {
+			return invalid(err)
+		}
+	}
+	if host == "" && needHost {
+		return invalid(errors.New("missing host"))
+	}
+	n, err := net.LookupPort(network, port)
+	if err != nil {
+		return invalid(err)
+	}
+	if n == 0 {
+		return invalid(errors.New("the port is missing or 0"))
+	}
+	return nil
 }
 
 // TunnelServer holds tunnel server configuration (domain + public key).
@@ -610,6 +670,9 @@ func (t *Tunnel) ListenAndServe(listenAddr string) error {
 	if err != nil {
 		return fmt.Errorf("invalid listen address: %v", err)
 	}
+	if err := t.Resolver.checkAddr(); err != nil {
+		return err
+	}
 
 	maxQnameLen := t.TunnelServer.effectiveMaxQnameLen()
 	mtu := DNSNameCapacity(t.TunnelServer.Addr, maxQnameLen, t.TunnelServer.MaxNumLabels) - t.wireConfig.DataOverhead()
@@ -848,6 +911,9 @@ func SampleUTLSDistribution(spec string) (*utls.ClientHelloID, error) {
 			}
 		}
 		ids = append(ids, id)
+	}
+	if slices.Max(weights) == 0 {
+		return nil, errors.New("all weights are zero")
 	}
 	return ids[sampleWeighted(weights)], nil
 }
