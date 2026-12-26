@@ -1,0 +1,110 @@
+package client
+
+import (
+	"encoding/binary"
+	"io"
+	"testing"
+	"time"
+
+	"github.com/net2share/vaydns/noise"
+	"github.com/net2share/vaydns/turbotunnel"
+	"github.com/xtaci/kcp-go/v5"
+)
+
+// A small request has to wait until the current frame of an upload is sent, so
+// the frames must be small. This holds for both ways to make a session.
+func TestSmuxFrameSize(t *testing.T) {
+	for name, open := range map[string]func(*Tunnel) error{
+		"ListenAndServe": func(tunnel *Tunnel) (err error) {
+			tunnel.applyDefaults()
+			tunnel.kcpConn, tunnel.smuxSession, err = tunnel.createSession(1000)
+			return err
+		},
+		"step by step": func(tunnel *Tunnel) error {
+			if err := tunnel.InitiateKCPConn(1000); err != nil {
+				return err
+			}
+			if err := tunnel.InitiateNoiseChannel(); err != nil {
+				return err
+			}
+			return tunnel.InitiateSmuxSession()
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			privkey, err := noise.GeneratePrivkey()
+			if err != nil {
+				t.Fatal(err)
+			}
+			addr := turbotunnel.DummyAddr{}
+			client := turbotunnel.NewQueuePacketConn(addr, 0, 0, "")
+			server := turbotunnel.NewQueuePacketConn(addr, 0, 0, "")
+			defer server.Close()
+			for from, to := range map[*turbotunnel.QueuePacketConn]*turbotunnel.QueuePacketConn{client: server, server: client} {
+				go func() {
+					for {
+						select {
+						case p := <-from.OutgoingQueue(addr):
+							to.QueueIncoming(p, addr)
+						case <-from.Closed():
+							return
+						}
+					}
+				}()
+			}
+			ln, err := kcp.ServeConn(nil, 0, 0, server)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer ln.Close()
+
+			const upload = 100_000
+			largest := make(chan int, 1)
+			go func() {
+				defer close(largest)
+				conn, err := ln.AcceptKCP()
+				if err != nil {
+					return
+				}
+				defer conn.Close()
+				conn.SetDeadline(time.Now().Add(20 * time.Second))
+				rw, err := noise.NewServer(conn, privkey)
+				if err != nil {
+					return
+				}
+				size := 0
+				for received := 0; received < upload; {
+					var header [8]byte
+					if _, err := io.ReadFull(rw, header[:]); err != nil {
+						return
+					}
+					n := int(binary.LittleEndian.Uint16(header[2:]))
+					if _, err := io.CopyN(io.Discard, rw, int64(n)); err != nil {
+						return
+					}
+					size = max(size, len(header)+n)
+					received += n
+				}
+				largest <- size
+			}()
+
+			tunnel := &Tunnel{remoteAddr: addr, dnsPacketConn: &DNSPacketConn{QueuePacketConn: client}}
+			tunnel.TunnelServer.decodedNoisePubKey = noise.PubkeyFromPrivkey(privkey)
+			defer tunnel.Close()
+			if err := open(tunnel); err != nil {
+				t.Fatal(err)
+			}
+			stream, err := tunnel.OpenStream()
+			if err != nil {
+				t.Fatal(err)
+			}
+			stream.SetWriteDeadline(time.Now().Add(20 * time.Second))
+			if _, err := stream.Write(make([]byte, upload)); err != nil {
+				t.Fatal(err)
+			}
+			// Larger frames would also need a second Noise message each.
+			if n := <-largest; n == 0 || n > 4096 {
+				t.Errorf("largest frame: %d bytes", n)
+			}
+		})
+	}
+}
