@@ -41,6 +41,11 @@ const (
 	// finishedTimeout is how long the upstream has to close the connection once
 	// the client has closed the stream and all of its data is written.
 	finishedTimeout = time.Minute
+
+	// maxFirstSN limits the sequence numbers of the packets that may open a
+	// session. A new client starts at 0, and its first packets may arrive in
+	// another order. Higher ones are left over from a session that is over.
+	maxFirstSN = 16
 )
 
 // errTooManyPending ends a session that made room for a newer one.
@@ -80,11 +85,24 @@ type sessionPacketConn struct {
 }
 
 func (c sessionPacketConn) ReadFrom(p []byte) (int, net.Addr, error) {
-	n, addr, err := c.QueuePacketConn.ReadFrom(p)
-	if a, ok := addr.(sessionAddr); ok {
-		c.sessions.seen(a)
+	for {
+		n, addr, err := c.QueuePacketConn.ReadFrom(p)
+		if a, ok := addr.(sessionAddr); ok {
+			// kcp-go opens a session for any packet of one that it does not
+			// have.
+			if !c.sessions.seen(a) && !opensSession(p[:n]) {
+				continue
+			}
+		}
+		return n, addr, err
 	}
-	return n, addr, err
+}
+
+// opensSession returns whether p, a packet that queueKCP has let through, can
+// be one of the first of a session.
+func opensSession(p []byte) bool {
+	return p[4] == kcp.IKCP_CMD_PUSH &&
+		binary.LittleEndian.Uint32(p[kcp.IKCP_SN_OFFSET:]) < maxFirstSN
 }
 
 func (c sessionPacketConn) WriteTo(p []byte, addr net.Addr) (int, error) {
@@ -109,8 +127,9 @@ type sessionTable struct {
 	maxSilence        time.Duration
 	maxStalledSilence time.Duration
 	mu                sync.Mutex
-	pending           []*kcp.UDPSession // oldest first
-	accepted          []*kcp.UDPSession // oldest first
+	open              map[sessionAddr]*kcp.UDPSession // all that have not ended
+	pending           []*kcp.UDPSession               // oldest first
+	accepted          []*kcp.UDPSession               // oldest first
 	established       map[turbotunnel.ClientID]*kcp.UDPSession
 	handovers         map[turbotunnel.ClientID]*handover
 	timers            map[*kcp.UDPSession]*readTimer // of accepted and established ones
@@ -146,6 +165,7 @@ func newSessionTable(idleTimeout time.Duration) *sessionTable {
 		// cannot tell when the server has, so it must not do so earlier.
 		maxSilence:        2 * idleTimeout,
 		maxStalledSilence: max(stalledSilence, 2*idleTimeout),
+		open:              make(map[sessionAddr]*kcp.UDPSession),
 		established:       make(map[turbotunnel.ClientID]*kcp.UDPSession),
 		handovers:         make(map[turbotunnel.ClientID]*handover),
 		timers:            make(map[*kcp.UDPSession]*readTimer),
@@ -188,7 +208,11 @@ func withClientID(list []*kcp.UDPSession, clientID turbotunnel.ClientID) (conns 
 // add records a new session.
 func (t *sessionTable) add(conn *kcp.UDPSession) {
 	t.mu.Lock()
+	if addr, ok := conn.RemoteAddr().(sessionAddr); ok {
+		t.open[addr] = conn
+	}
 	oldest := push(&t.pending, conn, maxPendingSessions)
+	t.forget(oldest)
 	t.mu.Unlock()
 	if oldest != nil {
 		oldest.Close()
@@ -208,6 +232,7 @@ func (t *sessionTable) accept(conn *kcp.UDPSession) error {
 		t.handovers[addr.clientID] = &handover{conn: conn, addr: addr, until: time.Now().Add(repeatTime)}
 	}
 	oldest := push(&t.accepted, conn, maxAcceptedSessions)
+	t.forget(oldest)
 	t.timers[conn] = &readTimer{Timer: time.AfterFunc(t.maxSilence, func() { t.end(conn) }), closer: conn}
 	t.mu.Unlock()
 	if oldest != nil {
@@ -238,6 +263,7 @@ func (t *sessionTable) closer(conn *kcp.UDPSession) io.Closer {
 func (t *sessionTable) end(conn *kcp.UDPSession) {
 	t.mu.Lock()
 	c := t.closer(conn)
+	t.forget(conn)
 	t.mu.Unlock()
 	c.Close()
 }
@@ -267,6 +293,7 @@ func (t *sessionTable) establish(conn *kcp.UDPSession) {
 	var closers []io.Closer
 	for _, c := range older {
 		closers = append(closers, t.closer(c))
+		t.forget(c)
 	}
 	t.mu.Unlock()
 	for _, c := range closers {
@@ -292,11 +319,11 @@ func (t *sessionTable) wait(conn *kcp.UDPSession, waiting bool) {
 	}
 }
 
-// seen records that a packet of a session has arrived. It may complete no data
-// yet: on a slow or lossy path, that can take long. But only data is proof that
-// the client is there, so while smux waits for it, packets count only for some
-// time.
-func (t *sessionTable) seen(addr sessionAddr) {
+// seen records that a packet of a session has arrived, and reports whether the
+// session is open. The packet may complete no data yet: on a slow or lossy path,
+// that can take long. But only data is proof that the client is there, so while
+// smux waits for it, packets count only for some time.
+func (t *sessionTable) seen(addr sessionAddr) (open bool) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	if conn := t.established[addr.clientID]; conn != nil && conn.RemoteAddr() == net.Addr(addr) {
@@ -309,6 +336,21 @@ func (t *sessionTable) seen(addr sessionAddr) {
 			timer.Reset(d)
 		}
 	}
+	return t.open[addr] != nil
+}
+
+// forget makes conn, which may be nil, no longer count as open. It is called
+// before the server closes conn, so that the packets that are read from then on
+// do not open it again. One that is being read at that moment still can. t.mu
+// must be held.
+func (t *sessionTable) forget(conn *kcp.UDPSession) {
+	if conn == nil {
+		return
+	}
+	// A newer session may have the same address.
+	if addr, ok := conn.RemoteAddr().(sessionAddr); ok && t.open[addr] == conn {
+		delete(t.open, addr)
+	}
 }
 
 // remove forgets a session that ended. It reports whether the table still had
@@ -317,6 +359,7 @@ func (t *sessionTable) remove(conn *kcp.UDPSession) bool {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	known := take(&t.pending, conn) || take(&t.accepted, conn)
+	t.forget(conn)
 	if timer := t.timers[conn]; timer != nil {
 		timer.Stop()
 		delete(t.timers, conn)
