@@ -5,9 +5,11 @@ package client
 import (
 	"context"
 	"crypto/tls"
+	"errors"
 	"fmt"
 	"net"
 	"net/http"
+	"net/http/httptrace"
 	"net/url"
 	"slices"
 	"strings"
@@ -196,11 +198,12 @@ func fixRandomHello(uconn *utls.UConn) error {
 //
 // Can only be reused among servers which negotiate the same ALPN.
 type utlsRoundTripper struct {
-	clientHelloID *atomic.Pointer[utls.ClientHelloID] // see dial
-	config        *utls.Config
-	innerLock     sync.Mutex
-	inner         http.RoundTripper
-	plain         http.RoundTripper // for URLs without TLS
+	hello     *tlsHello
+	number    atomic.Int32 // that of the fingerprint of the last connection
+	config    *utls.Config
+	innerLock sync.Mutex
+	inner     http.RoundTripper
+	plain     http.RoundTripper // for URLs without TLS, and without a fingerprint
 }
 
 // NewUTLSRoundTripper creates a utlsRoundTripper with the given TLS
@@ -208,31 +211,37 @@ type utlsRoundTripper struct {
 // connections per host, or as many as http.DefaultTransport sets in
 // MaxConnsPerHost.
 func NewUTLSRoundTripper(config *utls.Config, id *utls.ClientHelloID) *utlsRoundTripper {
-	rt := &utlsRoundTripper{
-		clientHelloID: new(atomic.Pointer[utls.ClientHelloID]),
-		config:        config,
-		plain:         newDoHTransport(),
+	return newUTLSRoundTripper(config, newTLSHello(id, nil))
+}
+
+func newUTLSRoundTripper(config *utls.Config, hello *tlsHello) *utlsRoundTripper {
+	return &utlsRoundTripper{
+		hello:  hello,
+		config: config,
+		plain:  newDoHTransport(),
 		// inner will be set in the first call to RoundTrip.
 	}
-	rt.clientHelloID.Store(id)
-	return rt
 }
 
 // another returns a utlsRoundTripper with connections of its own, but with the same
 // fingerprint, also if that is a randomized one.
 func (rt *utlsRoundTripper) another() *utlsRoundTripper {
-	return &utlsRoundTripper{clientHelloID: rt.clientHelloID, config: rt.config, plain: rt.plain}
+	return newUTLSRoundTripper(rt.config, rt.hello)
 }
 
-// dial makes a TLS connection. When a randomized fingerprint has worked, all later
-// connections have the same, as those of a browser.
+// dial makes a TLS connection.
 func (rt *utlsRoundTripper) dial(ctx context.Context, addr string) (*utls.UConn, error) {
-	uconn, err := UTLSDialContext(ctx, "tcp", addr, rt.config, rt.clientHelloID.Load())
-	if err != nil {
-		return nil, err
+	id, i := rt.hello.get()
+	if id == nil {
+		return nil, errors.New("the connection had another TLS fingerprint")
 	}
-	id := uconn.ClientHelloID // with the seed
-	rt.clientHelloID.Store(&id)
+	uconn, err := UTLSDialContext(ctx, "tcp", addr, rt.config, id)
+	if err != nil {
+		return nil, rt.hello.report(i, nil, err)
+	}
+	used := uconn.ClientHelloID // with the seed
+	rt.number.Store(int32(i))
+	rt.hello.report(i, &used, nil)
 	return uconn, nil
 }
 
@@ -248,6 +257,20 @@ func (rt *utlsRoundTripper) RoundTrip(req *http.Request) (*http.Response, error)
 
 	var err error
 	rt.innerLock.Lock()
+	if id, i := rt.hello.get(); id == nil && rt.inner == nil {
+		rt.innerLock.Unlock()
+		trace := &httptrace.ClientTrace{TLSHandshakeDone: func(_ tls.ConnectionState, err error) {
+			if err != nil {
+				err = &handshakeError{req.URL.Host, err}
+			}
+			rt.hello.report(i, nil, err)
+		}}
+		resp, err := rt.plain.RoundTrip(req.WithContext(httptrace.WithClientTrace(req.Context(), trace)))
+		if err == nil {
+			rt.hello.answered(i)
+		}
+		return resp, err
+	}
 	if rt.inner == nil {
 		// On the first call, make an http.Transport or http2.Transport
 		// as appropriate.
@@ -259,7 +282,11 @@ func (rt *utlsRoundTripper) RoundTrip(req *http.Request) (*http.Response, error)
 	}
 
 	// Forward the request to the inner http.Transport or http2.Transport.
-	return rt.inner.RoundTrip(req)
+	resp, err := rt.inner.RoundTrip(req)
+	if err == nil {
+		rt.hello.answered(int(rt.number.Load()))
+	}
+	return resp, err
 }
 
 // CloseIdleConnections closes the connections that are not in use. It is called

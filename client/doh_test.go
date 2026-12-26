@@ -120,7 +120,8 @@ func connect(t *testing.T, tunnel *Tunnel) *HTTPPacketConn {
 		t.Fatal(err)
 	}
 	conn := tunnel.resolverConn.(*HTTPPacketConn)
-	acceptAll := func(rt http.RoundTripper) http.RoundTripper {
+	var acceptAll func(rt http.RoundTripper) http.RoundTripper
+	acceptAll = func(rt http.RoundTripper) http.RoundTripper {
 		switch rt := rt.(type) {
 		case *http.Transport:
 			if rt.TLSClientConfig == nil {
@@ -129,6 +130,7 @@ func connect(t *testing.T, tunnel *Tunnel) *HTTPPacketConn {
 			rt.TLSClientConfig.InsecureSkipVerify = true
 		case *utlsRoundTripper:
 			rt.config = &utls.Config{InsecureSkipVerify: true}
+			acceptAll(rt.plain)
 		}
 		return rt
 	}
@@ -151,7 +153,7 @@ func openAll(t *testing.T, conn *HTTPPacketConn) {
 		for _, c := range conn.conns {
 			if !c.works(time.Now()) {
 				conn.connsLock.Unlock()
-				exchange(t, conn, 20)
+				exchange(t, conn, numDoHConns*(requestsPerConn+2)) // more than some of them take
 				conn.connsLock.Lock()
 				return false
 			}

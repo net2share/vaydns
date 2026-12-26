@@ -261,6 +261,8 @@ uses
 .Lk https://github.com/refraction-networking/utls "uTLS"
 to disguise its TLS fingerprint.
 By default, a fingerprint is selected randomly from a weighted distribution.
+If the TLS handshake fails, the others from the distribution are tried.
+One that works is replaced only if it fails for 20 seconds.
 The special value
 .Cm random
 stands for a randomized fingerprint.

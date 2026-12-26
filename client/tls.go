@@ -36,10 +36,19 @@ func handshakeTLS(ctx context.Context, addr string, handshake func(context.Conte
 	ctx, cancel := context.WithTimeout(ctx, time.Duration(tlsHandshakeTimeout.Load()))
 	defer cancel()
 	if err := handshake(ctx); err != nil {
-		return fmt.Errorf("TLS handshake with %s: %w", addr, err)
+		return &handshakeError{addr, err}
 	}
 	return nil
 }
+
+// handshakeError is an error of a TLS handshake, unlike one of the TCP connection.
+type handshakeError struct {
+	addr string
+	err  error
+}
+
+func (e *handshakeError) Error() string { return fmt.Sprintf("TLS handshake with %s: %v", e.addr, e.err) }
+func (e *handshakeError) Unwrap() error { return e.err }
 
 // dialTLS connects to the given network address and completes a TLS handshake
 // with crypto/tls. UTLSDialContext is the equivalent for uTLS.

@@ -202,13 +202,13 @@ Known TLS fingerprints for -utls are:
 	}
 
 	// Select uTLS fingerprint.
-	utlsClientHelloID, err := client.SampleUTLSDistribution(utlsDistribution)
+	utlsFingerprints, err := client.NewUTLSFingerprints(utlsDistribution)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "parsing -utls: %v\n", err)
 		os.Exit(1)
 	}
-	if utlsClientHelloID != nil {
-		log.Infof("uTLS fingerprint %s %s", utlsClientHelloID.Client, utlsClientHelloID.Version)
+	if name := utlsFingerprints.String(); name != "none" {
+		log.Infof("uTLS fingerprint %s", name)
 	}
 
 	// Select resolver transport.
@@ -352,7 +352,7 @@ Known TLS fingerprints for -utls are:
 		fmt.Fprintf(os.Stderr, "resolver: %v\n", err)
 		os.Exit(1)
 	}
-	resolver.UTLSClientHelloID = utlsClientHelloID
+	resolver.UTLSFingerprints = utlsFingerprints
 	resolver.UDPWorkers = udpWorkers
 	resolver.UDPSharedSocket = udpSharedSocket
 	resolver.UDPTimeout = udpTimeout
