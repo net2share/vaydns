@@ -31,6 +31,18 @@ jobs:
       - name: Test
         run: go test -race -v ./...
 
+      # Go can change capabilities on all threads only without cgo, which -race
+      # needs. Ubuntu restricts user namespaces, and one test needs root.
+      - name: Test capabilities without cgo
+        shell: bash # with pipefail
+        env:
+          CGO_ENABLED: '0'
+        run: |
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
+          go test -count=1 -v -run 'Raise|ListenOnLowPort|AsPID1' ./internal/process ./vaydns-client ./vaydns-server | tee "$RUNNER_TEMP/caps.log"
+          go test -count=1 -v -exec sudo -run Traceback ./internal/process | tee -a "$RUNNER_TEMP/caps.log"
+          ! grep -e '--- SKIP' "$RUNNER_TEMP/caps.log"
+
       - name: Vet
         run: go vet ./...
 

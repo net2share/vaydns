@@ -75,6 +75,7 @@ import (
 	"github.com/jellydator/ttlcache/v3"
 	"github.com/net2share/vaydns/dns"
 	"github.com/net2share/vaydns/internal/datagram"
+	"github.com/net2share/vaydns/internal/process"
 	"github.com/net2share/vaydns/internal/smux"
 	"github.com/net2share/vaydns/noise"
 	"github.com/net2share/vaydns/turbotunnel"
@@ -1589,11 +1590,13 @@ Example:
 			os.Exit(1)
 		}
 		if err := generateKeypair(privkeyFilename, pubkeyFilename, force); err != nil {
-			fmt.Fprintf(os.Stderr, "cannot generate keypair: %v\n", err)
+			fmt.Fprintf(os.Stderr, "cannot generate keypair: %v%s\n", err, process.AccessHint(err))
 			os.Exit(1)
 		}
 	} else {
 		// Ordinary server mode.
+		process.ExitOnSignal()
+		process.RaiseNetBindService()
 		if flag.NArg() != 0 {
 			fmt.Fprintf(os.Stderr, "unexpected positional arguments\n")
 			flag.Usage()
@@ -1678,7 +1681,7 @@ Example:
 			var err error
 			privkey, err = readKeyFromFile(privkeyFilename)
 			if err != nil {
-				fmt.Fprintf(os.Stderr, "cannot read privkey from file: %v\n", err)
+				fmt.Fprintf(os.Stderr, "cannot read privkey from file: %v%s\n", err, process.AccessHint(err))
 				os.Exit(1)
 			}
 		} else if privkeyString != "" {
