@@ -3,6 +3,7 @@ package client
 import (
 	"context"
 	"net"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -29,6 +30,8 @@ type UDPPacketConn struct {
 	responseTimeout time.Duration
 	ignoreErrors    bool
 	forgedStats     *ForgedStats
+	numWorkers      int
+	sockets         atomic.Int32 // open now
 	*turbotunnel.QueuePacketConn
 }
 
@@ -44,6 +47,7 @@ func NewUDPPacketConn(remoteAddr net.Addr, dialerControl func(network, address s
 		responseTimeout: responseTimeout,
 		ignoreErrors:    ignoreErrors,
 		forgedStats:     stats,
+		numWorkers:      numWorkers,
 		QueuePacketConn: turbotunnel.NewQueuePacketConn(remoteAddr, 0, queueSize, overflowMode),
 	}
 	for i := 0; i < numWorkers; i++ {
@@ -105,6 +109,8 @@ func (c *UDPPacketConn) sendRecv(p []byte) error {
 		log.Warnf("udp worker: ListenPacket: %v", err)
 		return err
 	}
+	c.sockets.Add(1)
+	defer c.sockets.Add(-1)
 	defer conn.Close()
 
 	_, err = conn.WriteTo(p, c.remoteAddr)
