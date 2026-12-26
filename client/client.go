@@ -4,7 +4,7 @@
 // per-query UDP, forged response filtering, rate limiting, dnstt wire
 // compatibility, etc.).
 //
-// Basic usage (xray-core compatible):
+// Basic usage (xray-core compatible), without the handling of errors:
 //
 //	r, _ := client.NewResolver(client.ResolverTypeUDP, "8.8.8.8:53")
 //	ts, _ := client.NewTunnelServer("t.example.com", "pubkey-hex")
@@ -427,6 +427,9 @@ func (t *Tunnel) InitiateResolverConnection() error {
 
 // InitiateDNSPacketConn wraps the resolver connection with DNS encoding.
 func (t *Tunnel) InitiateDNSPacketConn(domain dns.Name) error {
+	if t.resolverConn == nil {
+		return errors.New("resolver connection is not initialized")
+	}
 	var rateLimiter *RateLimiter
 	if t.TunnelServer.RPS > 0 {
 		rateLimiter = NewRateLimiter(t.TunnelServer.RPS)
@@ -440,6 +443,9 @@ func (t *Tunnel) InitiateDNSPacketConn(domain dns.Name) error {
 // InitiateKCPConn opens a KCP connection over the DNS packet connection.
 // If mtu is 0, it is auto-computed from the domain and QNAME constraints.
 func (t *Tunnel) InitiateKCPConn(mtu int) error {
+	if t.dnsPacketConn == nil {
+		return errors.New("DNS packet connection is not initialized")
+	}
 	if mtu <= 0 {
 		maxQnameLen := t.TunnelServer.effectiveMaxQnameLen()
 		mtu = DNSNameCapacity(t.TunnelServer.Addr, maxQnameLen, t.TunnelServer.MaxNumLabels) - t.wireConfig.DataOverhead()
@@ -471,6 +477,9 @@ func (t *Tunnel) InitiateKCPConn(mtu int) error {
 // InitiateNoiseChannel performs the Noise protocol handshake with a timeout.
 // The timeout is controlled by HandshakeTimeout (default 30s).
 func (t *Tunnel) InitiateNoiseChannel() error {
+	if t.kcpConn == nil {
+		return errors.New("KCP connection is not initialized")
+	}
 	t.applyDefaults()
 	rw, err := noiseHandshake(t.kcpConn, t.TunnelServer.decodedNoisePubKey, t.HandshakeTimeout)
 	if err != nil {
@@ -509,6 +518,9 @@ func (t *Tunnel) smuxConfig() *smux.Config {
 
 // InitiateSmuxSession establishes a multiplexed session over the Noise channel.
 func (t *Tunnel) InitiateSmuxSession() error {
+	if t.noiseChannel == nil {
+		return errors.New("noise channel is not initialized")
+	}
 	t.applyDefaults()
 
 	sess, err := smux.Client(t.noiseChannel, t.smuxConfig())
@@ -930,12 +942,11 @@ func UTLSClientHelloIDMap() []struct {
 	return utlsClientHelloIDMap
 }
 
-// Outbound provides a high-level API for creating tunnels from multiple
-// resolvers and tunnel servers.
+// Outbound provides a high-level API that takes lists of resolvers and tunnel
+// servers. For now, Start uses only the first of each.
 type Outbound struct {
 	Resolvers     []Resolver
 	TunnelServers []TunnelServer
-	tunnels       []*Tunnel
 }
 
 // NewOutbound creates an Outbound with the given resolvers and tunnel servers.
@@ -949,6 +960,9 @@ func NewOutbound(resolvers []Resolver, tunnelServers []TunnelServer) *Outbound {
 // Start begins accepting connections on bind and forwarding them through the
 // first resolver/server pair.
 func (o *Outbound) Start(bind string) error {
+	if len(o.Resolvers) == 0 || len(o.TunnelServers) == 0 {
+		return errors.New("a resolver and a tunnel server are required")
+	}
 	resolver := o.Resolvers[0]
 	tunnelServer := o.TunnelServers[0]
 
@@ -956,7 +970,6 @@ func (o *Outbound) Start(bind string) error {
 	if err != nil {
 		return fmt.Errorf("failed to create tunnel: %w", err)
 	}
-	o.tunnels = []*Tunnel{tunnel}
 
 	return tunnel.ListenAndServe(bind)
 }
