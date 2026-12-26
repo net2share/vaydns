@@ -16,6 +16,7 @@ import (
 	log "github.com/sirupsen/logrus"
 
 	"github.com/net2share/vaydns/dns"
+	"github.com/net2share/vaydns/internal/datagram"
 	"github.com/net2share/vaydns/turbotunnel"
 )
 
@@ -384,7 +385,7 @@ func nextPacket(r *bytes.Reader) ([]byte, error) {
 func (c *DNSPacketConn) recvLoop(transport net.PacketConn, addr net.Addr) error {
 	for {
 		var buf [4096]byte
-		n, _, err := transport.ReadFrom(buf[:])
+		n, _, err := datagram.ReadFrom(transport, buf[:])
 		if err != nil {
 			if err, ok := err.(net.Error); ok && err.Temporary() {
 				log.Warnf("ReadFrom temporary error: %v", err)
