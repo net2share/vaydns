@@ -40,6 +40,7 @@ func TestRecvLoopCountsRecords(t *testing.T) {
 	defer ttConn.Close()
 	ch := make(chan *record, 8)
 	fallback := NewFallbackManager(server, fallbackServer.LocalAddr())
+	t.Cleanup(fallback.sessions.DeleteAll) // ends its forwarders
 	go recvLoop(testDomain, server, ttConn, ch, fallback, &ServerStats{}, turbotunnel.WireConfig{ClientIDSize: 2})
 
 	send := func(buf []byte) {
