@@ -745,7 +745,7 @@ type record struct {
 	Resp     *dns.Message
 	Addr     net.Addr
 	ClientID turbotunnel.ClientID
-	Answer   *answer   // nil in an error response
+	Answer   *answer   // nil in a response without data, such as an error
 	Size     int       // the maximum size of the response, or 0 to refuse the query
 	TCP      bool      // whether the resolver can ask again over TCP
 	OnlyTCP  bool      // whether it must do that to get more
@@ -928,7 +928,7 @@ type packetReader interface {
 // the incoming DNS queries, and puts them on ttConn's incoming queue. Whenever
 // a query calls for a response, constructs a partial response and passes it to
 // sendLoop over ch. Invalid DNS packets are passed to the FallbackManager.
-func recvLoop(domain dns.Name, dnsConn packetReader, ttConn *turbotunnel.QueuePacketConn, answers *recentAnswers, paths *clientPaths, ch chan<- *record, fallbackMgr *FallbackManager, stats *ServerStats, wireConfig turbotunnel.WireConfig) error {
+func recvLoop(domain dns.Name, dnsConn packetReader, ttConn *turbotunnel.QueuePacketConn, answers *recentAnswers, paths *clientPaths, names *shortNames, ch chan<- *record, fallbackMgr *FallbackManager, stats *ServerStats, wireConfig turbotunnel.WireConfig) error {
 	var pause time.Duration // after the next temporary error
 
 	for {
@@ -976,7 +976,15 @@ func recvLoop(domain dns.Name, dnsConn packetReader, ttConn *turbotunnel.QueuePa
 				resp.Flags |= dns.RcodeNameError
 				log.Debugf("NXDOMAIN: %d bytes are too short to contain a ClientID", len(payload))
 			}
+			if resp != nil && resp.Rcode() == dns.RcodeNameError {
+				prefix, ok := query.Question[0].Name.TrimSuffix(domain)
+				if ok && names.exists(prefix, query.Question[0].Type, addr, time.Now()) {
+					resp.Flags &^= dns.RcodeNameError // no error, but also no data
+				}
+			}
 		} else {
+			prefix, _ := query.Question[0].Name.TrimSuffix(domain)
+			names.isWhole(prefix, addr, time.Now())
 			question := payload
 			clientID = turbotunnel.ClientID(string(payload[:wireConfig.ClientIDSize]))
 			payload = payload[wireConfig.ClientIDSize:]
@@ -1021,7 +1029,7 @@ func recvLoop(domain dns.Name, dnsConn packetReader, ttConn *turbotunnel.QueuePa
 		}
 		// If a response is called for, pass it to sendLoop via the channel.
 		if resp != nil {
-			if resp.Rcode() == dns.RcodeNoError && size > 0 {
+			if ans != nil {
 				stats.incSuccess()
 			}
 			select {
@@ -1661,13 +1669,13 @@ func run(privkey []byte, domain dns.Name, upstream string, dnsConn net.PacketCon
 	if dnsListener != nil {
 		tcp = newTCPQueries(dnsListener, maxTCPConns, tcpTimeout)
 	}
-	answers, paths := newRecentAnswers(), newClientPaths(tcp)
+	answers, paths, names := newRecentAnswers(), newClientPaths(tcp), newShortNames()
 	if tcp != nil {
 		tcpDone := make(chan struct{})
 		defer func() { tcp.Close(); <-tcpDone }()
 		go func() {
 			defer close(tcpDone)
-			recvLoop(domain, tcp, ttConn, answers, paths, ch, nil, stats, wireConfig)
+			recvLoop(domain, tcp, ttConn, answers, paths, names, ch, nil, stats, wireConfig)
 		}()
 	}
 
@@ -1678,7 +1686,7 @@ func run(privkey []byte, domain dns.Name, upstream string, dnsConn net.PacketCon
 		}
 	}()
 
-	return recvLoop(domain, dnsConn, ttConn, answers, paths, ch, fallbackMgr, stats, wireConfig)
+	return recvLoop(domain, dnsConn, ttConn, answers, paths, names, ch, fallbackMgr, stats, wireConfig)
 }
 
 var version = "dev"

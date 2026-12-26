@@ -48,7 +48,7 @@ func TestRecvLoopTemporaryError(t *testing.T) {
 	log.SetOutput(&logged)
 	defer log.SetOutput(os.Stderr)
 	start := time.Now()
-	err := recvLoop(testDomain, &scriptConn{script: "tttptttttttttt"}, nil, nil, nil, nil, nil, &ServerStats{}, turbotunnel.WireConfig{ClientIDSize: 2})
+	err := recvLoop(testDomain, &scriptConn{script: "tttptttttttttt"}, nil, nil, nil, nil, nil, nil, &ServerStats{}, turbotunnel.WireConfig{ClientIDSize: 2})
 	took := time.Since(start)
 	log.SetOutput(os.Stderr)
 	if err != errEnd {
@@ -72,7 +72,7 @@ func TestRecvLoopSingleError(t *testing.T) {
 	best := time.Hour
 	for range 10 {
 		start := time.Now()
-		recvLoop(testDomain, &scriptConn{script: "t"}, nil, nil, nil, nil, nil, &ServerStats{}, turbotunnel.WireConfig{ClientIDSize: 2})
+		recvLoop(testDomain, &scriptConn{script: "t"}, nil, nil, nil, nil, nil, nil, &ServerStats{}, turbotunnel.WireConfig{ClientIDSize: 2})
 		best = min(best, time.Since(start))
 	}
 	if best >= 5*time.Millisecond { // the shortest pause

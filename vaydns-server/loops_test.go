@@ -62,7 +62,7 @@ func TestRecvLoopTellsSessionsApart(t *testing.T) {
 	ttConn := turbotunnel.NewQueuePacketConn(turbotunnel.DummyAddr{}, 0, 8, "")
 	defer ttConn.Close()
 	ch := make(chan *record, 8)
-	go recvLoop(testDomain, server, ttConn, newRecentAnswers(), newClientPaths(nil), ch, nil, &ServerStats{}, turbotunnel.WireConfig{ClientIDSize: 2})
+	go recvLoop(testDomain, server, ttConn, newRecentAnswers(), newClientPaths(nil), newShortNames(), ch, nil, &ServerStats{}, turbotunnel.WireConfig{ClientIDSize: 2})
 	for _, conv := range []uint32{7, 8} {
 		packet := firstPacket(conv)
 		if _, err := client.Write(testQuery(t, append([]byte{'a', 'b', byte(len(packet))}, packet...))); err != nil {

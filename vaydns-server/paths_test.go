@@ -209,7 +209,7 @@ func TestSmallerRepeatedQueries(t *testing.T) {
 			ch := make(chan *record, 4)
 			receive := func() {
 				t.Helper()
-				if err := recvLoop(testDomain, conn, ttConn, answers, paths, ch, nil, &stats, turbotunnel.WireConfig{ClientIDSize: 2}); err != io.EOF {
+				if err := recvLoop(testDomain, conn, ttConn, answers, paths, newShortNames(), ch, nil, &stats, turbotunnel.WireConfig{ClientIDSize: 2}); err != io.EOF {
 					t.Fatal(err)
 				}
 			}
@@ -225,7 +225,7 @@ func TestSmallerRepeatedQueries(t *testing.T) {
 				before := time.Now().Add(-test.delay)
 				a.truncated.Store(&before)
 				a.ready = true
-				conn.queries, conn.addrs = [][]byte{query}, []net.Addr{&tcpConn{responses: make(chan []byte, 1)}}
+				conn.queries, conn.addrs = [][]byte{query}, []net.Addr{&tcpConn{Conn: fakeTCPConn{}, responses: make(chan []byte, 1)}}
 				receive()
 			}
 			ttConn.QueueIncoming([]byte("others before"), id)
