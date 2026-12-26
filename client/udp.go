@@ -2,7 +2,10 @@ package client
 
 import (
 	"context"
+	"errors"
 	"net"
+	"os"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"time"
@@ -24,6 +27,9 @@ import (
 // workers skip non-NOERROR responses and keep reading until a valid response
 // arrives or the per-query timeout expires — this defeats forged error
 // injection by censors.
+//
+// The socket of a query that timed out stays open for a while, because a late
+// answer carries data as well. The server alone may take a second to answer.
 type UDPPacketConn struct {
 	remoteAddr      net.Addr
 	dialerControl   func(network, address string, c syscall.RawConn) error
@@ -31,9 +37,14 @@ type UDPPacketConn struct {
 	ignoreErrors    bool
 	forgedStats     *ForgedStats
 	numWorkers      int
-	sockets         atomic.Int32 // open now
+	sockets         atomic.Int32        // in use by the workers
+	late            chan net.PacketConn // left to recvLate, the oldest first
+	closing         sync.Mutex          // held by closeLate
 	*turbotunnel.QueuePacketConn
 }
+
+// lateAnswerTime is how long after a query its answer is still accepted.
+const lateAnswerTime = 5 * time.Second
 
 // NewUDPPacketConn creates a UDPPacketConn with numWorkers goroutines that
 // each send one query at a time on a fresh UDP socket. The returned
@@ -48,6 +59,7 @@ func NewUDPPacketConn(remoteAddr net.Addr, dialerControl func(network, address s
 		ignoreErrors:    ignoreErrors,
 		forgedStats:     stats,
 		numWorkers:      numWorkers,
+		late:            make(chan net.PacketConn, 2*max(numWorkers, 0)),
 		QueuePacketConn: turbotunnel.NewQueuePacketConn(remoteAddr, 0, queueSize, overflowMode),
 	}
 	for i := 0; i < numWorkers; i++ {
@@ -58,9 +70,9 @@ func NewUDPPacketConn(remoteAddr net.Addr, dialerControl func(network, address s
 
 // sendLoop is the per-worker loop. It dequeues one packet at a time from the
 // outgoing queue, sends it on a fresh UDP socket, reads the response, and
-// queues valid responses for the upper layer. On consecutive send/recv
-// failures, it backs off exponentially to avoid CPU spinning when the
-// resolver is unreachable.
+// queues valid responses for the upper layer. On consecutive failures, it backs
+// off exponentially to avoid CPU spinning when queries cannot be sent, and to
+// send less when the resolver drops queries because there are too many.
 func (c *UDPPacketConn) sendLoop() {
 	const (
 		initBackoff = 100 * time.Millisecond
@@ -69,6 +81,8 @@ func (c *UDPPacketConn) sendLoop() {
 	backoff := initBackoff
 	outgoing := c.OutgoingQueue(c.remoteAddr)
 	closed := c.Closed()
+	answered := new(atomic.Bool) // whether the latest query was, maybe late
+	inTime := false              // whether it was within the timeout
 
 	for {
 		var p []byte
@@ -77,7 +91,12 @@ func (c *UDPPacketConn) sendLoop() {
 			return
 		case p = <-outgoing:
 		}
-		if err := c.sendRecv(p); err != nil {
+		previous, previousInTime := answered, inTime
+		answered = new(atomic.Bool)
+		err := c.sendRecv(p, answered)
+		inTime = answered.Load()
+		// If the previous answer was late, this one may be, too.
+		if err != nil || !inTime && (previousInTime || !previous.Load()) {
 			timer := time.NewTimer(backoff)
 			select {
 			case <-closed:
@@ -95,31 +114,93 @@ func (c *UDPPacketConn) sendLoop() {
 	}
 }
 
-// sendRecv sends a single DNS query on a fresh UDP socket and reads the
-// response. If ignoreErrors is set, it keeps reading past non-NOERROR
-// responses until a valid one arrives or the timeout expires. Returns nil
-// on success, or an error if the query could not be sent or no valid
-// response arrived within the timeout.
-func (c *UDPPacketConn) sendRecv(p []byte) error {
+// sendRecv sends a single DNS query on a fresh UDP socket and waits for the
+// response. When the timeout expires, it leaves the socket to recvLate. Returns
+// an error if the query could not be sent or the socket failed.
+func (c *UDPPacketConn) sendRecv(p []byte, answered *atomic.Bool) error {
 	lc := net.ListenConfig{
 		Control: c.dialerControl,
 	}
 	conn, err := lc.ListenPacket(context.Background(), "udp", "")
+	if err != nil { // there may be too many open files
+		c.closeLate()
+		conn, err = lc.ListenPacket(context.Background(), "udp", "")
+	}
 	if err != nil {
 		log.Warnf("udp worker: ListenPacket: %v", err)
 		return err
 	}
 	c.sockets.Add(1)
 	defer c.sockets.Add(-1)
-	defer conn.Close()
 
 	_, err = conn.WriteTo(p, c.remoteAddr)
 	if err != nil {
+		conn.Close()
 		log.Warnf("udp worker: WriteTo: %v", err)
 		return err
 	}
 
-	conn.SetReadDeadline(time.Now().Add(c.responseTimeout))
+	err = c.recv(conn, c.responseTimeout, answered)
+	if errors.Is(err, os.ErrDeadlineExceeded) {
+		c.recvLate(conn, answered)
+		return nil
+	}
+	conn.Close()
+	return err
+}
+
+// recvLate waits in the background for a response that did not arrive in time. If
+// too many sockets are waiting, the oldest one makes room.
+func (c *UDPPacketConn) recvLate(conn net.PacketConn, answered *atomic.Bool) {
+	go func() {
+		c.recv(conn, lateAnswerTime-c.responseTimeout, answered)
+		conn.Close()
+	}()
+	for {
+		select {
+		case c.late <- conn:
+			select {
+			case <-c.Closed():
+				c.closeLate()
+			default:
+			}
+			return
+		default:
+		}
+		select {
+		case oldest := <-c.late:
+			oldest.Close()
+		default:
+		}
+	}
+}
+
+// closeLate closes the sockets of recvLate.
+func (c *UDPPacketConn) closeLate() {
+	c.closing.Lock() // when it returns, the ones of a parallel call are closed too
+	defer c.closing.Unlock()
+	for {
+		select {
+		case conn := <-c.late:
+			conn.Close()
+		default:
+			return
+		}
+	}
+}
+
+// Close stops the workers and closes the sockets that wait for a late answer.
+func (c *UDPPacketConn) Close() error {
+	err := c.QueuePacketConn.Close()
+	c.closeLate()
+	return err
+}
+
+// recv reads the response to a query, sets answered and queues the response for
+// the upper layer. If ignoreErrors is set, it keeps reading past non-NOERROR
+// responses until a valid one arrives or the timeout expires.
+func (c *UDPPacketConn) recv(conn net.PacketConn, timeout time.Duration, answered *atomic.Bool) error {
+	conn.SetReadDeadline(time.Now().Add(timeout))
 
 	var buf [4096]byte
 	for {
@@ -147,6 +228,7 @@ func (c *UDPPacketConn) sendRecv(p []byte) error {
 		}
 
 		// Queue the raw wire-format response for the upper layer (dns.go recvLoop).
+		answered.Store(true)
 		c.QueueIncoming(buf[:n], c.remoteAddr)
 		return nil
 	}
