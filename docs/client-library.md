@@ -103,7 +103,8 @@ All configuration is done through struct fields. Set those of `Resolver` and `Tu
 ```go
 // Resolver options
 r.UTLSClientHelloID = &utls.ClientHelloID{...} // TLS fingerprint
-r.RoundTripper = customTransport                // custom HTTP transport for DoH (overrides UTLSClientHelloID)
+r.UTLSFingerprints = fingerprints              // several, from client.NewUTLSFingerprints("Chrome,Firefox"), one for each resolver; another one when a handshake fails (overrides UTLSClientHelloID)
+r.RoundTripper = customTransport                // custom HTTP transport for DoH (overrides both)
 r.DialerControl = controlFunc                   // socket options callback (SO_MARK, SO_BINDTODEVICE, etc.)
 r.UDPWorkers = 200                              // concurrent UDP workers
 r.UDPSharedSocket = true                        // single socket mode

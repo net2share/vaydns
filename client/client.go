@@ -82,8 +82,13 @@ type Resolver struct {
 	// nil means no uTLS (plain TLS).
 	UTLSClientHelloID *utls.ClientHelloID
 
+	// UTLSFingerprints is a list of uTLS fingerprints. If set, it is used
+	// instead of UTLSClientHelloID: when the TLS handshake with one of them
+	// fails, the client tries another one.
+	UTLSFingerprints *UTLSFingerprints
+
 	// RoundTripper overrides the HTTP transport for DoH. If set,
-	// UTLSClientHelloID is ignored for DoH.
+	// UTLSClientHelloID and UTLSFingerprints are ignored for DoH.
 	RoundTripper http.RoundTripper
 
 	// DialerControl is an optional callback for setting socket options
@@ -394,6 +399,9 @@ func (t *Tunnel) InitiateResolverConnection() error {
 		var newTransport func() http.RoundTripper
 		if r.RoundTripper != nil {
 			rts = append(rts, r.RoundTripper)
+		} else if r.UTLSFingerprints != nil {
+			first := newUTLSRoundTripper(nil, newTLSHello(nil, r.UTLSFingerprints))
+			newTransport = func() http.RoundTripper { return first.another() }
 		} else if r.UTLSClientHelloID != nil {
 			first := NewUTLSRoundTripper(nil, r.UTLSClientHelloID)
 			newTransport = func() http.RoundTripper { return first.another() }
@@ -414,7 +422,9 @@ func (t *Tunnel) InitiateResolverConnection() error {
 	case ResolverTypeDOT:
 		t.remoteAddr = turbotunnel.DummyAddr{}
 		var dialTLSContext func(ctx context.Context, network, addr string) (net.Conn, error)
-		if r.UTLSClientHelloID != nil {
+		if r.UTLSFingerprints != nil {
+			dialTLSContext = r.UTLSFingerprints.dial
+		} else if r.UTLSClientHelloID != nil {
 			id := r.UTLSClientHelloID
 			dialTLSContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
 				return UTLSDialContext(ctx, network, addr, nil, id)

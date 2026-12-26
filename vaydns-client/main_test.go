@@ -126,3 +126,29 @@ func TestDoHProxy(t *testing.T) {
 	}
 	t.Errorf("the log does not say %q", expected)
 }
+
+// When no TLS handshake succeeds, the client tries another fingerprint from the list.
+func TestAnotherFingerprint(t *testing.T) {
+	resolver, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resolver.Close()
+	go func() {
+		for {
+			conn, err := resolver.Accept()
+			if err != nil {
+				return
+			}
+			conn.Read(make([]byte, 1))
+			conn.Close()
+		}
+	}()
+	lines := startClient(t, "127.0.0.1:9", "-udp", "", "-dot", resolver.Addr().String(), "-utls", "Chrome_120,Firefox_120")
+	for lines.Scan() {
+		if strings.Contains(lines.Text(), "trying the TLS fingerprint") {
+			return
+		}
+	}
+	t.Error("the client has not tried another one")
+}
