@@ -38,7 +38,7 @@ go build -o vaydns-server ./vaydns-server
 go build -o vaydns-client ./vaydns-client
 ```
 
-This needs Go 1.24.4 or later. The macOS binaries on the releases page need macOS 13 or later; on macOS 11 or 12, build with an older Go (1.24 for macOS 11, up to 1.26 for macOS 12).
+This needs Go 1.27 or later. On macOS, both building and the binaries on the releases page need macOS 13 or later.
 
 ### 2. Generate keys
 
