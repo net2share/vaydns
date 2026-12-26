@@ -369,6 +369,8 @@ Downstream (server → client) payload depends on the UDP response size. The `-m
 
 With the record types `cname`, `ns`, `mx` and `srv`, responses are small anyway, and a larger `-mtu` does not make room for more data.
 
+The smallest `-mtu` is 730 for `a`, 450 for `aaaa`, and about 380 for `txt`, `null` and `caa`. The types `cname`, `ns`, `mx` and `srv` need about 400 bytes, more with a long tunnel domain, which can have up to 118 characters with them.
+
 Both client and server log their effective MTU at startup. The server's effective MTU is the minimum guaranteed across all responses (some responses may have more space depending on the query size).
 
 ## dnstt compatibility
@@ -417,11 +419,11 @@ VayDNS supports multiple DNS record types for downstream data encoding. Both cli
 | `ns` | NS record. Same encoding as CNAME. | Same as CNAME |
 | `mx` | MX record. 2-byte preference header + name encoding. | Same as CNAME |
 | `srv` | SRV record. 6-byte header + name encoding. | Same as CNAME |
-| `a` | A records. Data split into 4-byte chunks across multiple answer RRs. | Bounded by UDP payload |
-| `aaaa` | AAAA records. Data split into 16-byte chunks across multiple answer RRs. | Bounded by UDP payload |
+| `a` | A records. Data split over up to 100 numbered answer RRs with 3 bytes each. | Bounded by UDP payload (173 bytes, up to 296 with a larger `-mtu`) |
+| `aaaa` | AAAA records. Data split over up to 100 numbered answer RRs with 15 bytes each. | Bounded by UDP payload |
 | `caa` | CAA record. Payload encoded in the value portion of a fixed `issue` property. | Bounded by UDP payload |
 
-> **Compatibility:** Old VayDNS clients (pre-record-type) only send TXT queries. A new server with the default `-record-type txt` is fully compatible with old clients. Using a non-TXT type requires updating both client and server.
+> **Compatibility:** Old VayDNS clients (pre-record-type) only send TXT queries. A new server with the default `-record-type txt` is fully compatible with old clients. Using a non-TXT type requires updating both client and server. The types `a` and `aaaa` need v0.3.0 or later on both sides, because resolvers change the order of the records and older versions could not restore it.
 
 ### Wire protocol differences
 

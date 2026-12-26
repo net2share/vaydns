@@ -1233,7 +1233,7 @@ func computeMaxEncodedPayloadNameBased(domain dns.Name) int {
 
 // computeMaxEncodedPayloadMultiRR computes the maximum raw payload bytes that
 // can fit in multiple fixed-size RRs (A=4 bytes, AAAA=16 bytes) within a DNS
-// response of at most limit bytes. Uses binary search like the TXT computation.
+// response of at most limit bytes.
 func computeMaxEncodedPayloadMultiRR(limit int, chunkSize int) int {
 	maxLengthName, err := dns.NewName([][]byte{
 		[]byte("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"),
@@ -1269,35 +1269,68 @@ func computeMaxEncodedPayloadMultiRR(limit int, chunkSize int) int {
 	}
 	resp, _ := responseFor(query, dns.Name([][]byte{}))
 
-	// Binary search: find max payload that fits when split into chunkSize RRs.
-	low := 0
-	high := 32768
-	for low+1 < high {
-		mid := (low + high) / 2
-		// Simulate encoding: 2-byte length prefix + payload → ceil((2+mid)/chunkSize) RRs.
-		totalBytes := 2 + mid
-		numChunks := (totalBytes + chunkSize - 1) / chunkSize
-		resp.Answer = make([]dns.RR, numChunks)
-		for i := range numChunks {
-			resp.Answer[i] = dns.RR{
-				Name:  query.Question[0].Name,
-				Type:  query.Question[0].Type,
-				Class: query.Question[0].Class,
-				TTL:   responseTTL,
-				Data:  make([]byte, chunkSize),
-			}
-		}
+	// Add records as long as the response is not too large, and they help.
+	for n := 0; ; n++ {
 		buf, err := resp.WireFormat()
 		if err != nil {
 			panic(err)
 		}
-		if len(buf) <= limit {
-			low = mid
-		} else {
-			high = mid
+		if len(buf) > limit {
+			return dns.MultiRRCapacity(n-1, chunkSize)
+		}
+		if dns.MultiRRCapacity(n+1, chunkSize) == dns.MultiRRCapacity(n, chunkSize) {
+			return dns.MultiRRCapacity(n, chunkSize)
+		}
+		resp.Answer = append(resp.Answer, dns.RR{
+			Name:  query.Question[0].Name,
+			Type:  query.Question[0].Type,
+			Class: query.Question[0].Class,
+			TTL:   responseTTL,
+			Data:  make([]byte, chunkSize),
+		})
+	}
+}
+
+// minMTU is the smallest packet size for KCP that is of any use.
+const minMTU = 80
+
+// maxPayload returns how many bytes fit into a response of at most limit bytes.
+func maxPayload(limit int, domain dns.Name) int {
+	switch recordType {
+	case dns.RRTypeCNAME, dns.RRTypeNS, dns.RRTypeMX, dns.RRTypeSRV:
+		return computeMaxEncodedPayloadNameBased(domain)
+	case dns.RRTypeA:
+		return computeMaxEncodedPayloadMultiRR(limit, 4)
+	case dns.RRTypeAAAA:
+		return computeMaxEncodedPayloadMultiRR(limit, 16)
+	case dns.RRTypeNULL:
+		return computeMaxEncodedPayload(limit, dns.EncodeRDataNULL)
+	case dns.RRTypeCAA:
+		return computeMaxEncodedPayload(limit, dns.EncodeRDataCAA)
+	default:
+		return computeMaxEncodedPayload(limit, dns.EncodeRDataTXT)
+	}
+}
+
+// tooSmallError says what has to change when responses are too small.
+func tooSmallError(domain dns.Name) error {
+	name := "txt"
+	for _, s := range []string{"null", "caa", "a", "aaaa", "cname", "ns", "mx", "srv"} {
+		if t, err := dns.ParseRecordType(s); err == nil && t == recordType {
+			name = s
 		}
 	}
-	return low
+	for limit := max(maxUDPPayload, 0); limit <= maxClientPayload; limit++ {
+		if maxPayload(limit, domain)-2 >= minMTU {
+			return fmt.Errorf("-mtu must be at least %d with -record-type %s, but is %d", limit, name, maxUDPPayload)
+		}
+	}
+	// The data is in one name, below the domain, so -mtu does not matter.
+	longest := 0
+	for maxPayload(0, dns.Name{make([]byte, longest+1)})-2 >= minMTU {
+		longest++
+	}
+	return fmt.Errorf("the domain is too long for -record-type %s: it can have at most %d characters", name, longest)
 }
 
 func run(privkey []byte, domain dns.Name, upstream string, dnsConn net.PacketConn, fallbackAddr *net.UDPAddr, idleTimeout time.Duration, keepAlive time.Duration, queueSize int, kcpWindowSize int, queueOverflowMode turbotunnel.QueueOverflowMode, wireConfig turbotunnel.WireConfig) error {
@@ -1312,28 +1345,11 @@ func run(privkey []byte, domain dns.Name, upstream string, dnsConn net.PacketCon
 	// global maximum which no packet will exceed. We choose that maximum to
 	// keep the UDP payload size under maxUDPPayload, even in the worst case
 	// of a maximum-length name in the query's Question section.
-	var maxEncodedPayload int
-	switch recordType {
-	case dns.RRTypeCNAME, dns.RRTypeNS, dns.RRTypeMX, dns.RRTypeSRV:
-		maxEncodedPayload = computeMaxEncodedPayloadNameBased(domain)
-	case dns.RRTypeA:
-		maxEncodedPayload = computeMaxEncodedPayloadMultiRR(maxUDPPayload, 4)
-	case dns.RRTypeAAAA:
-		maxEncodedPayload = computeMaxEncodedPayloadMultiRR(maxUDPPayload, 16)
-	case dns.RRTypeNULL:
-		maxEncodedPayload = computeMaxEncodedPayload(maxUDPPayload, dns.EncodeRDataNULL)
-	case dns.RRTypeCAA:
-		maxEncodedPayload = computeMaxEncodedPayload(maxUDPPayload, dns.EncodeRDataCAA)
-	default:
-		maxEncodedPayload = computeMaxEncodedPayload(maxUDPPayload, dns.EncodeRDataTXT)
-	}
+	maxEncodedPayload := maxPayload(maxUDPPayload, domain)
 	// 2 bytes accounts for a packet length prefix.
 	mtu := maxEncodedPayload - 2
-	if mtu < 80 {
-		if mtu < 0 {
-			mtu = 0
-		}
-		return fmt.Errorf("maximum UDP payload size of %d leaves only %d bytes for payload", maxUDPPayload, mtu)
+	if mtu < minMTU {
+		return tooSmallError(domain)
 	}
 	log.Infof("effective MTU %d", mtu)
 

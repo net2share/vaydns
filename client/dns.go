@@ -272,6 +272,19 @@ func (c *DNSPacketConn) TransportErrors() <-chan error {
 	return c.transportErr
 }
 
+// fromOldServer returns whether resp is from a server before v0.3.0, which did not
+// number A and AAAA records.
+func fromOldServer(resp *dns.Message, rrType uint16) bool {
+	if rrType != dns.RRTypeA && rrType != dns.RRTypeAAAA {
+		return false
+	}
+	var chunks [][]byte
+	for _, answer := range resp.Answer {
+		chunks = append(chunks, answer.Data)
+	}
+	return dns.UnnumberedMultiRR(chunks)
+}
+
 // dnsResponsePayload extracts the downstream payload of a DNS response. It
 // returns (nil, true) when the response has a non-NoError RCODE, indicating a
 // forged or hijacked response. It returns (payload, false) on success or
@@ -383,6 +396,7 @@ func nextPacket(r *bytes.Reader) ([]byte, error) {
 // sent to. The packets are queued as coming from addr anyway, because KCP drops
 // packets whose source address changes.
 func (c *DNSPacketConn) recvLoop(transport net.PacketConn, addr net.Addr) error {
+	oldServer := false // whether we know that the server is too old
 	for {
 		var buf [4096]byte
 		n, _, err := datagram.ReadFrom(transport, buf[:])
@@ -405,6 +419,10 @@ func (c *DNSPacketConn) recvLoop(transport net.PacketConn, addr net.Addr) error 
 		if isForged {
 			c.forgedStats.Record(resp.Flags & 0x000f)
 			continue
+		}
+		if payload == nil && !oldServer && fromOldServer(&resp, c.rrType) {
+			oldServer = true
+			log.Warnf("the server is too old for the record types a and aaaa; it must be v0.3.0 or later")
 		}
 
 		// Pull out the packets contained in the payload.

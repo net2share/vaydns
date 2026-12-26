@@ -4,6 +4,9 @@ import (
 	"bytes"
 	"fmt"
 	"io"
+	"math/rand"
+	"net/netip"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -763,6 +766,7 @@ func TestEncodeDecodeRDataA(t *testing.T) {
 		{0x01},
 		{0x01, 0x02, 0x03, 0x04, 0x05},
 		bytes.Repeat([]byte{0xab}, 100),
+		bytes.Repeat([]byte{0xab}, MultiRRCapacity(1000, 4)),
 	} {
 		chunks := EncodeRDataA(p)
 		for _, chunk := range chunks {
@@ -1002,5 +1006,85 @@ func TestReadNameStopsAtTooLong(t *testing.T) {
 	longest = append(longest, bytes.Repeat([]byte{'a'}, 61)...)
 	if _, err := readName(bytes.NewReader(append(longest, 0))); err != nil {
 		t.Errorf("255 octets: %v", err)
+	}
+}
+
+// Resolvers change the order of A and AAAA records, and drop equal ones.
+func TestMultiRROrder(t *testing.T) {
+	for _, chunkSize := range []int{4, 16} {
+		for n := range maxMultiRR + 1 {
+			p := make([]byte, MultiRRCapacity(n, chunkSize)) // zeros
+			if n > 0 && len(p) > 0 {
+				p[len(p)-1] = 1
+			}
+			chunks := encodeRDataMultiRR(p, chunkSize)
+			if n > 0 && len(chunks) != n {
+				t.Fatalf("%d bytes in %d records of %d bytes, expected %d", len(p), len(chunks), chunkSize, n)
+			}
+			addrs := make(map[netip.Addr]bool)
+			for _, chunk := range chunks {
+				addr, _ := netip.AddrFromSlice(chunk)
+				// These begin special networks. 0x20 is that of 2001:db8::/32.
+				special := slices.Contains([]byte{0x20, 0x3f, 0x5f, 100}, chunk[0])
+				if addrs[addr] || special || chunk[0] < 16 || chunk[0] >= 127 {
+					t.Errorf("address %v", addr)
+				}
+				addrs[addr] = true
+			}
+			for range 3 {
+				rand.Shuffle(len(chunks), func(i, j int) { chunks[i], chunks[j] = chunks[j], chunks[i] })
+				if got, err := decodeRDataMultiRR(chunks, chunkSize); err != nil || !bytes.Equal(got, p) {
+					t.Errorf("%d records of %d bytes: %x, %v, expected %x", n, chunkSize, got, err, p)
+				}
+			}
+			if got, err := decodeRDataMultiRR(chunks[1:], chunkSize); err == nil {
+				t.Errorf("%d of %d records: %x without an error", len(chunks)-1, len(chunks), got)
+			}
+			if got, err := decodeRDataMultiRR(append(chunks, chunks[0]), chunkSize); err == nil {
+				t.Errorf("%d records and a repeated one: %x without an error", len(chunks), got)
+			}
+			if UnnumberedMultiRR(chunks) {
+				t.Errorf("%d records count as unnumbered", len(chunks))
+			}
+		}
+	}
+	if n, most := MultiRRCapacity(1000, 4), MultiRRCapacity(maxMultiRR, 4); n != most || most != 298 {
+		t.Errorf("room for %d and %d bytes", n, most)
+	}
+	if n := MultiRRCapacity(0, 4); n != 0 {
+		t.Errorf("room for %d bytes in no record", n)
+	}
+	if n := len(encodeRDataMultiRR(make([]byte, 1000), 4)); n != maxMultiRR {
+		t.Errorf("%d records", n)
+	}
+	for _, chunks := range [][][]byte{nil, {{16, 0, 0}}, {{16, 0, 0, 0, 0}}, {{17, 0, 0, 0}}, {{16, 0, 2, 0}}, {{16, 0, 1}, {17, 0, 0, 0, 0}}} {
+		if got, err := decodeRDataMultiRR(chunks, 4); err == nil {
+			t.Errorf("%v: %x without an error", chunks, got)
+		}
+	}
+}
+
+func TestUnnumberedMultiRR(t *testing.T) {
+	for _, test := range []struct {
+		chunks   [][]byte
+		expected bool
+	}{
+		{[][]byte{{0, 1, 0xff, 0}}, true},
+		{[][]byte{{0, 2, 0xff, 0xff}}, true},
+		{[][]byte{{0, 6, 1, 2}, {200, 1, 2, 3}}, true},
+		{[][]byte{{200, 1, 2, 3}, {0, 6, 1, 2}}, true},
+		{[][]byte{append([]byte{0, 14}, make([]byte, 14)...)}, true},
+		{nil, false},
+		{[][]byte{{}}, false},
+		{[][]byte{{0, 0, 0, 0}}, false}, // also an empty answer
+		{[][]byte{{10, 0, 0, 1}}, false},
+		{[][]byte{{10, 10, 34, 34}, {10, 10, 34, 35}}, false},
+		{[][]byte{{0, 3, 1, 2}}, false},
+		{[][]byte{{0, 2, 1, 2}, {200, 1, 2, 3}}, false},
+		{[][]byte{make([]byte, 16)}, false},
+	} {
+		if got := UnnumberedMultiRR(test.chunks); got != test.expected {
+			t.Errorf("%v: %v", test.chunks, got)
+		}
 	}
 }
