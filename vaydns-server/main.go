@@ -87,9 +87,10 @@ const (
 	responseTTL = 60
 
 	// How long we may wait for downstream data before sending an empty
-	// response. If another query comes in while we are waiting, we'll send
-	// an empty response anyway and restart the delay timer for the next
-	// response.
+	// response. If a query with another question comes in while we are
+	// waiting, we'll send an empty response anyway and restart the delay
+	// timer for the next response. A repeated query waits for the same
+	// response instead.
 	//
 	// This number should be less than 2 seconds, which in 2019 was reported
 	// to be the query timeout of the Quad9 DoH server.
@@ -105,10 +106,6 @@ const (
 	// The UDP payload size that clients announce, and the size of their
 	// buffer for responses.
 	maxClientPayload = 4096
-
-	// How long after a client's last query for full-size responses one for
-	// smaller responses counts as repeated by the resolver.
-	fullSizeTime = 2 * time.Second
 )
 
 var (
@@ -645,7 +642,9 @@ func requesterPayloadSize(query *dns.Message) int {
 // minPayloadSize returns the size of responses that a query for name has to
 // allow at least.
 func minPayloadSize(name dns.Name) int {
-	if !nameBased(recordType) {
+	switch recordType {
+	case dns.RRTypeCNAME, dns.RRTypeNS, dns.RRTypeMX, dns.RRTypeSRV:
+	default:
 		return maxUDPPayload
 	}
 	const (
@@ -657,16 +656,6 @@ func minPayloadSize(name dns.Name) int {
 	return min(maxUDPPayload, header+question+answer+opt)
 }
 
-// nameBased returns whether an answer holds its data in one name, which makes it
-// smaller than answers of the other types.
-func nameBased(recordType uint16) bool {
-	switch recordType {
-	case dns.RRTypeCNAME, dns.RRTypeNS, dns.RRTypeMX, dns.RRTypeSRV:
-		return true
-	}
-	return false
-}
-
 // record represents a DNS message appropriate for a response to a previously
 // received query, along with metadata necessary for sending the response.
 // recvLoop sends instances of record to sendLoop via a channel. sendLoop
@@ -676,6 +665,7 @@ type record struct {
 	Resp     *dns.Message
 	Addr     net.Addr
 	ClientID turbotunnel.ClientID
+	Answer   *answer // nil in an error response
 }
 
 // --- Fallback NAT logic for non-DNS packets ---
@@ -812,13 +802,7 @@ func (m *FallbackManager) forwardReplies(proxyConn net.PacketConn, clientAddr ne
 func recvLoop(domain dns.Name, dnsConn net.PacketConn, ttConn *turbotunnel.QueuePacketConn, ch chan<- *record, fallbackMgr *FallbackManager, stats *ServerStats, wireConfig turbotunnel.WireConfig) error {
 	var pause time.Duration // after the next temporary error
 
-	// The clients that have sent a query for full-size responses recently, if
-	// smaller ones are possible.
-	fullSize := ttlcache.New(ttlcache.WithTTL[turbotunnel.ClientID, struct{}](fullSizeTime),
-		ttlcache.WithCapacity[turbotunnel.ClientID, struct{}](1<<16))
-	go fullSize.Start() // removes expired ones
-	defer fullSize.Stop()
-
+	answers := newRecentAnswers()
 	for {
 		var buf [4096]byte
 		n, addr, err := dnsConn.ReadFrom(buf[:])
@@ -850,6 +834,7 @@ func recvLoop(domain dns.Name, dnsConn net.PacketConn, ttConn *turbotunnel.Queue
 		resp, payload := responseFor(&query, domain)
 		// Extract the ClientID from the payload.
 		var clientID turbotunnel.ClientID
+		var ans *answer
 		if len(payload) < wireConfig.ClientIDSize {
 			// Payload is not long enough to contain a ClientID.
 			if resp != nil && resp.Rcode() == dns.RcodeNoError {
@@ -857,21 +842,13 @@ func recvLoop(domain dns.Name, dnsConn net.PacketConn, ttConn *turbotunnel.Queue
 				log.Debugf("NXDOMAIN: %d bytes are too short to contain a ClientID", len(payload))
 			}
 		} else {
+			question := payload
 			clientID = turbotunnel.ClientID(string(payload[:wireConfig.ClientIDSize]))
 			payload = payload[wireConfig.ClientIDSize:]
-			if size := requesterPayloadSize(&query); size >= maxUDPPayload {
-				if nameBased(recordType) {
-					fullSize.Set(clientID, struct{}{}, ttlcache.DefaultTTL)
-				}
-			} else if fullSize.Has(clientID) {
-				// A resolver such as BIND announces less when it repeats
-				// a query. The client may not wait for it any more, and
-				// would lose the packets in the response. Those in the
-				// query are old, and an old ACK would tell KCP that the
-				// round trip is long.
-				resp.Flags |= dns.RcodeFormatError
-				payload = nil
-				log.Debugf("FORMERR: requester payload size %d in a repeated query", size)
+			var repeated bool
+			ans, repeated = answers.get(question, time.Now())
+			if repeated {
+				payload = nil // KCP has these packets already
 			}
 			// Pull out the packets contained in the payload.
 			r := bytes.NewReader(payload)
@@ -896,7 +873,7 @@ func recvLoop(domain dns.Name, dnsConn net.PacketConn, ttConn *turbotunnel.Queue
 				stats.incSuccess()
 			}
 			select {
-			case ch <- &record{resp, addr, clientID}:
+			case ch <- &record{resp, addr, clientID, ans}:
 			default:
 			}
 		}
@@ -962,7 +939,8 @@ func encodeResponsePayload(rec *record, data []byte, domain dns.Name) error {
 // sendLoop repeatedly receives records from ch. Those that represent an error
 // response, it sends on the network immediately. Those that represent a
 // response capable of carrying data, it packs full of as many packets as will
-// fit while keeping the total size under maxEncodedPayload, then sends it.
+// fit while keeping the total size under maxEncodedPayload, then sends it. All
+// queries that ask the same question get the same packets.
 func sendLoop(dnsConn net.PacketConn, ttConn *turbotunnel.QueuePacketConn, sessions *sessionTable, ch <-chan *record, maxEncodedPayload int, domain dns.Name) error {
 	var nextRec *record
 	for {
@@ -977,22 +955,10 @@ func sendLoop(dnsConn net.PacketConn, ttConn *turbotunnel.QueuePacketConn, sessi
 			}
 		}
 
-		if rec.Resp.Rcode() == dns.RcodeNoError && len(rec.Resp.Question) == 1 {
+		recs := []*record{rec} // the queries that wait for this answer
+		if rec.Answer != nil && !rec.Answer.ready {
 			// If it's a non-error response, we can fill the Answer
 			// section with downstream packets.
-
-			// Any changes to how responses are built need to happen
-			// also in computeMaxEncodedPayload.
-			rec.Resp.Answer = []dns.RR{
-				{
-					Name:  rec.Resp.Question[0].Name,
-					Type:  rec.Resp.Question[0].Type,
-					Class: rec.Resp.Question[0].Class,
-					TTL:   responseTTL,
-					Data:  nil, // will be filled in below
-				},
-			}
-
 			var payload bytes.Buffer
 			limit := maxEncodedPayload
 			// We loop and bundle as many packets from OutgoingQueue
@@ -1027,6 +993,23 @@ func sendLoop(dnsConn net.PacketConn, ttConn *turbotunnel.QueuePacketConn, sessi
 						case p = <-outgoing:
 						case <-timer.C:
 						case nextRec = <-ch:
+							if nextRec == nil || nextRec.Answer == nil {
+								break
+							}
+							// A repeated query is no reason
+							// to end the wait.
+							if nextRec.Answer == rec.Answer && len(recs) < maxRepeated {
+								recs = append(recs, nextRec)
+								nextRec = nil
+								continue
+							}
+							if nextRec.Answer.ready {
+								if err := sendResponse(dnsConn, nextRec, domain); err != nil {
+									return err
+								}
+								nextRec = nil
+								continue
+							}
 						}
 					}
 				}
@@ -1061,38 +1044,62 @@ func sendLoop(dnsConn net.PacketConn, ttConn *turbotunnel.QueuePacketConn, sessi
 				payload.Write(p)
 			}
 			timer.Stop()
-
-			if err := encodeResponsePayload(rec, payload.Bytes(), domain); err != nil {
-				log.Errorf("encode response: %v", err)
-				continue
-			}
+			rec.Answer.payload = bytes.Clone(payload.Bytes()) // without spare capacity
+			rec.Answer.ready = true
 		}
 
-		buf, err := rec.Resp.WireFormat()
-		if err != nil {
-			log.Errorf("resp WireFormat: %v", err)
-			continue
-		}
-		// Truncate if necessary.
-		// https://tools.ietf.org/html/rfc1035#section-4.1.1
-		if len(buf) > maxUDPPayload {
-			log.Warnf("truncating response of %d bytes to max of %d", len(buf), maxUDPPayload)
-			buf = buf[:maxUDPPayload]
-			buf[2] |= 0x02 // TC = 1
-		}
-
-		// Now we actually send the message as a UDP packet.
-		_, err = dnsConn.WriteTo(buf, rec.Addr)
-		if err != nil {
-			if errors.Is(err, net.ErrClosed) {
+		for _, rec := range recs {
+			if err := sendResponse(dnsConn, rec, domain); err != nil {
 				return err
 			}
-			if err, ok := err.(net.Error); ok && err.Temporary() {
-				log.Warnf("WriteTo temporary error: %v", err)
-			} else {
-				log.Warnf("WriteTo error: %v", err)
-			}
-			continue
+		}
+	}
+	return nil
+}
+
+// sendResponse sends one response. It returns an error only if dnsConn is closed.
+func sendResponse(dnsConn net.PacketConn, rec *record, domain dns.Name) error {
+	if rec.Answer != nil {
+		// Any changes to how responses are built need to happen also in
+		// computeMaxEncodedPayload.
+		rec.Resp.Answer = []dns.RR{
+			{
+				Name:  rec.Resp.Question[0].Name,
+				Type:  rec.Resp.Question[0].Type,
+				Class: rec.Resp.Question[0].Class,
+				TTL:   responseTTL,
+				Data:  nil, // will be filled in below
+			},
+		}
+		if err := encodeResponsePayload(rec, rec.Answer.payload, domain); err != nil {
+			log.Errorf("encode response: %v", err)
+			return nil
+		}
+	}
+
+	buf, err := rec.Resp.WireFormat()
+	if err != nil {
+		log.Errorf("resp WireFormat: %v", err)
+		return nil
+	}
+	// Truncate if necessary.
+	// https://tools.ietf.org/html/rfc1035#section-4.1.1
+	if len(buf) > maxUDPPayload {
+		log.Warnf("truncating response of %d bytes to max of %d", len(buf), maxUDPPayload)
+		buf = buf[:maxUDPPayload]
+		buf[2] |= 0x02 // TC = 1
+	}
+
+	// Now we actually send the message as a UDP packet.
+	_, err = dnsConn.WriteTo(buf, rec.Addr)
+	if err != nil {
+		if errors.Is(err, net.ErrClosed) {
+			return err
+		}
+		if err, ok := err.(net.Error); ok && err.Temporary() {
+			log.Warnf("WriteTo temporary error: %v", err)
+		} else {
+			log.Warnf("WriteTo error: %v", err)
 		}
 	}
 	return nil
