@@ -866,33 +866,71 @@ func DecodeRDataSRV(data []byte, domain Name) ([]byte, error) {
 	return decodePayloadFromName(data[6:], domain)
 }
 
+// Payloads of A and AAAA answers are split over several records. DNS does not keep
+// their order, and drops those that are equal, so the first octet of each record is
+// its number.
+const (
+	// The number of the first record. Before v0.3.0, records had no numbers, and
+	// one of them began with an octet below 16.
+	firstMultiRR = 16
+
+	// Newer versions of BIND accept at most 100 records of a type
+	// (max-records-per-type).
+	maxMultiRR = 100
+)
+
+// multiRROctet returns the first octet of record i. Some resolvers remove private,
+// loopback or otherwise special addresses. So it leaves out those with which one of
+// the special ranges begins: 100.64.0.0/10, 2001:db8::/32, 2002::/16, 3fff::/20 and
+// 5f00::/16 (https://www.iana.org/assignments/iana-ipv6-special-registry/).
+func multiRROctet(i int) byte {
+	octet := i + firstMultiRR
+	for _, special := range []int{0x20, 0x3f, 0x5f, 100} {
+		if octet >= special {
+			octet++
+		}
+	}
+	return byte(octet)
+}
+
+// MultiRRCapacity returns how many bytes of payload fit into n records of chunkSize
+// bytes.
+func MultiRRCapacity(n, chunkSize int) int {
+	return max(min(n, maxMultiRR)*(chunkSize-1)-2, 0)
+}
+
 // encodeRDataMultiRR encodes a payload as multiple fixed-size RDATA chunks.
-// The payload is prefixed with a 2-byte big-endian length, then split into
-// chunkSize-byte chunks (last chunk zero-padded).
+// The payload is prefixed with a 2-byte big-endian length, then split over the
+// chunks (last chunk zero-padded). It must not be longer than MultiRRCapacity.
 func encodeRDataMultiRR(p []byte, chunkSize int) [][]byte {
-	buf := make([]byte, 2+len(p))
-	binary.BigEndian.PutUint16(buf, uint16(len(p)))
-	copy(buf[2:], p)
+	buf := binary.BigEndian.AppendUint16(nil, uint16(len(p)))
+	buf = append(buf, p...)
 	var chunks [][]byte
-	for len(buf) > 0 {
+	for i := 0; len(buf) > 0 && i < maxMultiRR; i++ {
 		chunk := make([]byte, chunkSize)
-		copy(chunk, buf)
-		buf = buf[min(chunkSize, len(buf)):]
+		chunk[0] = multiRROctet(i)
+		buf = buf[copy(chunk[1:], buf):]
 		chunks = append(chunks, chunk)
 	}
 	return chunks
 }
 
-// decodeRDataMultiRR decodes multiple fixed-size RDATA chunks back to the
-// original payload by concatenating them and reading the 2-byte length prefix.
-func decodeRDataMultiRR(chunks [][]byte) ([]byte, error) {
-	var buf bytes.Buffer
+// decodeRDataMultiRR decodes multiple fixed-size RDATA chunks, in any order, back to
+// the original payload.
+func decodeRDataMultiRR(chunks [][]byte, chunkSize int) ([]byte, error) {
+	var numbered [256][]byte
 	for _, chunk := range chunks {
-		buf.Write(chunk)
+		if len(chunk) != chunkSize {
+			return nil, fmt.Errorf("record of %d bytes, expected %d", len(chunk), chunkSize)
+		}
+		numbered[chunk[0]] = chunk[1:]
 	}
-	data := buf.Bytes()
-	if len(data) < 2 {
-		return nil, io.ErrUnexpectedEOF
+	var data []byte
+	for i := range min(len(chunks), maxMultiRR) {
+		data = append(data, numbered[multiRROctet(i)]...)
+	}
+	if len(data) != len(chunks)*(chunkSize-1) || len(data) < 2 {
+		return nil, errors.New("records are missing or have no numbers")
 	}
 	n := int(binary.BigEndian.Uint16(data))
 	data = data[2:]
@@ -903,13 +941,34 @@ func decodeRDataMultiRR(chunks [][]byte) ([]byte, error) {
 }
 
 // EncodeRDataA encodes a payload as multiple A record RDATA chunks (4 bytes each).
+// The payload must not be longer than MultiRRCapacity(100, 4).
 func EncodeRDataA(p []byte) [][]byte { return encodeRDataMultiRR(p, 4) }
 
 // DecodeRDataA decodes multiple A record RDATA chunks back to the original payload.
-func DecodeRDataA(chunks [][]byte) ([]byte, error) { return decodeRDataMultiRR(chunks) }
+func DecodeRDataA(chunks [][]byte) ([]byte, error) { return decodeRDataMultiRR(chunks, 4) }
 
-// EncodeRDataAAAA encodes a payload as multiple AAAA record RDATA chunks (16 bytes each).
+// EncodeRDataAAAA encodes a payload as multiple AAAA record RDATA chunks (16 bytes
+// each). The payload must not be longer than MultiRRCapacity(100, 16).
 func EncodeRDataAAAA(p []byte) [][]byte { return encodeRDataMultiRR(p, 16) }
 
 // DecodeRDataAAAA decodes multiple AAAA record RDATA chunks back to the original payload.
-func DecodeRDataAAAA(chunks [][]byte) ([]byte, error) { return decodeRDataMultiRR(chunks) }
+func DecodeRDataAAAA(chunks [][]byte) ([]byte, error) { return decodeRDataMultiRR(chunks, 16) }
+
+// UnnumberedMultiRR returns whether chunks hold data in the format before v0.3.0.
+func UnnumberedMultiRR(chunks [][]byte) bool {
+	size := 0
+	for _, chunk := range chunks {
+		size += len(chunk)
+	}
+	for _, chunk := range chunks { // the first one can be anywhere
+		if len(chunk) < 2 || chunk[0] >= firstMultiRR {
+			continue
+		}
+		// Do not mistake forged answers, such as 0.0.0.0 or 10.0.0.1, for one.
+		n := int(binary.BigEndian.Uint16(chunk))
+		if padding := size - 2 - n; n > 0 && 0 <= padding && padding < len(chunk) {
+			return true
+		}
+	}
+	return false
+}
