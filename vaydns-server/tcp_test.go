@@ -628,7 +628,7 @@ func TestTunnelOverTCP(t *testing.T) {
 	done := make(chan error)
 	go func() {
 		done <- run(privkey, domain, upstream.Addr().String(), dnsConn, dnsListener, nil, defaultIdleTimeout, defaultKeepAlive,
-			100, 100, turbotunnel.QueueOverflowDrop, turbotunnel.WireConfig{ClientIDSize: 2})
+			100, 100, turbotunnel.QueueOverflowDrop, turbotunnel.WireConfig{ClientIDSize: turbotunnel.DefaultClientIDSize})
 	}()
 
 	var overTCP, tooLarge atomic.Int32

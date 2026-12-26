@@ -201,7 +201,7 @@ Maximum total QNAME length in wire format.
 Shorter values improve compatibility with restrictive resolvers
 but reduce upstream throughput.
 Default:
-.Cm 101
+.Cm 105
 (or
 .Cm 253
 with
@@ -341,8 +341,10 @@ option is ignored.
 
 .It Fl clientid-size Ar N
 Set the ClientID size in bytes.
+The server must use the same.
 Default:
-.Cm 2 .
+.Cm 4
+.Pq Cm 2 No before v0.3.0 .
 Ignored when
 .Fl dnstt-compat
 is set.

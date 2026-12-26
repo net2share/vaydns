@@ -177,7 +177,7 @@ If another program on the machine uses TCP port 53, add `-tcp none`, and leave `
 | `-keepalive D`       | Keepalive ping interval (must match client, must be < idle-timeout) | `2s`      |
 | `-fallback ADDR`     | UDP endpoint to forward non-DNS packets to (e.g. `127.0.0.1:8888`), for at most 4096 senders at a time: when one more comes, the one that has been silent the longest is dropped | —          |
 | `-dnstt-compat`      | Use original dnstt wire format (8-byte ClientID, padding prefixes). Also sets `-idle-timeout` to 2m and `-keepalive` to 10s unless explicitly overridden. | `false`    |
-| `-clientid-size N`   | ClientID size in bytes (ignored when `-dnstt-compat` is set)       | `2`        |
+| `-clientid-size N`   | ClientID size in bytes (ignored when `-dnstt-compat` is set)       | `4`        |
 | `-record-type TYPE`  | DNS record type for downstream data: `txt`, `null`, `cname`, `a`, `aaaa`, `mx`, `ns`, `srv`, `caa`. Must match the client. Ignored (forced to `txt`) when `-dnstt-compat` is set. | `txt`      |
 | `-queue-size N`      | Packet queue size for transport and DNS layers                    | `512`      |
 | `-kcp-window-size N` | KCP send/receive window size in packets (0 = queue-size/2)        | `0`        |
@@ -261,10 +261,10 @@ Some resolvers reject queries with long QNAMEs or too many labels.
 
 | Flag                | Description                                                                 | Default |
 | ------------------- | --------------------------------------------------------------------------- | ------- |
-| `-max-qname-len N`  | Max total QNAME length in wire format (0 = RFC 1035 max of 253)             | `101`   |
+| `-max-qname-len N`  | Max total QNAME length in wire format (0 = default)                         | `105`   |
 | `-max-num-labels N` | Max data labels before the tunnel domain (0 = unlimited, 1 = most DNS-like) | `0`     |
 
-These reduce upstream throughput but improve compatibility. The minimum effective MTU is 50 bytes — below that the client exits with an error.
+These reduce upstream throughput but improve compatibility. The minimum effective MTU is 25 bytes — below that the client exits with an error. Below 48 bytes, a query has room for only one acknowledgement, which makes downloads slower.
 
 > **How these interact:** The client computes the upstream MTU from the tunnel domain length, `max-qname-len`, and `max-num-labels`. The relationship is:
 >
@@ -272,7 +272,7 @@ These reduce upstream throughput but improve compatibility. The minimum effectiv
 > maxQnameLen >= dataLabelWireBytes + domainWireLen
 > ```
 >
-> Where `domainWireLen` is the wire-format length of the tunnel domain (`1 + len` per label — e.g. `t.example.com` = 14 bytes), and `dataLabelWireBytes` must leave enough room for 53 raw bytes after base32 encoding and framing overhead (3 bytes in default mode, 13 bytes with `-dnstt-compat`). The default `max-qname-len=101` is sized to hit exactly 50 bytes MTU with a domain like `t.example.com`. With `-dnstt-compat`, the default is raised to 253 to accommodate the larger overhead. The client will exit with an error if the combination produces an MTU below 50 bytes.
+> Where `domainWireLen` is the wire-format length of the tunnel domain (`1 + len` per label — e.g. `t.example.com` = 14 bytes), and `dataLabelWireBytes` must leave enough room for the MTU and the framing overhead (5 bytes in default mode, 13 bytes with `-dnstt-compat`) after base32 encoding. The default `max-qname-len=105` gives an MTU of 50 bytes with a domain like `t.example.com`. With `-dnstt-compat`, the default is raised to 253 to accommodate the larger overhead. The client will exit with an error if the combination produces an MTU below 25 bytes.
 
 #### Other
 
@@ -280,7 +280,7 @@ These reduce upstream throughput but improve compatibility. The minimum effectiv
 | ------------------ | ---------------------------------------------------------- | --------------- |
 | `-rps N`           | Rate limit outgoing DNS queries per second (0 = unlimited). Uses a token bucket with 1-second burst allowance. Useful for resolvers that block clients above a limit. Below 5, even small requests can take many seconds or fail. | `0`             |
 | `-dnstt-compat`    | Use original dnstt wire format (8-byte ClientID, padding prefixes). Sets `-max-qname-len` to 253 unless explicitly overridden. Forces `-record-type` to `txt` with a warning if another type is set. | `false`         |
-| `-clientid-size N` | ClientID size in bytes (ignored when `-dnstt-compat` is set) | `2`             |
+| `-clientid-size N` | ClientID size in bytes (ignored when `-dnstt-compat` is set) | `4`             |
 | `-record-type TYPE` | DNS record type for downstream data: `txt`, `null`, `cname`, `a`, `aaaa`, `mx`, `ns`, `srv`, `caa`. Must match the server. | `txt`           |
 | `-utls SPEC`       | TLS fingerprint distribution (see below)                   | weighted random |
 | `-log-level LEVEL` | Log level: debug, info, warning, error                     | `info`          |
@@ -450,7 +450,7 @@ Both client and server log their effective MTU at startup. The server's effectiv
 
 ## dnstt compatibility
 
-By default, VayDNS uses a leaner wire protocol than dnstt (2-byte ClientID, no padding). The `-dnstt-compat` flag restores the original dnstt format on both client and server, enabling interoperability with upstream dnstt binaries.
+By default, VayDNS uses a leaner wire protocol than dnstt (4-byte ClientID, no padding). The `-dnstt-compat` flag restores the original dnstt format on both client and server, enabling interoperability with upstream dnstt binaries.
 
 ```sh
 # VayDNS server accepting connections from original dnstt clients
@@ -464,7 +464,7 @@ By default, VayDNS uses a leaner wire protocol than dnstt (2-byte ClientID, no p
 
 Both sides must use the same mode — mixing compat and non-compat will fail silently.
 
-The `-clientid-size` flag allows setting a custom ClientID size (e.g. 4 bytes) without enabling the full dnstt padding format. It is ignored when `-dnstt-compat` is set.
+The `-clientid-size` flag sets the size of the ClientID without the dnstt padding format. It is ignored when `-dnstt-compat` is set. Both sides must use the same size, otherwise the client cannot connect. The default is 4 since v0.3.0 and was 2 before: if you update only one side, add `-clientid-size 2` there.
 
 ### What `-dnstt-compat` changes
 
@@ -472,7 +472,7 @@ On both client and server, `-dnstt-compat` switches to the original dnstt wire f
 
 | Setting | VayDNS default | With `-dnstt-compat` | Applies to |
 | ------- | -------------- | -------------------- | ---------- |
-| `-max-qname-len` | `101` | `253` | client |
+| `-max-qname-len` | `105` | `253` | client |
 | `-idle-timeout` | `10s` | `2m` | client and server |
 | `-keepalive` | `2s` | `10s` | client and server |
 
@@ -498,13 +498,13 @@ VayDNS supports multiple DNS record types for downstream data encoding. Both cli
 | `aaaa` | AAAA records. Data split over up to 100 numbered answer RRs with 15 bytes each. | Bounded by UDP payload |
 | `caa` | CAA record. Payload encoded in the value portion of a fixed `issue` property. | Bounded by UDP payload |
 
-> **Compatibility:** Old VayDNS clients (pre-record-type) only send TXT queries. A new server with the default `-record-type txt` is fully compatible with old clients. Using a non-TXT type requires updating both client and server. The types `a` and `aaaa` need v0.3.0 or later on both sides, because resolvers change the order of the records and older versions could not restore it.
+> **Compatibility:** Old VayDNS clients (pre-record-type) only send TXT queries. A new server with the default `-record-type txt` works with old clients if both sides use the same `-clientid-size` (before v0.3.0, the default was 2). Using a non-TXT type requires updating both client and server. The types `a` and `aaaa` need v0.3.0 or later on both sides, because resolvers change the order of the records and older versions could not restore it.
 
 ### Wire protocol differences
 
 | Aspect | VayDNS (default) | dnstt / `-dnstt-compat` |
 | ------ | ---------------- | ----------------------- |
-| ClientID | 2 bytes | 8 bytes |
+| ClientID | 4 bytes | 8 bytes |
 | Data packet | `[ClientID][DataLen:1][Data]` | `[ClientID][224+3][Padding:3][DataLen:1][Data]` |
 | Poll packet | `[ClientID][Nonce:4]` | `[ClientID][224+8][Padding:8]` |
 | Max data/query | 255 bytes | 223 bytes |

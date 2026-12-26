@@ -41,6 +41,7 @@ func TestStart(t *testing.T) {
 		starts   bool
 	}{
 		{"", "effective MTU 932", true},
+		{"", "clientid-size=4 compat=false", true},
 		{"-keepalive 0s", "-keepalive (0s) must be positive", false},
 		{"-keepalive -1s", "-keepalive (-1s) must be positive", false},
 		{"-keepalive 10s", "-keepalive (10s) must be less than -idle-timeout (10s)", false},

@@ -60,8 +60,8 @@ func TestLogWithoutServer(t *testing.T) {
 		t.Fatal(err)
 	}
 	for text, want := range map[string]int{
-		"ready":      0,
-		"check that": 1,
+		"ready":              0,
+		"client ID size 4 (": 1,
 	} {
 		if n := logLines(hook, text); n != want {
 			t.Errorf("%d messages with %q, expected %d", n, text, want)

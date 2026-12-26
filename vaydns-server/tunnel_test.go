@@ -63,7 +63,7 @@ func newServer(t *testing.T, serve func(net.Conn)) (resolverAddr, pubkey string)
 	}
 	t.Cleanup(func() { dnsConn.Close() })
 	go run(privkey, domain, upstream.Addr().String(), dnsConn, nil, nil, defaultIdleTimeout, defaultKeepAlive,
-		100, 100, turbotunnel.QueueOverflowDrop, turbotunnel.WireConfig{ClientIDSize: 2})
+		100, 100, turbotunnel.QueueOverflowDrop, turbotunnel.WireConfig{ClientIDSize: turbotunnel.DefaultClientIDSize})
 	return dnsConn.LocalAddr().String(), hex.EncodeToString(noise.PubkeyFromPrivkey(privkey))
 }
 

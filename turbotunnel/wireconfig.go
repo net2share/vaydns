@@ -1,10 +1,14 @@
 package turbotunnel
 
+// DefaultClientIDSize is the number of bytes in a ClientID, unless set otherwise.
+// Client and server must use the same. Before v0.3.0, it was 2.
+const DefaultClientIDSize = 4
+
 // WireConfig holds wire protocol parameters that differ between VayDNS and
 // dnstt compatibility mode.
 type WireConfig struct {
 	// ClientIDSize is the number of bytes used for the ClientID on the wire.
-	// Default is 2 (VayDNS). dnstt compatibility mode sets this to 8.
+	// dnstt compatibility mode sets this to 8.
 	ClientIDSize int
 	// Compat enables the original dnstt wire format with padding prefixes.
 	Compat bool
