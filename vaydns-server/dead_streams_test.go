@@ -9,9 +9,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/net2share/vaydns/internal/smux"
 	log "github.com/sirupsen/logrus"
 	"github.com/xtaci/kcp-go/v5"
-	"github.com/xtaci/smux"
 
 	"github.com/net2share/vaydns/noise"
 	"github.com/net2share/vaydns/turbotunnel"

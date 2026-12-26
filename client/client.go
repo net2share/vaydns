@@ -36,12 +36,12 @@ import (
 	"time"
 
 	"github.com/net2share/vaydns/dns"
+	"github.com/net2share/vaydns/internal/smux"
 	"github.com/net2share/vaydns/noise"
 	"github.com/net2share/vaydns/turbotunnel"
 	utls "github.com/refraction-networking/utls"
 	log "github.com/sirupsen/logrus"
 	"github.com/xtaci/kcp-go/v5"
-	"github.com/xtaci/smux"
 )
 
 // Default timeouts for VayDNS mode.

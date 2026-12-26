@@ -7,10 +7,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/net2share/vaydns/internal/smux"
 	"github.com/net2share/vaydns/noise"
 	"github.com/net2share/vaydns/turbotunnel"
 	"github.com/xtaci/kcp-go/v5"
-	"github.com/xtaci/smux"
 )
 
 // A small request has to wait until the current frame of an upload is sent, so
