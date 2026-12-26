@@ -115,6 +115,9 @@ Required.
 
 .It Fl privkey Ar HEX
 Server private key as a string of 64 hexadecimal digits.
+Other users of the machine can see it in the list of processes,
+so prefer
+.Fl privkey-file .
 
 .It Fl privkey-file Ar FILENAME
 Read the server private key from

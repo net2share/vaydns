@@ -162,7 +162,7 @@ sudo ip6tables -t nat -I PREROUTING -i eth0 -p udp --dport 53 -j REDIRECT --to-p
 | `-domain NAME`       | Tunnel domain                                                     | (required) |
 | `-upstream ADDR`     | Forward tunnel streams to this TCP address                        | (required) |
 | `-privkey-file PATH` | Server private key file                                           | —          |
-| `-privkey HEX`       | Server private key as hex string                                  | —          |
+| `-privkey HEX`       | Server private key as hex string. Other users of the machine can see it in the list of processes, so prefer `-privkey-file`. | —          |
 | `-gen-key`           | Generate a new keypair and exit                                   | —          |
 | `-force`             | With `-gen-key`, replace key files that exist and are not empty   | `false`    |
 | `-mtu N`             | Max UDP payload size for responses                                | `1232`     |
@@ -327,6 +327,14 @@ ssh -N -D 127.0.0.1:7000 -o HostKeyAlias=tunnel-server -p 8000 127.0.0.1
 curl --proxy socks5h://127.0.0.1:7000/ https://wtfismyip.com/text
 ```
 
+sshd sees all users of the tunnel as one address, the one of the tunnel server. Since OpenSSH 9.8, it refuses connections from an address for a while after failed logins, so one user with a wrong key can lock out the others. If sshd accepts only keys (`PasswordAuthentication no` and `KbdInteractiveAuthentication no`), you can exempt the tunnel server in `sshd_config`:
+
+```
+PerSourcePenaltyExemptList 127.0.0.1
+```
+
+sshd before 9.8 refuses to start with this line. If sshd runs on another machine, use the address of the tunnel server instead. Do not use it with password logins, because it also removes the limit on password guessing through the tunnel.
+
 ### Tor bridge
 
 ```sh
@@ -384,6 +392,8 @@ Or use hex strings directly:
 ./vaydns-server -udp :5300 -privkey 0123456789abcdef... -domain t.example.com -upstream 127.0.0.1:8000
 ./vaydns-client -dot dot.example:853 -pubkey 0000111122223333... -domain t.example.com -listen 127.0.0.1:7000
 ```
+
+Other users of the server machine can see a key given with `-privkey`, for example with `ps`, so prefer `-privkey-file`.
 
 If no key is provided, the server generates a temporary keypair on each start.
 
