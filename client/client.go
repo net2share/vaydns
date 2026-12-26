@@ -370,9 +370,15 @@ func (t *Tunnel) InitiateResolverConnection() error {
 		t.remoteAddr = addr
 		if r.UDPSharedSocket {
 			lc := net.ListenConfig{Control: r.DialerControl}
-			conn, err := lc.ListenPacket(context.Background(), "udp", ":0")
+			open := func() (net.PacketConn, error) {
+				return lc.ListenPacket(context.Background(), "udp", ":0")
+			}
+			conn, err := open()
 			if err != nil {
 				return err
+			}
+			if r.DialerControl != nil {
+				conn = &reopeningConn{PacketConn: conn, open: open, opened: time.Now()}
 			}
 			t.resolverConn = conn
 		} else {
@@ -742,40 +748,8 @@ func (t *Tunnel) ListenAndServe(listenAddr string) error {
 	var lastWarning time.Time // about an error of accept
 	var locals atomic.Int32   // open local connections
 	for {
-		// Rebuild the transport stack from the resolver upward.
-		var transportErrCh <-chan error
-		delay := t.ReconnectMinDelay
-		for {
-			if err := t.resetTransportLayers(); err != nil {
-				log.Warnf("transport rebuild failed: %v; retrying in %v", err, delay)
-				time.Sleep(delay)
-				delay *= 2
-				if delay > t.ReconnectMaxDelay {
-					delay = t.ReconnectMaxDelay
-				}
-				continue
-			}
-			transportErrCh = t.dnsPacketConn.TransportErrors()
-			break
-		}
-
-		// Create a new tunnel session with exponential backoff.
-		var conn *kcp.UDPSession
-		var sess *smux.Session
-		delay = t.ReconnectMinDelay
-		for {
-			conn, sess, err = t.createSession(mtu)
-			if err == nil {
-				break
-			}
-			log.Warnf("session creation failed: %v; retrying in %v", err, delay)
-			time.Sleep(delay)
-			delay *= 2
-			if delay > t.ReconnectMaxDelay {
-				delay = t.ReconnectMaxDelay
-			}
-		}
-
+		conn, sess := t.connect(mtu)
+		transportErrCh := t.dnsPacketConn.TransportErrors()
 		sessDone := sess.CloseChan()
 		conv := conn.GetConv()
 
@@ -892,6 +866,44 @@ func checkFreeFiles(n int) error {
 		}
 	}
 	return nil
+}
+
+// connect builds the transport stack and creates a session on it. It retries
+// with exponential backoff until it succeeds.
+func (t *Tunnel) connect(mtu int) (*kcp.UDPSession, *smux.Session) {
+	sessionDelay := t.ReconnectMinDelay
+	for {
+		// Rebuild the transport stack from the resolver upward.
+		for delay := t.ReconnectMinDelay; ; delay = min(2*delay, t.ReconnectMaxDelay) {
+			err := t.resetTransportLayers()
+			if err == nil {
+				break
+			}
+			log.Warnf("transport rebuild failed: %v; retrying in %v", err, delay)
+			time.Sleep(delay)
+		}
+
+		// A transport may be dead without any error, so build a new one
+		// after two failed attempts. One attempt is not enough for a slow
+		// DoH resolver: the connection to it is opened during the first.
+		// Keep the transport while a DoH resolver refuses requests, because
+		// a new one would not know when it may send again.
+		for i := 0; i < 2 || t.resolverPaused(); i++ {
+			conn, sess, err := t.createSession(mtu)
+			if err == nil {
+				return conn, sess
+			}
+			log.Warnf("session creation failed: %v; retrying in %v", err, sessionDelay)
+			time.Sleep(sessionDelay)
+			sessionDelay = min(2*sessionDelay, t.ReconnectMaxDelay)
+		}
+	}
+}
+
+// resolverPaused reports whether a DoH resolver has told us to stop sending.
+func (t *Tunnel) resolverPaused() bool {
+	c, ok := t.resolverConn.(*HTTPPacketConn)
+	return ok && c.paused()
 }
 
 // createSession creates a KCP+Noise+smux session (used by ListenAndServe).

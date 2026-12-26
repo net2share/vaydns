@@ -234,3 +234,66 @@ func (c *UDPPacketConn) recv(conn net.PacketConn, timeout time.Duration, answere
 		return nil
 	}
 }
+
+// reopeningConn is a UDP socket that is replaced when sending fails, at most once
+// a second. It is used for a shared socket with a DialerControl, which may have
+// bound the socket to a device that is gone by now, and may choose another one
+// for the new socket.
+type reopeningConn struct {
+	open   func() (net.PacketConn, error)
+	opened time.Time // only used by WriteTo, which has a single caller
+
+	lock           sync.Mutex
+	net.PacketConn // the current socket
+	closed         bool
+}
+
+func (c *reopeningConn) current() net.PacketConn {
+	c.lock.Lock()
+	defer c.lock.Unlock()
+	return c.PacketConn
+}
+
+func (c *reopeningConn) ReadFrom(p []byte) (int, net.Addr, error) {
+	for {
+		conn := c.current()
+		n, addr, err := conn.ReadFrom(p)
+		if err == nil || conn == c.current() {
+			return n, addr, err
+		}
+		// The socket was replaced, so go on with the new one.
+	}
+}
+
+func (c *reopeningConn) WriteTo(p []byte, addr net.Addr) (int, error) {
+	n, err := c.current().WriteTo(p, addr)
+	if err != nil && time.Since(c.opened) >= time.Second && c.reopen() {
+		return c.current().WriteTo(p, addr)
+	}
+	return n, err
+}
+
+// reopen replaces the socket and reports whether that worked.
+func (c *reopeningConn) reopen() bool {
+	c.opened = time.Now()
+	conn, err := c.open()
+	if err != nil {
+		return false
+	}
+	c.lock.Lock()
+	defer c.lock.Unlock()
+	if c.closed {
+		conn.Close()
+		return false
+	}
+	c.PacketConn.Close()
+	c.PacketConn = conn
+	return true
+}
+
+func (c *reopeningConn) Close() error {
+	c.lock.Lock()
+	defer c.lock.Unlock()
+	c.closed = true
+	return c.PacketConn.Close()
+}
