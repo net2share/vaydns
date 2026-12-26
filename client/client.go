@@ -24,6 +24,7 @@ import (
 	"fmt"
 	"io"
 	"maps"
+	"math"
 	"net"
 	"net/http"
 	"net/netip"
@@ -288,6 +289,7 @@ type Tunnel struct {
 	listeners    map[*net.TCPListener]func() // of the running calls of ListenAndServe, and how to close them
 	transport                                // this and the next three are made by the Initiate methods
 	kcpConn      *kcp.UDPSession
+	live         *liveness // of kcpConn
 	noiseChannel io.ReadWriteCloser
 	smuxSession  *smux.Session
 	dohLimit     *dohLimit
@@ -546,14 +548,14 @@ func (t *Tunnel) openDNS(tr *transport, domain dns.Name) {
 // InitiateKCPConn opens a KCP connection over the DNS packet connection.
 // If mtu is 0, it is auto-computed from the domain and QNAME constraints.
 func (t *Tunnel) InitiateKCPConn(mtu int) error {
-	mtu, err := t.openKCP(mtu)
+	mtu, err := t.initiateKCPConn(mtu)
 	if err == nil {
 		log.Infof("effective MTU %d", mtu)
 	}
 	return err
 }
 
-func (t *Tunnel) openKCP(mtu int) (int, error) {
+func (t *Tunnel) initiateKCPConn(mtu int) (int, error) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	if t.dnsPacketConn == nil {
@@ -569,20 +571,29 @@ func (t *Tunnel) openKCP(mtu int) (int, error) {
 	}
 	t.TunnelServer.MTU = mtu
 
-	conn, err := kcp.NewConn2(t.remoteAddr, nil, 0, 0, t.dnsPacketConn)
+	conn, live, err := t.openKCP(&t.transport, mtu)
 	if err != nil {
-		return 0, fmt.Errorf("opening KCP conn: %v", err)
+		return 0, err
 	}
+	t.kcpConn, t.live = conn, live
+	return mtu, nil
+}
+
+func (t *Tunnel) openKCP(tr *transport, mtu int) (*kcp.UDPSession, *liveness, error) {
+	live := newLiveness()
+	conn, err := kcp.NewConn2(tr.remoteAddr, nil, 0, 0, livePacketConn{tr.dnsPacketConn, live})
+	if err != nil {
+		return nil, nil, fmt.Errorf("opening KCP conn: %v", err)
+	}
+	live.conv.Store(conn.GetConv())
 	conn.SetStreamMode(true)
 	conn.SetNoDelay(0, 0, 0, 1)
 	conn.SetWindowSize(t.effectiveKCPWindowSize(), t.effectiveKCPWindowSize())
 	if rc := conn.SetMtu(mtu); !rc {
 		conn.Close()
-		return 0, fmt.Errorf("failed to set KCP MTU to %d", mtu)
+		return nil, nil, fmt.Errorf("failed to set KCP MTU to %d", mtu)
 	}
-
-	t.kcpConn = conn
-	return mtu, nil
+	return conn, live, nil
 }
 
 // InitiateNoiseChannel performs the Noise protocol handshake with a timeout.
@@ -630,7 +641,7 @@ func (t *Tunnel) smuxConfig() *smux.Config {
 	config := smux.DefaultConfig()
 	config.Version = 2
 	config.KeepAliveInterval = t.KeepAlive
-	config.KeepAliveTimeout = t.IdleTimeout
+	config.KeepAliveTimeout = math.MaxInt64 // liveness.watch ends it instead
 	config.MaxStreamBuffer = 1 * 1024 * 1024
 	// Data for a program that has stopped reading, such as a paused download,
 	// stays in the receive buffer, up to MaxStreamBuffer for each stream. When
@@ -653,12 +664,26 @@ func (t *Tunnel) InitiateSmuxSession() error {
 	}
 	t.applyDefaults()
 
-	sess, err := smux.Client(t.noiseChannel, t.smuxConfig())
+	sess, err := t.openSmux(t.noiseChannel, t.live)
 	if err != nil {
-		return fmt.Errorf("opening smux session: %v", err)
+		return err
 	}
 	t.smuxSession = sess
 	return nil
+}
+
+func (t *Tunnel) openSmux(rw io.ReadWriteCloser, live *liveness) (*smux.Session, error) {
+	if t.KeepAlive > t.IdleTimeout {
+		return nil, fmt.Errorf("KeepAlive (%v) must not be longer than IdleTimeout (%v)", t.KeepAlive, t.IdleTimeout)
+	}
+	sess, err := smux.Client(liveChannel{rw, live}, t.smuxConfig())
+	if err != nil {
+		return nil, fmt.Errorf("opening smux session: %v", err)
+	}
+	// Servers before v0.2.7 send a keepalive only every 10 s, the default of
+	// IdleTimeout.
+	go live.watch(sess, t.IdleTimeout*3/2)
+	return sess, nil
 }
 
 // openStreamWithTimeout opens an smux stream with a timeout. If the open
@@ -908,13 +933,13 @@ func (t *Tunnel) ListenAndServeContext(ctx context.Context, listenAddr string) e
 
 	var lastWarning time.Time // about an error of accept
 	var locals atomic.Int32   // open local connections
-	connected := false
+	var connected time.Time   // when the latest session began
 	for {
-		conn, sess, err := t.connect(ctx, &tr, mtu, !connected)
+		conn, sess, err := t.connect(ctx, &tr, mtu, connected.IsZero())
 		if err != nil {
 			return err
 		}
-		connected = true
+		connected = time.Now()
 		transportErrCh := tr.dnsPacketConn.TransportErrors()
 		sessDone := sess.CloseChan()
 		conv := conn.GetConv()
@@ -995,6 +1020,8 @@ func (t *Tunnel) ListenAndServeContext(ctx context.Context, listenAddr string) e
 		sess.Close()
 		conn.Close()
 		tr.close()
+		// If every session breaks at once, do not reconnect without a pause.
+		pause(ctx, t.ReconnectMinDelay-time.Since(connected))
 	}
 }
 
@@ -1107,16 +1134,9 @@ func (tr *transport) resolverPaused() bool {
 // createSession creates a KCP+Noise+smux session (used by ListenAndServe). It
 // gives up when ctx is done.
 func (t *Tunnel) createSession(ctx context.Context, tr *transport, mtu int) (*kcp.UDPSession, *smux.Session, error) {
-	conn, err := kcp.NewConn2(tr.remoteAddr, nil, 0, 0, tr.dnsPacketConn)
+	conn, live, err := t.openKCP(tr, mtu)
 	if err != nil {
-		return nil, nil, fmt.Errorf("opening KCP conn: %v", err)
-	}
-	conn.SetStreamMode(true)
-	conn.SetNoDelay(0, 0, 0, 1)
-	conn.SetWindowSize(t.effectiveKCPWindowSize(), t.effectiveKCPWindowSize())
-	if rc := conn.SetMtu(mtu); !rc {
-		conn.Close()
-		return nil, nil, fmt.Errorf("failed to set KCP MTU to %d", mtu)
+		return nil, nil, err
 	}
 
 	stop := context.AfterFunc(ctx, func() { conn.Close() })
@@ -1127,10 +1147,10 @@ func (t *Tunnel) createSession(ctx context.Context, tr *transport, mtu int) (*kc
 		return nil, nil, err
 	}
 
-	sess, err := smux.Client(rw, t.smuxConfig())
+	sess, err := t.openSmux(rw, live)
 	if err != nil {
 		conn.Close()
-		return nil, nil, fmt.Errorf("opening smux session: %v", err)
+		return nil, nil, err
 	}
 	log.Infof("session %08x ready", conn.GetConv())
 

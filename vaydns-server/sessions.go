@@ -163,7 +163,7 @@ type handover struct {
 
 func newSessionTable(idleTimeout time.Duration) *sessionTable {
 	return &sessionTable{
-		// Clients give up a session after one to two idle timeouts. They
+		// Clients up to v0.2.9 give up a session after one to two idle timeouts. They
 		// cannot tell when the server has, so it must not do so earlier.
 		maxSilence:        2 * idleTimeout,
 		maxStalledSilence: max(stalledSilence, 2*idleTimeout),

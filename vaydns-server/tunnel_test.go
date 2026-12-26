@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/binary"
 	"encoding/hex"
 	"errors"
 	"io"
@@ -9,6 +10,7 @@ import (
 	"os"
 	"runtime"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -16,6 +18,7 @@ import (
 	"github.com/net2share/vaydns/dns"
 	"github.com/net2share/vaydns/noise"
 	"github.com/net2share/vaydns/turbotunnel"
+	"github.com/xtaci/kcp-go/v5"
 )
 
 // newEchoServer starts a server for t.example.com, with an upstream that sends
@@ -62,6 +65,22 @@ func newServer(t *testing.T, serve func(net.Conn)) (resolverAddr, pubkey string)
 	return dnsConn.LocalAddr().String(), hex.EncodeToString(noise.PubkeyFromPrivkey(privkey))
 }
 
+func newClient(t *testing.T, resolverAddr, pubkey string) *client.Tunnel {
+	resolver, err := client.NewResolver(client.ResolverTypeUDP, resolverAddr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	server, err := client.NewTunnelServer("t.example.com", pubkey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tunnel, err := client.NewTunnel(resolver, server)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return tunnel
+}
+
 // echo sends a message over conn and waits until it comes back.
 func echo(conn net.Conn) error {
 	conn.SetDeadline(time.Now().Add(20 * time.Second))
@@ -76,18 +95,7 @@ func echo(conn net.Conn) error {
 // the client can start again.
 func TestStopClient(t *testing.T) {
 	resolverAddr, pubkey := newEchoServer(t)
-	resolver, err := client.NewResolver(client.ResolverTypeUDP, resolverAddr)
-	if err != nil {
-		t.Fatal(err)
-	}
-	server, err := client.NewTunnelServer("t.example.com", pubkey)
-	if err != nil {
-		t.Fatal(err)
-	}
-	tunnel, err := client.NewTunnel(resolver, server)
-	if err != nil {
-		t.Fatal(err)
-	}
+	tunnel := newClient(t, resolverAddr, pubkey)
 	tunnel.SessionCheckInterval = time.Hour
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -162,18 +170,7 @@ func TestClosePausedDownload(t *testing.T) {
 			_, err = conn.Write(make([]byte, 1<<16))
 		}
 	})
-	resolver, err := client.NewResolver(client.ResolverTypeUDP, resolverAddr)
-	if err != nil {
-		t.Fatal(err)
-	}
-	server, err := client.NewTunnelServer("t.example.com", pubkey)
-	if err != nil {
-		t.Fatal(err)
-	}
-	tunnel, err := client.NewTunnel(resolver, server)
-	if err != nil {
-		t.Fatal(err)
-	}
+	tunnel := newClient(t, resolverAddr, pubkey)
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -194,4 +191,107 @@ func TestClosePausedDownload(t *testing.T) {
 		t.Errorf("returned %v", err)
 	}
 	waitFor(t, "the connection to be closed", func() bool { return blockedWrites() == 0 })
+}
+
+// newCorruptingRelay passes on queries to a server and its answers, but changes
+// the encrypted data of every session after the handshake. It counts them.
+func newCorruptingRelay(t *testing.T, server string) (addr string, sessions *sync.Map) {
+	sessions = new(sync.Map)
+	relay, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { relay.Close() })
+	corrupt := func(p []byte) []byte {
+		resp, err := dns.MessageFromWireFormat(p)
+		if err != nil || len(resp.Answer) != 1 {
+			return p
+		}
+		payload, err := dns.DecodeRDataTXT(resp.Answer[0].Data)
+		if err != nil {
+			return p
+		}
+		for rest := payload; len(rest) > 2; {
+			n := 2 + int(binary.BigEndian.Uint16(rest))
+			packet := rest[2:n]
+			rest = rest[n:]
+			for len(packet) >= kcp.IKCP_OVERHEAD {
+				end := kcp.IKCP_OVERHEAD + int(binary.LittleEndian.Uint32(packet[20:]))
+				// The first two data segments hold the answer to the handshake.
+				if packet[4] == kcp.IKCP_CMD_PUSH && binary.LittleEndian.Uint32(packet[12:]) > 1 {
+					packet[end-1] ^= 1
+					sessions.Store(binary.LittleEndian.Uint32(packet), nil)
+				}
+				packet = packet[end:]
+			}
+		}
+		resp.Answer[0].Data = dns.EncodeRDataTXT(payload)
+		p, err = resp.WireFormat()
+		if err != nil {
+			t.Error(err)
+		}
+		return p
+	}
+	go func() {
+		for {
+			query := make([]byte, 4096)
+			n, addr, err := relay.ReadFrom(query)
+			if err != nil {
+				return
+			}
+			go func() {
+				conn, err := net.Dial("udp", server)
+				if err != nil {
+					return
+				}
+				defer conn.Close()
+				conn.Write(query[:n])
+				conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+				answer := make([]byte, 4096)
+				if n, err := conn.Read(answer); err == nil {
+					relay.WriteTo(corrupt(answer[:n]), addr)
+				}
+			}()
+		}
+	}()
+	return relay.LocalAddr().String(), sessions
+}
+
+// If every session breaks right after the handshake, the client notices at once,
+// but does not reconnect without a pause.
+func TestReconnectPause(t *testing.T) {
+	const minDelay = 500 * time.Millisecond
+	serverAddr, pubkey := newEchoServer(t)
+	relayAddr, sessions := newCorruptingRelay(t, serverAddr)
+	tunnel := newClient(t, relayAddr, pubkey)
+	tunnel.ReconnectMinDelay = minDelay
+	tunnel.SessionCheckInterval = 10 * time.Millisecond
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := ln.Addr().String()
+	ln.Close()
+	done := make(chan error, 1)
+	start := time.Now()
+	go func() { done <- tunnel.ListenAndServe(addr) }()
+	defer func() { tunnel.Close(); <-done }()
+
+	const broken = 4
+	for n := 0; n < broken; time.Sleep(time.Millisecond) {
+		if time.Since(start) > 20*time.Second {
+			t.Fatalf("only %d sessions", n)
+		}
+		if conn, err := net.Dial("tcp", addr); err == nil {
+			if err := echo(conn); err == nil {
+				t.Error("the data is not corrupted")
+			}
+			conn.Close()
+		}
+		n = 0
+		sessions.Range(func(_, _ any) bool { n++; return true })
+	}
+	if d := time.Since(start); d < (broken-1)*minDelay {
+		t.Errorf("%d sessions in %v", broken, d)
+	}
 }
