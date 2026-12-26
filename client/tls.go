@@ -3,17 +3,61 @@ package client
 import (
 	"bufio"
 	"context"
+	"crypto/tls"
 	"encoding/binary"
+	"fmt"
 	"io"
 	log "github.com/sirupsen/logrus"
 	"net"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/net2share/vaydns/turbotunnel"
 )
 
+// dialTimeout limits one attempt to connect to a DoT resolver.
 const dialTimeout = 30 * time.Second
+
+// tlsHandshakeTimeout limits the TLS handshake with a DoT or DoH resolver. Some
+// networks let the TCP connection through but then nothing else, and without a
+// limit the client would wait forever. http.DefaultTransport has the same limit.
+//
+// It is a variable only so that tests can change it, and atomic because dials of
+// an earlier test may still run then.
+var tlsHandshakeTimeout atomic.Int64
+
+func init() { tlsHandshakeTimeout.Store(int64(10 * time.Second)) }
+
+// handshakeTLS calls handshake with a context that ends after
+// tlsHandshakeTimeout, and adds addr to the error.
+func handshakeTLS(ctx context.Context, addr string, handshake func(context.Context) error) error {
+	ctx, cancel := context.WithTimeout(ctx, time.Duration(tlsHandshakeTimeout.Load()))
+	defer cancel()
+	if err := handshake(ctx); err != nil {
+		return fmt.Errorf("TLS handshake with %s: %w", addr, err)
+	}
+	return nil
+}
+
+// dialTLS connects to the given network address and completes a TLS handshake
+// with crypto/tls. UTLSDialContext is the equivalent for uTLS.
+func dialTLS(ctx context.Context, network, addr string) (net.Conn, error) {
+	host, _, err := net.SplitHostPort(addr)
+	if err != nil {
+		return nil, err
+	}
+	conn, err := (&net.Dialer{}).DialContext(ctx, network, addr)
+	if err != nil {
+		return nil, err
+	}
+	tlsConn := tls.Client(conn, &tls.Config{ServerName: host})
+	if err := handshakeTLS(ctx, addr, tlsConn.HandshakeContext); err != nil {
+		conn.Close()
+		return nil, err
+	}
+	return tlsConn, nil
+}
 
 // TLSPacketConn is a TLS- and TCP-based transport for DNS messages, used for
 // DNS over TLS (DoT). Its WriteTo and ReadFrom methods exchange DNS messages

@@ -61,19 +61,18 @@ func UTLSLookup(label string) *utls.ClientHelloID {
 	return nil
 }
 
-// utlsDialContext connects to the given network address and initiates a TLS
-// handshake with the provided ClientHelloID, and returns the resulting TLS
-// connection.
 // UTLSDialContext connects to the given network address and initiates a TLS
 // handshake with the provided ClientHelloID, and returns the resulting TLS
-// connection.
+// connection. The handshake may take at most 10 seconds, or less if ctx ends
+// earlier.
 func UTLSDialContext(ctx context.Context, network, addr string, config *utls.Config, id *utls.ClientHelloID) (*utls.UConn, error) {
 	// Set the SNI from addr, if not already set.
 	if config == nil {
 		config = &utls.Config{}
 	}
+	// uTLS writes to the config during the handshake.
+	config = config.Clone()
 	if config.ServerName == "" {
-		config = config.Clone()
 		host, _, err := net.SplitHostPort(addr)
 		if err != nil {
 			return nil, err
@@ -92,7 +91,7 @@ func UTLSDialContext(ctx context.Context, network, addr string, config *utls.Con
 	// will use the normal crypto/tls fingerprint. If a Write happens first,
 	// it will use the selected fingerprint as expected.
 	// https://github.com/refraction-networking/utls/issues/75
-	err = uconn.Handshake()
+	err = handshakeTLS(ctx, addr, uconn.HandshakeContext)
 	if err != nil {
 		uconn.Close()
 		return nil, err
@@ -119,10 +118,10 @@ func UTLSDialContext(ctx context.Context, network, addr string, config *utls.Con
 // calls RoundTrip on the wrapper, we initiate a uTLS connection
 // (bootstrapConn), then peek at the ALPN-negotiated protocol: if "h2", create
 // an internal http2.Transport; otherwise, create an internal http.Transport. In
-// either case, set DialTLSContext (or DialTLS for http2.Transport) on the
-// created Transport to a function that dials using uTLS. As a special case, the
-// first time the DialTLS callback is called, it reuses bootstrapConn (the one
-// made to peek at the ALPN), rather than make a new connection.
+// either case, set DialTLSContext on the created Transport to a function that
+// dials using uTLS. As a special case, the first time the DialTLSContext
+// callback is called, it reuses bootstrapConn (the one made to peek at the
+// ALPN), rather than make a new connection.
 //
 // Subsequent calls to RoundTripper on the wrapper just pass the requests though
 // the previously created http.Transport or http2.Transport. We assume that in
@@ -146,7 +145,9 @@ type utlsRoundTripper struct {
 }
 
 // NewUTLSRoundTripper creates a utlsRoundTripper with the given TLS
-// configuration and ClientHelloID.
+// configuration and ClientHelloID. Over HTTP/1.1, it opens at most 16
+// connections per host, or as many as http.DefaultTransport sets in
+// MaxConnsPerHost.
 func NewUTLSRoundTripper(config *utls.Config, id *utls.ClientHelloID) *utlsRoundTripper {
 	return &utlsRoundTripper{
 		clientHelloID: id,
@@ -205,14 +206,13 @@ func makeRoundTripper(req *http.Request, config *utls.Config, id *utls.ClientHel
 	// This is the callback for future dials done by the inner
 	// http.Transport or http2.Transport.
 	dialTLSContext := func(ctx context.Context, network, addr string) (net.Conn, error) {
-		lock.Lock()
-		defer lock.Unlock()
-
 		// On the first dial, reuse bootstrapConn.
-		if bootstrapConn != nil {
-			uconn := bootstrapConn
-			bootstrapConn = nil
-			return uconn, nil
+		lock.Lock()
+		first := bootstrapConn
+		bootstrapConn = nil
+		lock.Unlock()
+		if first != nil {
+			return first, nil
 		}
 
 		// Later dials make a new connection.
@@ -236,10 +236,10 @@ func makeRoundTripper(req *http.Request, config *utls.Config, id *utls.ClientHel
 		// timeouts, etc., so we are at the mercy of the defaults.
 		// https://github.com/golang/go/issues/16581
 		return &http2.Transport{
-			DialTLS: func(network, addr string, _ *tls.Config) (net.Conn, error) {
+			DialTLSContext: func(ctx context.Context, network, addr string, _ *tls.Config) (net.Conn, error) {
 				// Ignore the *tls.Config parameter; use our
 				// static config instead.
-				return dialTLSContext(context.Background(), network, addr)
+				return dialTLSContext(ctx, network, addr)
 			},
 		}, nil
 	default:
@@ -248,6 +248,11 @@ func makeRoundTripper(req *http.Request, config *utls.Config, id *utls.ClientHel
 		// IdleConnTimeout, before overriding DialTLSContext.
 		tr := http.DefaultTransport.(*http.Transport).Clone()
 		tr.DialTLSContext = dialTLSContext
+		// A dial goes on when another connection has already served its
+		// request, so dials that hang would pile up without a limit.
+		if tr.MaxConnsPerHost == 0 {
+			tr.MaxConnsPerHost = 16 // twice the number of senders
+		}
 		return tr, nil
 	}
 }
