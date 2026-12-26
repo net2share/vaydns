@@ -17,32 +17,64 @@ There are two ways to use the library:
 For embedding in frameworks like xray-core where you need control over each layer:
 
 ```go
-r, _ := client.NewResolver(client.ResolverTypeUDP, "8.8.8.8:53")
-ts, _ := client.NewTunnelServer("t.example.com", "pubkey-hex")
-t, _ := client.NewTunnel(r, ts)
+r, err := client.NewResolver(client.ResolverTypeUDP, "8.8.8.8:53")
+if err != nil {
+	return err
+}
+ts, err := client.NewTunnelServer("t.example.com", "pubkey-hex")
+if err != nil {
+	return err
+}
+t, err := client.NewTunnel(r, ts)
+if err != nil {
+	return err
+}
+defer t.Close() // also needed when a step below fails
 
-t.InitiateResolverConnection()
-t.InitiateDNSPacketConn(ts.Addr)
-t.InitiateKCPConn(ts.MTU)
-t.InitiateNoiseChannel()
-t.InitiateSmuxSession()
+if err := t.InitiateResolverConnection(); err != nil {
+	return err
+}
+if err := t.InitiateDNSPacketConn(ts.Addr); err != nil {
+	return err
+}
+if err := t.InitiateKCPConn(ts.MTU); err != nil {
+	return err
+}
+if err := t.InitiateNoiseChannel(); err != nil { // the first step that needs the server
+	return err
+}
+if err := t.InitiateSmuxSession(); err != nil {
+	return err
+}
 
-stream, _ := t.OpenStream() // returns net.Conn
-defer t.Close()
+stream, err := t.OpenStream()
+if err != nil {
+	return err
+}
+return useStream(stream) // your code; stream is a net.Conn
 ```
 
-Each `Initiate*` method sets up one layer of the protocol stack. `OpenStream()` returns a `net.Conn` that can be used like any TCP connection.
+Each `Initiate*` method sets up one layer of the protocol stack, and returns an error if the layer below is missing. `OpenStream()` returns a `net.Conn` that can be used like any TCP connection.
 
 ### Managed API
 
 For standalone clients that need automatic session management and reconnection:
 
 ```go
-r, _ := client.NewResolver(client.ResolverTypeUDP, "8.8.8.8:53")
-ts, _ := client.NewTunnelServer("t.example.com", "pubkey-hex")
-t, _ := client.NewTunnel(r, ts)
+r, err := client.NewResolver(client.ResolverTypeUDP, "8.8.8.8:53")
+if err != nil {
+	return err
+}
+ts, err := client.NewTunnelServer("t.example.com", "pubkey-hex")
+if err != nil {
+	return err
+}
+t, err := client.NewTunnel(r, ts)
+if err != nil {
+	return err
+}
 
-t.ListenAndServe("127.0.0.1:7000") // blocks, handles reconnection
+return t.ListenAndServe("127.0.0.1:7000") // blocks, handles reconnection
 ```
 
 `ListenAndServe` opens a local TCP listener, creates tunnel sessions with automatic reconnection on failure, and forwards connections through the tunnel.
@@ -54,7 +86,7 @@ t.ListenAndServe("127.0.0.1:7000") // blocks, handles reconnection
 | `Resolver` | DNS transport configuration (UDP, DoT, or DoH) |
 | `TunnelServer` | Server domain + public key + wire protocol settings |
 | `Tunnel` | Main tunnel connection with session and timeout configuration |
-| `Outbound` | High-level API for multiple resolver/server pairs |
+| `Outbound` | High-level API that takes lists of resolvers and servers, but uses only the first of each for now |
 
 ## Resolver types
 
@@ -66,7 +98,7 @@ client.ResolverTypeDOH  // DNS over HTTPS (RFC 8484)
 
 ## Configuration
 
-All configuration is done through struct fields before calling `Initiate*` or `ListenAndServe`:
+All configuration is done through struct fields. Set those of `Resolver` and `TunnelServer` before calling `NewTunnel`, which copies them, and those of `Tunnel` before calling `Initiate*` or `ListenAndServe`:
 
 ```go
 // Resolver options
