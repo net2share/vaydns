@@ -279,6 +279,7 @@ type RR struct {
 // parsed name.
 func readName(r io.ReadSeeker) (Name, error) {
 	var labels [][]byte
+	length := 1 // the root label
 	// We limit the number of compression pointers we are willing to follow.
 	numPointers := 0
 	// If we followed any compression pointers, we must finally seek to just
@@ -296,11 +297,17 @@ loop:
 		case 0x00:
 			// This is an ordinary label.
 			// https://tools.ietf.org/html/rfc1035#section-3.1
-			length := int(labelType & 0x3f)
-			if length == 0 {
+			n := int(labelType & 0x3f)
+			if n == 0 {
 				break loop
 			}
-			label := make([]byte, length)
+			// Stop here, pointers can make a name much longer than the
+			// message.
+			length += 1 + n
+			if length > 255 {
+				return nil, ErrNameTooLong
+			}
+			label := make([]byte, n)
 			_, err := io.ReadFull(r, label)
 			if err != nil {
 				return nil, err

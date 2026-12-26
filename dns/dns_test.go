@@ -984,3 +984,23 @@ func TestReadRRSRVCompression(t *testing.T) {
 		t.Errorf("SRV RDATA: got %x, want %x", answer.Data, expectedData)
 	}
 }
+
+// A name is given up as soon as it is too long: neither the labels after that
+// nor further compression pointers are read.
+func TestReadNameStopsAtTooLong(t *testing.T) {
+	label := append([]byte{63}, bytes.Repeat([]byte{'a'}, 63)...)
+	for _, input := range [][]byte{
+		bytes.Repeat(label, 4),            // the message ends here
+		append(label[:64:64], 0xc0, 0x00), // a pointer loop
+	} {
+		if _, err := readName(bytes.NewReader(input)); err != ErrNameTooLong {
+			t.Errorf("%d bytes: got %v", len(input), err)
+		}
+	}
+	// 255 octets are still allowed.
+	longest := append(bytes.Repeat(label, 3), 61)
+	longest = append(longest, bytes.Repeat([]byte{'a'}, 61)...)
+	if _, err := readName(bytes.NewReader(append(longest, 0))); err != nil {
+		t.Errorf("255 octets: %v", err)
+	}
+}

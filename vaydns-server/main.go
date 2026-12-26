@@ -497,6 +497,25 @@ func nextPacketDnstt(r *bytes.Reader) ([]byte, error) {
 	}
 }
 
+// The most records, of all four sections together, that we parse in a query. A
+// query has one question and at most a few other records.
+const maxQueryRecords = 8
+
+// parseQuery parses a DNS message, unless its header announces more records than
+// a query has.
+func parseQuery(buf []byte) (dns.Message, error) {
+	if len(buf) >= 12 {
+		records := 0
+		for i := 4; i < 12; i += 2 {
+			records += int(binary.BigEndian.Uint16(buf[i:]))
+		}
+		if records > maxQueryRecords {
+			return dns.Message{}, fmt.Errorf("%d records in a query", records)
+		}
+	}
+	return dns.MessageFromWireFormat(buf)
+}
+
 // responseFor constructs a response dns.Message that is appropriate for query.
 // Along with the dns.Message, it returns the query's decoded data payload. If
 // the returned dns.Message is nil, it means that there should be no response to
@@ -820,7 +839,7 @@ func recvLoop(domain dns.Name, dnsConn net.PacketConn, ttConn *turbotunnel.Queue
 		stats.incTotal()
 
 		// Got a UDP packet. Try to parse it as a DNS message.
-		query, err := dns.MessageFromWireFormat(buf[:n])
+		query, err := parseQuery(buf[:n])
 		if err != nil {
 			if fallbackMgr != nil {
 				// Packet is not a valid DNS message, forward it if fallback is configured.
