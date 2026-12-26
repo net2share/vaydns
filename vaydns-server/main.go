@@ -101,6 +101,10 @@ const (
 	// How long a fallback session can be idle before being torn down.
 	fallbackIdleTimeout = 2 * time.Minute
 
+	// The UDP payload size that clients announce, and the size of their
+	// buffer for responses.
+	maxClientPayload = 4096
+
 	// How long after a client's last query for full-size responses one for
 	// smaller responses counts as repeated by the resolver.
 	fullSizeTime = 2 * time.Second
@@ -1563,9 +1567,31 @@ Example:
 			fmt.Fprintf(os.Stderr, "invalid -keepalive: %v\n", err)
 			os.Exit(1)
 		}
+		explicitFlags := make(map[string]bool)
+		flag.Visit(func(f *flag.Flag) {
+			explicitFlags[f.Name] = true
+		})
+		if compatDnstt {
+			// Override vaydns defaults with dnstt-compatible values unless
+			// the user explicitly set them.
+			if !explicitFlags["idle-timeout"] {
+				idleTimeout = 2 * time.Minute
+			}
+			if !explicitFlags["keepalive"] {
+				keepAlive = 10 * time.Second
+			}
+		}
+		if keepAlive <= 0 {
+			fmt.Fprintf(os.Stderr, "-keepalive (%s) must be positive\n", keepAlive)
+			os.Exit(1)
+		}
 		if keepAlive >= idleTimeout {
 			fmt.Fprintf(os.Stderr, "-keepalive (%s) must be less than -idle-timeout (%s)\n", keepAlive, idleTimeout)
 			os.Exit(1)
+		}
+		if maxUDPPayload > maxClientPayload {
+			log.Warnf("-mtu %d is more than the %[2]d bytes that clients accept; using %[2]d", maxUDPPayload, maxClientPayload)
+			maxUDPPayload = maxClientPayload
 		}
 		if queueSize < 32 {
 			fmt.Fprintf(os.Stderr, "-queue-size (%d) must be at least 32\n", queueSize)
@@ -1599,23 +1625,6 @@ Example:
 				recordType = dns.RRTypeTXT
 			}
 			wireConfig = turbotunnel.WireConfig{ClientIDSize: 8, Compat: true}
-			// Override vaydns defaults with dnstt-compatible values unless
-			// the user explicitly set them.
-			explicitFlags := make(map[string]bool)
-			flag.Visit(func(f *flag.Flag) {
-				explicitFlags[f.Name] = true
-			})
-			if !explicitFlags["idle-timeout"] {
-				idleTimeout = 2 * time.Minute
-			}
-			if !explicitFlags["keepalive"] {
-				keepAlive = 10 * time.Second
-			}
-			// Re-validate after overrides.
-			if keepAlive >= idleTimeout {
-				fmt.Fprintf(os.Stderr, "-keepalive (%s) must be less than -idle-timeout (%s)\n", keepAlive, idleTimeout)
-				os.Exit(1)
-			}
 		} else {
 			if clientIDSize <= 0 {
 				fmt.Fprintf(os.Stderr, "-clientid-size must be positive\n")
@@ -1627,10 +1636,6 @@ Example:
 
 		switch recordType {
 		case dns.RRTypeCNAME, dns.RRTypeNS, dns.RRTypeMX, dns.RRTypeSRV:
-			explicitFlags := make(map[string]bool)
-			flag.Visit(func(f *flag.Flag) {
-				explicitFlags[f.Name] = true
-			})
 			if explicitFlags["mtu"] {
 				log.Warnf("-mtu does not change the capacity with -record-type %s, which is bounded by the DNS name length limit (255 bytes)", recordTypeStr)
 			}

@@ -364,8 +364,10 @@ Downstream (server → client) payload depends on the UDP response size. The `-m
 ```
 
 - Default: `1232` bytes (safe for most EDNS(0) resolvers)
-- Max practical: `1452` (above this, IP fragmentation may hurt performance)
-- Min compatible: `512` (reduced bandwidth)
+- Larger: clients cannot connect through resolvers that accept only smaller responses, and many accept at most 1232 bytes. Above about 1452 bytes, responses are also split into IP fragments, which some networks drop. The maximum is `4096`.
+- Smaller: less bandwidth, but some resolvers accept only `512` bytes
+
+With the record types `cname`, `ns`, `mx` and `srv`, responses are small anyway, and a larger `-mtu` does not make room for more data.
 
 Both client and server log their effective MTU at startup. The server's effective MTU is the minimum guaranteed across all responses (some responses may have more space depending on the query size).
 
