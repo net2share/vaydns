@@ -231,8 +231,8 @@ func PubkeyFromPrivkey(privkey []byte) []byte {
 }
 
 // ReadKey reads a hex-encoded key from r. r must consist of a single line, with
-// or without a '\n' line terminator. The line must consist of KeyLen
-// hex-encoded bytes.
+// or without a line terminator. The line must consist of KeyLen hex-encoded
+// bytes. A byte order mark and white space around the key are ignored.
 func ReadKey(r io.Reader) ([]byte, error) {
 	br := bufio.NewReader(io.LimitReader(r, 100))
 	line, err := br.ReadString('\n')
@@ -251,7 +251,7 @@ func ReadKey(r io.Reader) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	line = strings.TrimSuffix(line, "\n")
+	line = strings.TrimSpace(strings.TrimPrefix(line, "\ufeff"))
 	return DecodeKey(line)
 }
 
@@ -264,7 +264,9 @@ func WriteKey(w io.Writer, key []byte) error {
 // DecodeKey decodes a hex-encoded private or public key.
 func DecodeKey(s string) ([]byte, error) {
 	key, err := hex.DecodeString(s)
-	if err == nil && len(key) != KeyLen {
+	if err != nil {
+		err = fmt.Errorf("invalid hex key: %w", err)
+	} else if len(key) != KeyLen {
 		err = fmt.Errorf("length is %d, expected %d", len(key), KeyLen)
 	}
 	return key, err
