@@ -517,6 +517,13 @@ func (c *HTTPPacketConn) exchange(conn *dohConn, opens bool, p []byte) {
 	}
 }
 
+// paused reports whether c.notBefore is in the future.
+func (c *HTTPPacketConn) paused() bool {
+	c.notBeforeLock.RLock()
+	defer c.notBeforeLock.RUnlock()
+	return time.Until(c.notBefore) > 0
+}
+
 // sendLoop loops over the contents of the outgoing queue and passes them to
 // exchange. It drops packets while c.notBefore is in the future.
 func (c *HTTPPacketConn) sendLoop() {
@@ -538,10 +545,7 @@ func (c *HTTPPacketConn) sendLoop() {
 			}
 			// Stop sending while we are rate-limiting ourselves (as a
 			// result of a Retry-After response header, for example).
-			c.notBeforeLock.RLock()
-			notBefore := c.notBefore
-			c.notBeforeLock.RUnlock()
-			if time.Until(notBefore) > 0 {
+			if c.paused() {
 				break // drop it
 			}
 			if conn, opens := c.next(); conn != nil {

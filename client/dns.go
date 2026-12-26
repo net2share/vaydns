@@ -5,12 +5,14 @@ import (
 	"crypto/rand"
 	"encoding/base32"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"io"
 	"math"
 	"net"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	log "github.com/sirupsen/logrus"
@@ -267,7 +269,8 @@ func NewDNSPacketConn(transport net.PacketConn, addr net.Addr, domain dns.Name, 
 }
 
 // TransportErrors returns a channel that receives errors from the
-// underlying transport goroutines (recvLoop and sendLoop).
+// underlying transport goroutines (recvLoop and sendLoop). Errors of the
+// network, such as a missing route, are not among them.
 func (c *DNSPacketConn) TransportErrors() <-chan error {
 	return c.transportErr
 }
@@ -397,15 +400,25 @@ func nextPacket(r *bytes.Reader) ([]byte, error) {
 // packets whose source address changes.
 func (c *DNSPacketConn) recvLoop(transport net.PacketConn, addr net.Addr) error {
 	oldServer := false // whether we know that the server is too old
+	var lastWarning time.Time
 	for {
 		var buf [4096]byte
 		n, _, err := datagram.ReadFrom(transport, buf[:])
 		if err != nil {
-			if err, ok := err.(net.Error); ok && err.Temporary() {
-				log.Warnf("ReadFrom temporary error: %v", err)
-				continue
+			if !isNetworkError(err) {
+				return err
 			}
-			return err
+			if time.Since(lastWarning) >= networkErrorWarnInterval {
+				log.Warnf("ReadFrom: %v", err)
+				lastWarning = time.Now()
+			}
+			// Do not spin while the error lasts.
+			select {
+			case <-c.QueuePacketConn.Closed():
+				return nil
+			case <-time.After(10 * time.Millisecond):
+			}
+			continue
 		}
 
 		// Got a response. Try to parse it as a DNS message.
@@ -446,6 +459,28 @@ func (c *DNSPacketConn) recvLoop(transport net.PacketConn, addr net.Addr) error 
 			}
 		}
 	}
+}
+
+// networkErrorWarnInterval limits the warnings about network errors. While the
+// network is down, every query fails.
+const networkErrorWarnInterval = 10 * time.Second
+
+// isNetworkError reports whether err comes from the network, such as a missing
+// route, and not from the transport itself. Then the message is lost, but the
+// next ones may get through.
+func isNetworkError(err error) bool {
+	var errno syscall.Errno
+	if errors.As(err, &errno) {
+		switch errno {
+		case syscall.ENODEV: // the socket is bound to a device that is gone for good
+			return false
+		case syscall.EBADF, syscall.ECONNABORTED, syscall.ECONNRESET, syscall.ENOTCONN, syscall.EPIPE: // the socket is dead
+			return false
+		}
+		return true
+	}
+	var ne net.Error
+	return errors.As(err, &ne) && (ne.Timeout() || ne.Temporary())
 }
 
 // chunks breaks p into non-empty subslices of at most n bytes, greedily so that
@@ -598,6 +633,7 @@ func (c *DNSPacketConn) sendLoop(transport net.PacketConn, addr net.Addr) error 
 	defer pollTimer.Stop()
 	outgoing := c.QueuePacketConn.OutgoingQueue(addr)
 	closed := c.QueuePacketConn.Closed()
+	var lastWarning time.Time
 	for {
 		var p []byte
 		pollTimerExpired := false
@@ -656,11 +692,13 @@ func (c *DNSPacketConn) sendLoop(transport net.PacketConn, addr net.Addr) error 
 		}
 		err := c.send(transport, p, addr)
 		if err != nil {
-			if ne, ok := err.(net.Error); ok && ne.Timeout() {
-				log.Warnf("send timeout: %v", err)
-				continue
+			if !isNetworkError(err) {
+				return err
 			}
-			return err
+			if time.Since(lastWarning) >= networkErrorWarnInterval {
+				log.Warnf("send: %v", err)
+				lastWarning = time.Now()
+			}
 		}
 	}
 }
