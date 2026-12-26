@@ -532,7 +532,7 @@ func chunks(p []byte, n int) [][]byte {
 //   - Data query:  [ClientID:N][DataLen:1][Data]
 //   - Poll query:  [ClientID:N][Nonce:4]  (4 random bytes for cache busting)
 //
-// dnstt compatibility encoding format (when -compat dnstt):
+// dnstt compatibility encoding format (with -dnstt-compat):
 //   - Data query:  [ClientID:8][PaddingPrefix:224+3][Padding:3][DataLen:1][Data]
 //   - Poll query:  [ClientID:8][PaddingPrefix:224+8][Padding:8]
 //

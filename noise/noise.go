@@ -180,7 +180,7 @@ func NewClient(rwc io.ReadWriteCloser, serverPubkey []byte) (io.ReadWriteCloser,
 	return newSocket(rwc, recvCipher, sendCipher), nil
 }
 
-// NewClient wraps an io.ReadWriteCloser in a Noise protocol as a server, and
+// NewServer wraps an io.ReadWriteCloser in a Noise protocol as a server, and
 // returns after completing the handshake. It returns a non-nil error if there
 // is an error during the handshake.
 func NewServer(rwc io.ReadWriteCloser, serverPrivkey []byte) (io.ReadWriteCloser, error) {
