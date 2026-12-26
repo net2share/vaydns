@@ -129,6 +129,9 @@ Values above 4096 count as 4096, the largest response that clients accept.
 Session idle timeout.
 A session ends after twice this time without any packet from the client,
 or after ten times this time if packets arrive but complete no data.
+While its streams do not take their data,
+it ends after 5 minutes without any packet,
+or after twice this time if that is longer.
 Should match the client's
 .Fl idle-timeout .
 Default:

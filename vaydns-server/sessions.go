@@ -30,6 +30,17 @@ const (
 	// maxStall is for how many times maxSilence the packets of a session
 	// keep it although no data gets complete.
 	maxStall = 5
+
+	// stalledSilence is the least that maxStalledSilence is. A client whose
+	// streams are all stalled may send only window probes, up to two minutes
+	// apart.
+	stalledSilence = 5 * time.Minute
+	// sessionEndTimeout is how long an upstream connection may still be used
+	// after its session has ended.
+	sessionEndTimeout = time.Minute
+	// finishedTimeout is how long the upstream has to close the connection once
+	// the client has closed the stream and all of its data is written.
+	finishedTimeout = time.Minute
 )
 
 // errTooManyPending ends a session that made room for a newer one.
@@ -90,22 +101,31 @@ func (c sessionPacketConn) WriteTo(p []byte, addr net.Addr) (int, error) {
 // its ClientID had before.
 //
 // An established session ends when smux has waited for data for maxSilence while
-// no packet of the session arrived, or for maxStall times as long in any case. An
-// accepted one ends when it has not been established after maxSilence.
+// no packet of the session arrived, or for maxStall times as long in any case.
+// While smux does not wait for data, it ends when no packet has arrived for
+// maxStalledSilence. An accepted one ends when it has not been established after
+// maxSilence.
 type sessionTable struct {
-	maxSilence  time.Duration
-	mu          sync.Mutex
-	pending     []*kcp.UDPSession // oldest first
-	accepted    []*kcp.UDPSession // oldest first
-	established map[turbotunnel.ClientID]*kcp.UDPSession
-	handovers   map[turbotunnel.ClientID]*handover
-	timers      map[*kcp.UDPSession]*readTimer // of accepted and established ones
+	maxSilence        time.Duration
+	maxStalledSilence time.Duration
+	mu                sync.Mutex
+	pending           []*kcp.UDPSession // oldest first
+	accepted          []*kcp.UDPSession // oldest first
+	established       map[turbotunnel.ClientID]*kcp.UDPSession
+	handovers         map[turbotunnel.ClientID]*handover
+	timers            map[*kcp.UDPSession]*readTimer // of accepted and established ones
+
+	// The constants of the same names, which tests shorten.
+	sessionEndTimeout, finishedTimeout time.Duration
 }
 
-// readTimer closes a session whose data does not arrive.
+// readTimer ends a session whose data does not arrive, or whose client is gone
+// while smux does not read.
 type readTimer struct {
 	*time.Timer
-	since time.Time // when smux began to wait
+	waiting bool      // smux waits for data
+	since   time.Time // when it began to
+	closer  io.Closer // the smux session, or the KCP one until there is one
 }
 
 // handover is under way while a ClientID has an accepted session and an older
@@ -124,10 +144,14 @@ func newSessionTable(idleTimeout time.Duration) *sessionTable {
 	return &sessionTable{
 		// Clients give up a session after one to two idle timeouts. They
 		// cannot tell when the server has, so it must not do so earlier.
-		maxSilence:  2 * idleTimeout,
-		established: make(map[turbotunnel.ClientID]*kcp.UDPSession),
-		handovers:   make(map[turbotunnel.ClientID]*handover),
-		timers:      make(map[*kcp.UDPSession]*readTimer),
+		maxSilence:        2 * idleTimeout,
+		maxStalledSilence: max(stalledSilence, 2*idleTimeout),
+		established:       make(map[turbotunnel.ClientID]*kcp.UDPSession),
+		handovers:         make(map[turbotunnel.ClientID]*handover),
+		timers:            make(map[*kcp.UDPSession]*readTimer),
+
+		sessionEndTimeout: sessionEndTimeout,
+		finishedTimeout:   finishedTimeout,
 	}
 }
 
@@ -184,12 +208,38 @@ func (t *sessionTable) accept(conn *kcp.UDPSession) error {
 		t.handovers[addr.clientID] = &handover{conn: conn, addr: addr, until: time.Now().Add(repeatTime)}
 	}
 	oldest := push(&t.accepted, conn, maxAcceptedSessions)
-	t.timers[conn] = &readTimer{time.AfterFunc(t.maxSilence, func() { conn.Close() }), time.Now()}
+	t.timers[conn] = &readTimer{Timer: time.AfterFunc(t.maxSilence, func() { t.end(conn) }), closer: conn}
 	t.mu.Unlock()
 	if oldest != nil {
 		oldest.Close()
 	}
 	return nil
+}
+
+// serve records the smux session of conn, to be closed when the session ends.
+func (t *sessionTable) serve(conn *kcp.UDPSession, sess io.Closer) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if timer := t.timers[conn]; timer != nil {
+		timer.closer = sess
+	}
+}
+
+// closer returns what ends the session of conn. smux does not notice that its
+// connection is closed while it does not read, so it has to be closed itself,
+// which closes the connection too. t.mu must be held.
+func (t *sessionTable) closer(conn *kcp.UDPSession) io.Closer {
+	if timer := t.timers[conn]; timer != nil {
+		return timer.closer
+	}
+	return conn
+}
+
+func (t *sessionTable) end(conn *kcp.UDPSession) {
+	t.mu.Lock()
+	c := t.closer(conn)
+	t.mu.Unlock()
+	c.Close()
 }
 
 // establish makes an accepted session that has received data the session of its
@@ -214,38 +264,49 @@ func (t *sessionTable) establish(conn *kcp.UDPSession) {
 		t.established[addr.clientID] = conn
 		t.endHandover(addr.clientID, conn)
 	}
-	t.mu.Unlock()
+	var closers []io.Closer
 	for _, c := range older {
+		closers = append(closers, t.closer(c))
+	}
+	t.mu.Unlock()
+	for _, c := range closers {
 		c.Close()
 	}
 }
 
 // wait records that smux begins to wait for data of a session, or stops to. It
 // does not read when streams do not take their data. Then the client may have
-// nothing to send for a long time.
+// little to send for a long time.
 func (t *sessionTable) wait(conn *kcp.UDPSession, waiting bool) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	if timer := t.timers[conn]; timer != nil {
 		timer.Stop()
+		timer.waiting = waiting
 		if waiting {
 			timer.since = time.Now()
 			timer.Reset(t.maxSilence)
+		} else {
+			timer.Reset(t.maxStalledSilence)
 		}
 	}
 }
 
 // seen records that a packet of a session has arrived. It may complete no data
 // yet: on a slow or lossy path, that can take long. But only data is proof that
-// the client is there, so packets count only for some time.
+// the client is there, so while smux waits for it, packets count only for some
+// time.
 func (t *sessionTable) seen(addr sessionAddr) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	if conn := t.established[addr.clientID]; conn != nil && conn.RemoteAddr() == net.Addr(addr) {
 		timer := t.timers[conn]
-		left := maxStall*t.maxSilence - time.Since(timer.since)
-		if left > 0 && timer.Stop() { // smux is waiting
-			timer.Reset(min(t.maxSilence, left))
+		d := t.maxStalledSilence
+		if timer.waiting {
+			d = min(t.maxSilence, maxStall*t.maxSilence-time.Since(timer.since))
+		}
+		if d > 0 && timer.Stop() { // it has not run out
+			timer.Reset(d)
 		}
 	}
 }

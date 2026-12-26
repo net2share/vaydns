@@ -293,16 +293,27 @@ func readKeyFromFile(filename string) ([]byte, error) {
 }
 
 // handleStream bidirectionally connects a client stream with a TCP socket
-// addressed by upstream.
-func handleStream(stream *smux.Stream, upstream string, conv uint32) error {
+// addressed by upstream. ctx ends with the session of the stream.
+func handleStream(ctx context.Context, sessions *sessionTable, stream *smux.Stream, upstream string, conv uint32) error {
 	dialer := net.Dialer{
 		Timeout: upstreamDialTimeout,
 	}
-	upstreamConn, err := dialer.Dial("tcp", upstream)
+	upstreamConn, err := dialer.DialContext(ctx, "tcp", upstream)
 	if err != nil {
+		if ctx.Err() != nil {
+			return nil
+		}
 		return fmt.Errorf("stream %08x:%d connect upstream: %v", conv, stream.ID(), err)
 	}
 	defer upstreamConn.Close()
+	// Once the session has ended, nothing can reach the client. The upstream
+	// gets a moment to take what is left, and no more.
+	stop := context.AfterFunc(ctx, func() {
+		time.AfterFunc(sessions.sessionEndTimeout, func() {
+			upstreamConn.SetDeadline(time.Now())
+		})
+	})
+	defer stop()
 	upstreamTCPConn := upstreamConn.(*net.TCPConn)
 
 	var wg sync.WaitGroup
@@ -314,7 +325,7 @@ func handleStream(stream *smux.Stream, upstream string, conv uint32) error {
 			// smux Stream.Write may return io.EOF.
 			err = nil
 		}
-		if err != nil && !errors.Is(err, io.ErrClosedPipe) {
+		if err != nil && !errors.Is(err, io.ErrClosedPipe) && !errors.Is(err, os.ErrDeadlineExceeded) {
 			log.Warnf("stream %08x:%d copy stream←upstream: %v", conv, stream.ID(), err)
 		}
 		upstreamTCPConn.CloseRead()
@@ -327,10 +338,15 @@ func handleStream(stream *smux.Stream, upstream string, conv uint32) error {
 			// smux Stream.WriteTo may return io.EOF.
 			err = nil
 		}
-		if err != nil && !errors.Is(err, io.ErrClosedPipe) {
+		if err != nil && !errors.Is(err, io.ErrClosedPipe) && !errors.Is(err, os.ErrDeadlineExceeded) {
 			log.Warnf("stream %08x:%d copy upstream←stream: %v", conv, stream.ID(), err)
 		}
 		upstreamTCPConn.CloseWrite()
+		if err == nil {
+			// The client has closed the stream, so it takes no answer
+			// any more.
+			upstreamTCPConn.SetReadDeadline(time.Now().Add(sessions.finishedTimeout))
+		}
 	}()
 	wg.Wait()
 
@@ -365,6 +381,9 @@ func acceptStreams(conn *kcp.UDPSession, sessions *sessionTable, privkey []byte,
 		return err
 	}
 	defer sess.Close()
+	sessions.serve(conn, sess)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
 
 	for {
 		stream, err := sess.AcceptStream()
@@ -380,7 +399,7 @@ func acceptStreams(conn *kcp.UDPSession, sessions *sessionTable, privkey []byte,
 				log.Debugf("stream %08x:%d closed", conn.GetConv(), stream.ID())
 				stream.Close()
 			}()
-			err := handleStream(stream, upstream, conn.GetConv())
+			err := handleStream(ctx, sessions, stream, upstream, conn.GetConv())
 			if err != nil {
 				log.Warnf("stream %08x:%d handleStream: %v", conn.GetConv(), stream.ID(), err)
 			}
