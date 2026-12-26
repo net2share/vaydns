@@ -1,5 +1,34 @@
 # Changelog
 
+## [0.2.10](https://github.com/net2share/vaydns/compare/v0.2.9...v0.2.10) (2026-12-26)
+
+
+### Bug Fixes
+
+* **build:** build with Go 1.27, macOS binaries need macOS 13 or later ([#93](https://github.com/net2share/vaydns/issues/93)) ([c57e847](https://github.com/net2share/vaydns/commit/c57e847eeb27a3c1666410003f7a108c978c88c9))
+* **client:** accept answers from another address with -udp-shared-socket ([#88](https://github.com/net2share/vaydns/issues/88)) ([da564a7](https://github.com/net2share/vaydns/commit/da564a78e05bca498a2d238c207c1c1cc249273b))
+* **client:** don't block forever with -rps below 1 ([#90](https://github.com/net2share/vaydns/issues/90)) ([6aa6b77](https://github.com/net2share/vaydns/commit/6aa6b774a7cd0a905d862d343d4bdda5e4be8c3f))
+* **client:** keep connections working while others are paused ([#103](https://github.com/net2share/vaydns/issues/103)) ([69cebc2](https://github.com/net2share/vaydns/commit/69cebc23addabccc5bad4cc71db7b06d5045f73d))
+* **client:** keep running with too many open files ([#97](https://github.com/net2share/vaydns/issues/97)) ([48fc88a](https://github.com/net2share/vaydns/commit/48fc88ab1dc09aa7a8e7e7856b134ed1c42cd4c1))
+* **client:** limit the time for the TLS handshake with DoT and DoH resolvers ([#91](https://github.com/net2share/vaydns/issues/91)) ([3696de0](https://github.com/net2share/vaydns/commit/3696de0e2ceb9fbb27b420cbc76255bac343e45f))
+* **client:** make the `random` TLS fingerprint work with more handshakes ([#105](https://github.com/net2share/vaydns/issues/105)) ([e4f615c](https://github.com/net2share/vaydns/commit/e4f615c7f5a5c4972ab055d243b5ab3658a2276c))
+* **client:** notice closed DoT connections and keep reconnecting ([#92](https://github.com/net2share/vaydns/issues/92)) ([dd73a18](https://github.com/net2share/vaydns/commit/dd73a18115f8de1f08460ea3ca6be17ea25a5408))
+* **client:** report settings that can never work at start ([#94](https://github.com/net2share/vaydns/issues/94)) ([c8729b7](https://github.com/net2share/vaydns/commit/c8729b7b0baf49ca36b50a37e82e4d3eaabd2c44))
+* **client:** return errors from setup steps called out of order ([#96](https://github.com/net2share/vaydns/issues/96)) ([3acda44](https://github.com/net2share/vaydns/commit/3acda4426e6a96dffd492e265422165fa1e9aac9))
+* **deps:** update brotli to 1.3.0 ([#100](https://github.com/net2share/vaydns/issues/100)) ([8e48916](https://github.com/net2share/vaydns/commit/8e489167479392f4ed782a2d783741ac6cfe3377))
+* handle key files more carefully ([#104](https://github.com/net2share/vaydns/issues/104)) ([7007567](https://github.com/net2share/vaydns/commit/7007567f49b50df2efdb511aea7b2ac9ef0e3f3f))
+* **server:** give repeated queries the same answer ([#109](https://github.com/net2share/vaydns/issues/109)) ([47af472](https://github.com/net2share/vaydns/commit/47af4724017953cc48e1f69a4a74fa4a1e794fca))
+* **server:** keep sessions whose data arrives slowly ([#108](https://github.com/net2share/vaydns/issues/108)) ([3060b3b](https://github.com/net2share/vaydns/commit/3060b3b78e0b0301f06ef085ef8c7e1ed1131517))
+* **server:** let name-based record types work with small responses ([#106](https://github.com/net2share/vaydns/issues/106)) ([31a9bd6](https://github.com/net2share/vaydns/commit/31a9bd678563f3b7b6b4299e7e6ab71d6ee7d6cf))
+* **server:** pause after temporary read errors ([#99](https://github.com/net2share/vaydns/issues/99)) ([24546c5](https://github.com/net2share/vaydns/commit/24546c5376614b4f0b0191af2d73fb60448451a0))
+* **server:** report settings that cannot work ([#107](https://github.com/net2share/vaydns/issues/107)) ([5aa2af0](https://github.com/net2share/vaydns/commit/5aa2af09e8f5cae21c1f83e6ca59cfeeadb47505))
+
+
+### Performance Improvements
+
+* **client:** keep small requests fast during uploads ([#95](https://github.com/net2share/vaydns/issues/95)) ([8969ed0](https://github.com/net2share/vaydns/commit/8969ed0e2e09bf99d218b2f80586e11025bd8bcc))
+* **dns:** build and parse messages faster ([#98](https://github.com/net2share/vaydns/issues/98)) ([e918770](https://github.com/net2share/vaydns/commit/e9187702b6320915f459bbb60b66f926342f4b04))
+
 ## [0.2.9](https://github.com/net2share/vaydns/compare/v0.2.8...v0.2.9) (2026-12-25)
 
 
