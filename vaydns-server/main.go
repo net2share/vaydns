@@ -60,9 +60,11 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"hash/maphash"
 	"io"
 	"math"
 	"net"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"slices"
@@ -94,15 +96,26 @@ const (
 	responseTTL = 60
 
 	// How long we may wait for downstream data before sending an empty
-	// response. If a query with another question comes in while we are
-	// waiting, we'll send an empty response anyway and restart the delay
-	// timer for the next response. A repeated query waits for the same
-	// response instead.
+	// response. If a query of the client with another question comes in
+	// while we are waiting, we'll send an empty response anyway and restart
+	// the delay timer for the next response. A repeated query waits for the
+	// same response instead.
 	//
 	// This number should be less than 2 seconds, which in 2019 was reported
 	// to be the query timeout of the Quad9 DoH server.
 	// https://dnsencryption.info/imc19-doe.html Section 4.2, Finding 2.4
 	maxResponseDelay = 1 * time.Second
+
+	// For how long at most only queries of the same client end the wait. If
+	// another client has sent one, the wait ends after this time, so that new data
+	// goes into a response that is in time. Clients up to v0.2.9 wait 500 ms for a
+	// response over UDP, from when they send the query. This is less, because more
+	// data may be on its way to them, and the round trip is taken off.
+	ownResponseDelay = 400 * time.Millisecond
+
+	// How many copies of sendLoop there are. Clients that share one end the
+	// wait of each other's queries.
+	numSendLoops = 256
 
 	// How long to wait for a TCP connection to upstream to be established.
 	upstreamDialTimeout = 30 * time.Second
@@ -732,10 +745,12 @@ type record struct {
 	Resp     *dns.Message
 	Addr     net.Addr
 	ClientID turbotunnel.ClientID
-	Answer   *answer // nil in an error response
-	Size     int     // the maximum size of the response, or 0 to refuse the query
-	TCP      bool    // whether the resolver can ask again over TCP
-	OnlyTCP  bool    // whether it must do that to get more
+	Answer   *answer   // nil in an error response
+	Size     int       // the maximum size of the response, or 0 to refuse the query
+	TCP      bool      // whether the resolver can ask again over TCP
+	OnlyTCP  bool      // whether it must do that to get more
+	Repeated bool      // whether the same question came before
+	EndWait  time.Time // if not zero, there is only this: when the query before it stops waiting
 }
 
 // --- Fallback NAT logic for non-DNS packets ---
@@ -954,7 +969,7 @@ func recvLoop(domain dns.Name, dnsConn packetReader, ttConn *turbotunnel.QueuePa
 		// Extract the ClientID from the payload.
 		var clientID turbotunnel.ClientID
 		var ans *answer
-		var isSmall, canUseTCP bool
+		var isSmall, canUseTCP, repeated bool
 		if len(payload) < wireConfig.ClientIDSize {
 			// Payload is not long enough to contain a ClientID.
 			if resp != nil && resp.Rcode() == dns.RcodeNoError {
@@ -966,7 +981,7 @@ func recvLoop(domain dns.Name, dnsConn packetReader, ttConn *turbotunnel.QueuePa
 			clientID = turbotunnel.ClientID(string(payload[:wireConfig.ClientIDSize]))
 			payload = payload[wireConfig.ClientIDSize:]
 			now := time.Now()
-			var repeated, isLate bool
+			var isLate bool
 			if size < maxUDPPayload {
 				isLate, isSmall, canUseTCP = paths.small(clientID, addr, now)
 			} else if !overTCP {
@@ -1000,6 +1015,7 @@ func recvLoop(domain dns.Name, dnsConn packetReader, ttConn *turbotunnel.QueuePa
 					break
 				}
 				// Feed the incoming packet to KCP.
+				paths.received(clientID, p, now)
 				queueKCP(ttConn, p, clientID)
 			}
 		}
@@ -1009,7 +1025,8 @@ func recvLoop(domain dns.Name, dnsConn packetReader, ttConn *turbotunnel.QueuePa
 				stats.incSuccess()
 			}
 			select {
-			case ch <- &record{resp, addr, clientID, ans, size, canUseTCP, isSmall && canUseTCP}:
+			case ch <- &record{Resp: resp, Addr: addr, ClientID: clientID, Answer: ans, Size: size,
+				TCP: canUseTCP, OnlyTCP: isSmall && canUseTCP, Repeated: repeated}:
 			default:
 			}
 		}
@@ -1072,6 +1089,89 @@ func encodeResponsePayload(rec *record, data []byte, domain dns.Name) error {
 	return nil
 }
 
+// sendLoops passes the records from ch on to numSendLoops copies of sendLoop, all
+// records of a client to the same one, so that clients do not end the wait of
+// each other's queries before ownResponseDelay. Repeated queries end no wait.
+//
+// Error responses are sent at once. They also end the wait of all queries that
+// came from the same resolver: Unbound sends a query of its own for each name
+// first, which gets an error, and slows down when the server takes long.
+func sendLoops(dnsConn net.PacketConn, paths *clientPaths, ttConn *turbotunnel.QueuePacketConn, sessions *sessionTable, ch <-chan *record, maxEncodedPayload int, domain dns.Name) error {
+	var loops [numSendLoops]struct {
+		ch       chan *record
+		waiting  bool      // about the last query; it may have been answered
+		until    time.Time // when queries of other clients begin to end the wait
+		ending   bool      // whether there was one, so that the wait ends at that time
+		resolver netip.Addr
+	}
+	failed := make(chan error, numSendLoops)
+	for i := range loops {
+		ch := make(chan *record, cap(ch))
+		defer close(ch)
+		loops[i].ch = ch
+		go func() {
+			if err := sendLoop(dnsConn, paths, ttConn, sessions, ch, maxEncodedPayload, domain); err != nil {
+				failed <- err
+			}
+		}()
+	}
+	for {
+		var rec *record
+		select {
+		case rec = <-ch:
+		case err := <-failed:
+			return err
+		}
+		if rec == nil {
+			return nil
+		}
+		now, resolver := time.Now(), ipOf(rec.Addr)
+		own := -1
+		if rec.Answer != nil {
+			own = sendLoopOf(rec.ClientID)
+		}
+		for i := range loops {
+			loop := &loops[i]
+			if !loop.waiting || i == own || rec.Repeated {
+				continue
+			}
+			until := loop.until
+			if rec.Answer == nil && loop.resolver == resolver {
+				until = now
+			} else if loop.ending {
+				continue // the sendLoop knows
+			}
+			loop.ending, loop.waiting = true, until.After(now)
+			select {
+			case loop.ch <- &record{EndWait: until}:
+			default:
+			}
+		}
+		if rec.Answer == nil {
+			if err := sendResponse(dnsConn, paths, rec, domain); err != nil {
+				return err
+			}
+			continue
+		}
+		loop := &loops[own]
+		if !loop.waiting || !rec.Repeated {
+			loop.until, loop.ending = now.Add(ownResponseDelay-paths.roundTrip(rec.ClientID)), false
+		}
+		loop.waiting, loop.resolver = true, resolver
+		select {
+		case loop.ch <- rec:
+		default:
+		}
+	}
+}
+
+var sendLoopSeed = maphash.MakeSeed()
+
+// sendLoopOf returns the index of the sendLoop for a client.
+func sendLoopOf(clientID turbotunnel.ClientID) int {
+	return int(maphash.String(sendLoopSeed, string(clientID)) % numSendLoops)
+}
+
 // sendLoop repeatedly receives records from ch. Those that represent an error
 // response, it sends on the network immediately. Those that represent a
 // response capable of carrying data, it packs full of as many packets as will
@@ -1089,6 +1189,9 @@ func sendLoop(dnsConn net.PacketConn, paths *clientPaths, ttConn *turbotunnel.Qu
 			if !ok {
 				break
 			}
+		}
+		if !rec.EndWait.IsZero() {
+			continue
 		}
 
 		recs := []*record{rec} // the queries that wait for this answer
@@ -1130,7 +1233,17 @@ func sendLoop(dnsConn net.PacketConn, paths *clientPaths, ttConn *turbotunnel.Qu
 						case p = <-outgoing:
 						case <-timer.C:
 						case nextRec = <-ch:
-							if nextRec == nil || nextRec.Answer == nil {
+							if nextRec == nil {
+								break
+							}
+							if left := time.Until(nextRec.EndWait); left > 0 {
+								if payload.Len() == 0 { // else it is not waiting
+									timer.Reset(left)
+								}
+								nextRec = nil
+								continue
+							}
+							if nextRec.Answer == nil {
 								break
 							}
 							// A repeated query is no reason
@@ -1180,6 +1293,7 @@ func sendLoop(dnsConn net.PacketConn, paths *clientPaths, ttConn *turbotunnel.Qu
 			timer.Stop()
 			rec.Answer.payload = bytes.Clone(payload.Bytes()) // without spare capacity
 			rec.Answer.ready = !tooSmall
+			paths.sent(rec.ClientID, rec.Answer.payload, time.Now())
 		}
 
 		for _, rec := range recs {
@@ -1557,11 +1671,8 @@ func run(privkey []byte, domain dns.Name, upstream string, dnsConn net.PacketCon
 		}()
 	}
 
-	// We could run multiple copies of sendLoop; that would allow more time
-	// for each response to collect downstream data before being evicted by
-	// another response that needs to be sent.
 	go func() {
-		err := sendLoop(dnsConn, paths, ttConn, sessions, ch, maxEncodedPayload, domain)
+		err := sendLoops(dnsConn, paths, ttConn, sessions, ch, maxEncodedPayload, domain)
 		if err != nil {
 			log.Warnf("sendLoop: %v", err)
 		}

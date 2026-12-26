@@ -10,6 +10,7 @@ import (
 
 	"github.com/net2share/vaydns/dns"
 	"github.com/net2share/vaydns/turbotunnel"
+	"github.com/xtaci/kcp-go/v5"
 )
 
 func TestClientPaths(t *testing.T) {
@@ -282,5 +283,85 @@ func TestSmallerRepeatedQueries(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+// kcpSegment returns a segment of a KCP conversation.
+func kcpSegment(conv uint32, cmd byte, sn, una uint32, size int) []byte {
+	p := make([]byte, kcp.IKCP_OVERHEAD+size)
+	binary.LittleEndian.PutUint32(p, conv)
+	p[4] = cmd
+	binary.LittleEndian.PutUint32(p[12:], sn)
+	binary.LittleEndian.PutUint32(p[16:], una)
+	binary.LittleEndian.PutUint32(p[20:], uint32(size))
+	return p
+}
+
+// The round trip is the time from the first segment to a client until it has been
+// acknowledged.
+func TestRoundTrip(t *testing.T) {
+	const id = turbotunnel.ClientID("ab")
+	const push, ack = kcp.IKCP_CMD_PUSH, kcp.IKCP_CMD_ACK
+	paths := newClientPaths(nil)
+	start := time.Unix(1e9, 0)
+	at := func(ms int) time.Time { return start.Add(time.Duration(ms) * time.Millisecond) }
+	payload := func(packets ...[]byte) (p []byte) {
+		for _, packet := range packets {
+			p = append(binary.BigEndian.AppendUint16(p, uint16(len(packet))), packet...)
+		}
+		return p
+	}
+	expect := func(ms int) {
+		t.Helper()
+		if got := paths.roundTrip(id); got != time.Duration(ms)*time.Millisecond {
+			t.Errorf("round trip %v, expected %d ms", got, ms)
+		}
+	}
+	const unknown = int(ownResponseDelay / time.Millisecond)
+	expect(unknown)
+	paths.received(id, kcpSegment(1, push, 0, 0, 50), at(0))
+	paths.sent(id, payload(kcpSegment(1, ack, 0, 1, 0)), at(10)) // no data yet
+	paths.received(id, kcpSegment(1, push, 1, 0, 50), at(15))
+	// The first segment is behind an ACK, and in the second packet.
+	first := append(kcpSegment(1, ack, 0, 1, 0), kcpSegment(1, push, 0, 1, 100)...)
+	paths.sent(id, payload(kcpSegment(1, ack, 0, 1, 0), first), at(20))
+	paths.sent(id, payload(kcpSegment(1, push, 0, 1, 100)), at(40)) // again
+	paths.received(id, kcpSegment(1, push, 1, 0, 50), at(50))       // sent before
+	paths.received(id, kcpSegment(2, push, 1, 7, 50), at(60))       // another conversation
+	paths.received(id, []byte{1, 0, 0, 0}, at(65))
+	expect(unknown)
+	paths.received(id, kcpSegment(1, push, 1, 1, 50), at(100))
+	expect(80)
+	paths.received(id, kcpSegment(1, push, 2, 1, 50), at(200))
+	paths.sent(id, payload(kcpSegment(1, push, 1, 1, 100)), at(210)) // too soon after it
+	paths.received(id, kcpSegment(1, push, 2, 2, 50), at(300))
+	expect(80)
+
+	// After some time, a new segment measures it again.
+	const later = 20 + int(roundTripTime/time.Millisecond)
+	paths.sent(id, payload(kcpSegment(1, push, 1, 1, 100)), at(later)) // again
+	paths.received(id, kcpSegment(1, push, 2, 2, 50), at(later+10))
+	expect(80)
+	paths.sent(id, payload(kcpSegment(1, push, 2, 1, 100)), at(later+20))
+	paths.sent(id, payload(kcpSegment(1, push, 3, 1, 100)), at(later+100))
+	paths.received(id, kcpSegment(1, push, 2, 2, 50), at(later+130)) // sent before
+	expect(80)
+	paths.received(id, kcpSegment(1, push, 2, 4, 50), at(later+220))
+	expect(200)
+
+	// The next conversation is measured from its start.
+	paths.sent(id, payload(kcpSegment(2, push, 0, 1, 100)), at(later+1000))
+	expect(200)
+	paths.received(id, kcpSegment(2, ack, 0, 1, 0), at(later+1050))
+	expect(50)
+	paths.sent(id, payload(kcpSegment(3, push, 0, 1, 100)), at(later+2000))
+	paths.received(id, kcpSegment(3, ack, 0, 1, 0), at(later+9000))
+	expect(unknown)
+
+	// Nothing that is cut off does any harm.
+	p := payload(first)
+	for n := range len(p) {
+		binary.BigEndian.PutUint16(p, uint16(max(n-2, 0)))
+		paths.sent("cd", p[:max(n, 2)], at(0))
 	}
 }

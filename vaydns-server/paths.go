@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/binary"
 	"net"
 	"sync"
 	"time"
@@ -8,6 +9,7 @@ import (
 	"github.com/jellydator/ttlcache/v3"
 	"github.com/net2share/vaydns/dns"
 	"github.com/net2share/vaydns/turbotunnel"
+	"github.com/xtaci/kcp-go/v5"
 )
 
 const (
@@ -36,6 +38,9 @@ const (
 	// How often to try whether TCP works for a client.
 	clientTryTime = time.Minute
 
+	// How often to measure the round trip of a client.
+	roundTripTime = 5 * time.Second
+
 	// How many clients to remember at most.
 	maxPaths = 1 << 14
 )
@@ -56,6 +61,15 @@ type clientPath struct {
 	// time for them. Some come after countEnd, which is zero before.
 	told, inTime         int
 	countStart, countEnd time.Time
+
+	// The time from a response until the client's next query arrives, measured with
+	// the first segment that we send in each KCP conversation, and with others later.
+	roundTrip time.Duration // ownResponseDelay if it is not known
+	conv      uint32
+	next      uint32    // the number after the highest one of the segments
+	measured  uint32    // the segment of the last measurement
+	sent      time.Time // when it was sent, or zero after the measurement
+	since     time.Time // the start of the last measurement
 }
 
 type clientPaths struct {
@@ -78,7 +92,7 @@ func (p *clientPaths) get(id turbotunnel.ClientID, f func(*clientPath)) {
 		f(item.Value())
 		return
 	}
-	path := new(clientPath)
+	path := &clientPath{roundTrip: ownResponseDelay}
 	p.clients.Set(id, path, ttlcache.DefaultTTL)
 	f(path)
 }
@@ -167,6 +181,54 @@ func (p *clientPaths) overTCP(id turbotunnel.ClientID, now time.Time, truncated 
 			path.overTCP, path.tried = time.Time{}, now // most take too long
 		}
 	})
+}
+
+// sent records the payload of a response: KCP packets with their lengths. A segment
+// may be lost and sent again. Then the time counts from the first one, and the round
+// trip seems longer, which does no harm.
+func (p *clientPaths) sent(id turbotunnel.ClientID, payload []byte, now time.Time) {
+	for len(payload) >= 2 {
+		n := 2 + int(binary.BigEndian.Uint16(payload))
+		packet := payload[2:n]
+		payload = payload[n:]
+		for len(packet) >= kcp.IKCP_OVERHEAD {
+			conv, cmd, sn := binary.LittleEndian.Uint32(packet), packet[4], binary.LittleEndian.Uint32(packet[12:])
+			if cmd == kcp.IKCP_CMD_PUSH {
+				p.get(id, func(path *clientPath) {
+					if path.conv != conv {
+						path.conv, path.next, path.since = conv, 0, time.Time{}
+					}
+					if int32(sn-path.next) < 0 {
+						return // sent again
+					}
+					path.next = sn + 1
+					if now.Sub(path.since) >= roundTripTime {
+						path.measured, path.sent, path.since = sn, now, now
+					}
+				})
+			}
+			packet = packet[min(kcp.IKCP_OVERHEAD+int(binary.LittleEndian.Uint32(packet[20:])), len(packet)):]
+		}
+	}
+}
+
+// received records a KCP packet from a client.
+func (p *clientPaths) received(id turbotunnel.ClientID, packet []byte, now time.Time) {
+	if len(packet) < kcp.IKCP_OVERHEAD {
+		return
+	}
+	conv, una := binary.LittleEndian.Uint32(packet), binary.LittleEndian.Uint32(packet[16:])
+	p.get(id, func(path *clientPath) {
+		if path.conv == conv && !path.sent.IsZero() && int32(una-path.measured) > 0 {
+			path.roundTrip, path.sent = min(now.Sub(path.sent), ownResponseDelay), time.Time{}
+		}
+	})
+}
+
+// roundTrip returns the round trip time of a client, up to ownResponseDelay.
+func (p *clientPaths) roundTrip(id turbotunnel.ClientID) (rtt time.Duration) {
+	p.get(id, func(path *clientPath) { rtt = path.roundTrip })
+	return rtt
 }
 
 // nameBased returns whether an answer holds its data in one name, so that it is not

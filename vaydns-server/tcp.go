@@ -90,8 +90,7 @@ func (t *tcpQueries) worksFor(addr net.Addr) bool {
 
 // shouldTry returns whether to tell the resolver at addr to use TCP although it
 // has not done so yet. If a firewall blocks TCP, the resolver waits for many
-// seconds, and its client too, so this happens once a minute. Only sendLoop
-// calls this.
+// seconds, and its client too, so this happens once a minute.
 func (t *tcpQueries) shouldTry(addr net.Addr) bool {
 	if t == nil {
 		return false
@@ -115,17 +114,24 @@ func (t *tcpQueries) shouldTry(addr net.Addr) bool {
 // networkOf returns the network of a resolver. A large resolver has many
 // addresses, and can use another one for TCP.
 func networkOf(addr net.Addr) netip.Prefix {
-	a, ok := addr.(interface{ AddrPort() netip.AddrPort })
-	if !ok {
-		return netip.Prefix{}
-	}
-	ip := a.AddrPort().Addr().Unmap()
+	ip := ipOf(addr)
 	bits := 48
 	if ip.Is4() {
 		bits = 24
 	}
 	network, _ := ip.Prefix(bits)
 	return network
+}
+
+// ipOf returns the address of a resolver, without the port.
+func ipOf(addr net.Addr) netip.Addr {
+	if conn, ok := addr.(*tcpConn); ok {
+		addr = conn.RemoteAddr()
+	}
+	if a, ok := addr.(interface{ AddrPort() netip.AddrPort }); ok {
+		return a.AddrPort().Addr().Unmap()
+	}
+	return netip.Addr{}
 }
 
 func (t *tcpQueries) Close() {
