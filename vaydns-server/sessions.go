@@ -134,6 +134,8 @@ type sessionTable struct {
 	handovers         map[turbotunnel.ClientID]*handover
 	timers            map[*kcp.UDPSession]*readTimer // of accepted and established ones
 
+	handshakeWarning limitedWarning // for sessions without a Noise handshake
+
 	// The constants of the same names, which tests shorten.
 	sessionEndTimeout, finishedTimeout time.Duration
 }

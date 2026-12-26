@@ -440,6 +440,7 @@ func acceptStreams(conn *kcp.UDPSession, sessions *sessionTable, privkey []byte,
 		}
 		return err
 	}
+	log.Infof("session %08x ready", conn.GetConv())
 
 	// Put an smux session on top of the encrypted Noise channel.
 	smuxConfig := smux.DefaultConfig()
@@ -482,6 +483,10 @@ func acceptStreams(conn *kcp.UDPSession, sessions *sessionTable, privkey []byte,
 	}
 }
 
+// errHandshake is in the error of a session whose Noise handshake failed, which
+// anyone can cause.
+var errHandshake = errors.New("noise handshake")
+
 // serverNoiseHandshake performs the server-side Noise handshake with a deadline.
 // This prevents half-open KCP sessions from hanging forever before smux starts.
 func serverNoiseHandshake(conn *kcp.UDPSession, sessions *sessionTable, privkey []byte, timeout time.Duration) (io.ReadWriteCloser, error) {
@@ -493,7 +498,7 @@ func serverNoiseHandshake(conn *kcp.UDPSession, sessions *sessionTable, privkey 
 	}, privkey)
 	conn.SetDeadline(time.Time{}) // clear deadline after the handshake
 	if err != nil {
-		return nil, fmt.Errorf("noise handshake: %v", err)
+		return nil, fmt.Errorf("%w: %v", errHandshake, err)
 	}
 	return rw, nil
 }
@@ -509,7 +514,6 @@ func acceptSessions(ln *kcp.Listener, sessions *sessionTable, privkey []byte, mt
 			}
 			return err
 		}
-		log.Infof("session %08x ready", conn.GetConv())
 		// Permit coalescing the payloads of consecutive sends.
 		conn.SetStreamMode(true)
 		// Disable the dynamic congestion window (limit only by the
@@ -533,6 +537,8 @@ func acceptSessions(ln *kcp.Listener, sessions *sessionTable, privkey []byte, mt
 			err := acceptStreams(conn, sessions, privkey, upstream, keepAlive)
 			if errors.Is(err, errTooManyPending) {
 				log.Debugf("session %08x: %v", conn.GetConv(), err)
+			} else if errors.Is(err, errHandshake) {
+				sessions.handshakeWarning.log(log.Warnf, "session %08x accept streams: %v", conn.GetConv(), err)
 			} else if err != nil && !errors.Is(err, io.ErrClosedPipe) {
 				log.Warnf("session %08x accept streams: %v", conn.GetConv(), err)
 			}
@@ -811,7 +817,9 @@ type FallbackManager struct {
 	sessions     *ttlcache.Cache[UDPAddrKey, net.PacketConn]
 	mainConn     net.PacketConn
 	fallbackAddr net.Addr
-	lastWarning  time.Time // that the limit is reached; only for the caller of HandlePacket
+
+	// Warnings that can come with every packet.
+	fullWarning, socketWarning, sendWarning, readWarning, replyWarning limitedWarning
 }
 
 // NewFallbackManager creates a new manager for forwarding non-DNS packets.
@@ -855,19 +863,18 @@ func (m *FallbackManager) HandlePacket(packet []byte, clientAddr net.Addr) {
 		m.sessions.Delete(clientKey)
 		newConn, err := net.ListenPacket("udp", ":0")
 		if err != nil {
-			log.Errorf("failed to create fallback socket for %v: %v", clientKey, err)
+			m.socketWarning.log(log.Errorf, "failed to create fallback socket for %v: %v", clientKey, err)
 			return
 		}
 		proxyConn = newConn // Use the new connection
 
-		if m.sessions.Len() >= maxFallbackSessions && time.Since(m.lastWarning) >= 10*time.Second {
-			m.lastWarning = time.Now()
-			log.Warnf("%d fallback sessions, the most there can be: the one that has been silent the longest makes room", maxFallbackSessions)
+		if m.sessions.Len() >= maxFallbackSessions {
+			m.fullWarning.log(log.Warnf, "%d fallback sessions, the most there can be: the one that has been silent the longest makes room", maxFallbackSessions)
 		}
 		// Add the new session to the cache.
 		// The TTL is set to the default defined in the cache constructor.
 		m.sessions.Set(clientKey, newConn, ttlcache.DefaultTTL)
-		log.Infof("created new fallback session for %s via %s", clientAddr.String(), newConn.LocalAddr())
+		log.Debugf("created new fallback session for %s via %s", clientAddr.String(), newConn.LocalAddr())
 
 		// Start a goroutine to forward replies for this new session.
 		go m.forwardReplies(newConn, clientAddr)
@@ -880,7 +887,7 @@ func (m *FallbackManager) HandlePacket(packet []byte, clientAddr net.Addr) {
 	// Forward the client's packet to the fallback address.
 	_, err := proxyConn.WriteTo(packet, m.fallbackAddr)
 	if err != nil {
-		log.Errorf("fallback write to %s for client %v failed: %v", m.fallbackAddr, clientKey, err)
+		m.sendWarning.log(log.Errorf, "fallback write to %s for client %v failed: %v", m.fallbackAddr, clientKey, err)
 	}
 }
 
@@ -889,11 +896,11 @@ func (m *FallbackManager) HandlePacket(packet []byte, clientAddr net.Addr) {
 // main server connection. This method runs in its own goroutine for each session
 // and exits when the proxy connection is closed by the cache's eviction handler.
 func (m *FallbackManager) forwardReplies(proxyConn net.PacketConn, clientAddr net.Addr) {
-	defer log.Infof("ending fallback reply forwarder for %s", clientAddr.String())
+	defer log.Debugf("ending fallback reply forwarder for %s", clientAddr.String())
 
 	raw, err := proxyConn.(syscall.Conn).SyscallConn()
 	if err != nil {
-		log.Errorf("fallback read from proxy conn for %s failed: %v", clientAddr, err)
+		m.readWarning.log(log.Errorf, "fallback read from proxy conn for %s failed: %v", clientAddr, err)
 		return
 	}
 	for {
@@ -902,7 +909,7 @@ func (m *FallbackManager) forwardReplies(proxyConn net.PacketConn, clientAddr ne
 			// Error is expected when the connection is closed by the eviction handler.
 			// net.ErrClosed is the specific error returned in this case.
 			if !errors.Is(err, net.ErrClosed) {
-				log.Errorf("fallback read from proxy conn for %s failed: %v", clientAddr, err)
+				m.readWarning.log(log.Errorf, "fallback read from proxy conn for %s failed: %v", clientAddr, err)
 			}
 			return // Exit goroutine.
 		}
@@ -911,7 +918,7 @@ func (m *FallbackManager) forwardReplies(proxyConn net.PacketConn, clientAddr ne
 		_, writeErr := m.mainConn.WriteTo(buf[:n], clientAddr)
 		replyBuffers.Put(buf)
 		if writeErr != nil {
-			log.Errorf("fallback write to client %s failed: %v", clientAddr, writeErr)
+			m.replyWarning.log(log.Errorf, "fallback write to client %s failed: %v", clientAddr, writeErr)
 			// If we can't write to the client, we don't need to do anything special.
 			// The session will eventually time out and be cleaned up if the client
 			// stops sending packets.
@@ -1389,9 +1396,9 @@ func sendResponse(dnsConn net.PacketConn, paths *clientPaths, rec *record, domai
 			return err
 		}
 		if err, ok := err.(net.Error); ok && err.Temporary() {
-			log.Warnf("WriteTo temporary error: %v", err)
+			temporaryResponseWarning.log(log.Warnf, "WriteTo temporary error: %v", err)
 		} else {
-			log.Warnf("WriteTo error: %v", err)
+			responseWarning.log(log.Warnf, "WriteTo error: %v", err)
 		}
 	}
 	return nil
