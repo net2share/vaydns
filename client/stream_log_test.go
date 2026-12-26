@@ -60,7 +60,7 @@ func TestStreamReadyLevel(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer local.Close()
-	if err := (&Tunnel{OpenStreamTimeout: time.Minute}).handleConn(local, sess, 1); err != nil {
+	if err := (&Tunnel{OpenStreamTimeout: time.Minute}).handleConn(&localConn{TCPConn: local, r: local}, sess, 1); err != nil {
 		t.Fatal(err)
 	}
 

@@ -9,8 +9,10 @@ import (
 	"net"
 	"os"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -197,12 +199,7 @@ func TestClosePausedDownload(t *testing.T) {
 // the encrypted data of every session after the handshake. It counts them.
 func newCorruptingRelay(t *testing.T, server string) (addr string, sessions *sync.Map) {
 	sessions = new(sync.Map)
-	relay, err := net.ListenPacket("udp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { relay.Close() })
-	corrupt := func(p []byte) []byte {
+	return newRelay(t, server, func(p []byte) []byte {
 		resp, err := dns.MessageFromWireFormat(p)
 		if err != nil || len(resp.Answer) != 1 {
 			return p
@@ -231,7 +228,16 @@ func newCorruptingRelay(t *testing.T, server string) (addr string, sessions *syn
 			t.Error(err)
 		}
 		return p
+	}), sessions
+}
+
+// newRelay passes on queries to a server and what change makes of its answers.
+func newRelay(t *testing.T, server string, change func([]byte) []byte) (addr string) {
+	relay, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
 	}
+	t.Cleanup(func() { relay.Close() })
 	go func() {
 		for {
 			query := make([]byte, 4096)
@@ -249,12 +255,14 @@ func newCorruptingRelay(t *testing.T, server string) (addr string, sessions *syn
 				conn.SetReadDeadline(time.Now().Add(5 * time.Second))
 				answer := make([]byte, 4096)
 				if n, err := conn.Read(answer); err == nil {
-					relay.WriteTo(corrupt(answer[:n]), addr)
+					if answer = change(answer[:n]); answer != nil {
+						relay.WriteTo(answer, addr)
+					}
 				}
 			}()
 		}
 	}()
-	return relay.LocalAddr().String(), sessions
+	return relay.LocalAddr().String()
 }
 
 // If every session breaks right after the handshake, the client notices at once,
@@ -293,5 +301,103 @@ func TestReconnectPause(t *testing.T) {
 	}
 	if d := time.Since(start); d < (broken-1)*minDelay {
 		t.Errorf("%d sessions in %v", broken, d)
+	}
+}
+
+// Connections that programs open during an outage are served after it, except for
+// those that are of no use any more.
+func TestOutage(t *testing.T) {
+	received := make(chan string, 100)
+	serverAddr, pubkey := newServer(t, func(conn net.Conn) {
+		data := make([]byte, 100)
+		n, _ := conn.Read(data)
+		received <- string(data[:n])
+		conn.Write(data[:n])
+		io.Copy(conn, conn)
+	})
+	var outage atomic.Bool
+	outage.Store(true)
+	tunnel := newClient(t, newRelay(t, serverAddr, func(p []byte) []byte {
+		if outage.Load() {
+			return nil
+		}
+		return p
+	}), pubkey)
+	tunnel.HandshakeTimeout = 300 * time.Millisecond
+	tunnel.ReconnectMinDelay = 10 * time.Millisecond
+	tunnel.ReconnectMaxDelay = 20 * time.Millisecond
+	tunnel.IdleTimeout = time.Second
+	tunnel.KeepAlive = 200 * time.Millisecond
+	tunnel.SessionCheckInterval = time.Hour // it must notice the end of a session without that
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := ln.Addr().String()
+	ln.Close()
+	done := make(chan struct{})
+	go func() { defer close(done); tunnel.ListenAndServe(addr) }()
+	defer func() { tunnel.Close(); <-done }()
+
+	program := func(data string) net.Conn {
+		t.Helper()
+		var conn net.Conn
+		var err error
+		for start := time.Now(); time.Since(start) < 20*time.Second; time.Sleep(time.Millisecond) {
+			if conn, err = net.Dial("tcp", addr); err == nil {
+				break
+			}
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { conn.Close() })
+		conn.Write([]byte(data))
+		return conn
+	}
+	for range 10 {
+		program("").Close()
+		program("\x05\x01\x00").Close()
+	}
+	program("last words").Close()
+	waiting := program("")
+	time.Sleep(time.Second)
+	outage.Store(false)
+	if err := echo(waiting); err != nil {
+		t.Error(err)
+	}
+	got := []string{<-received, <-received}
+	slices.Sort(got)
+	if !slices.Equal(got, []string{"last words", "message"}) || len(received) > 0 {
+		t.Errorf("the upstream got %q and %d more", got, len(received))
+	}
+
+	// The session ends. A program that connects before the client looks at it
+	// again waits for the next one.
+	endSession := func() {
+		t.Helper()
+		outage.Store(true)
+		waiting.SetDeadline(time.Now().Add(20 * time.Second))
+		if _, err := io.Copy(io.Discard, waiting); err != nil {
+			t.Fatalf("the session does not end: %v", err)
+		}
+	}
+	endSession()
+	waiting = program("")
+	time.Sleep(time.Second)
+	outage.Store(false)
+	if err := echo(waiting); err != nil {
+		t.Error(err)
+	}
+
+	// When the client ends, it does not leave a waiting program alone.
+	endSession()
+	waiting = program("")
+	time.Sleep(100 * time.Millisecond)
+	tunnel.Close()
+	<-done
+	waiting.SetDeadline(time.Now().Add(time.Second))
+	if _, err := waiting.Read(make([]byte, 1)); err == nil || errors.Is(err, os.ErrDeadlineExceeded) {
+		t.Errorf("reading after the end of the client: %v", err)
 	}
 }

@@ -251,7 +251,7 @@ func checkRetries(t *testing.T, tunnel *Tunnel, failure string, each func(int, *
 	go func() {
 		defer close(done)
 		defer tr.close()
-		if _, _, err := tunnel.connect(ctx, &tr, 100, false); err != context.Canceled {
+		if _, _, err := tunnel.connect(ctx, &tr, 100, &localListener{shortPause: time.Hour}, false); err != context.Canceled {
 			t.Errorf("connect returned %v", err)
 		}
 	}()
@@ -330,6 +330,48 @@ func TestRetryNewTransport(t *testing.T) {
 		return errors.New("no device")
 	})
 	checkRetries(t, tunnel, "transport rebuild failed", func(int, *transport) {})
+}
+
+// The pauses stay short while a program is waiting.
+func TestRetryWhileProgramWaits(t *testing.T) {
+	silent, err := net.ListenPacket("udp", "127.0.0.1:0") // a resolver that never answers
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer silent.Close()
+	for failure, control := range map[string]func(string, string, syscall.RawConn) error{
+		"session creation failed":  nil,
+		"transport rebuild failed": func(string, string, syscall.RawConn) error { return errors.New("no device") },
+	} {
+		tunnel := sharedSocketTunnel(t, silent.LocalAddr(), control)
+		tunnel.HandshakeTimeout = 10 * time.Millisecond
+		tunnel.ReconnectMinDelay = 10 * time.Millisecond
+		tunnel.ReconnectMaxDelay = time.Minute
+		ln := newTestListener(t, 20*time.Millisecond)
+		program(t, ln, "")
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		failures := 0
+		logger := log.StandardLogger()
+		hooks := logger.ReplaceHooks(log.LevelHooks{})
+		logger.AddHook(hookFunc(func(message string) {
+			if strings.Contains(message, failure) {
+				failures++
+			}
+			if failures == 12 {
+				cancel()
+			}
+		}))
+		start := time.Now()
+		var tr transport
+		tunnel.connect(ctx, &tr, 100, ln, false)
+		tr.close()
+		logger.ReplaceHooks(hooks)
+		// Without the program, the last pause alone would be 10 s.
+		if d := time.Since(start); d < 11*10*time.Millisecond || d > 10*time.Second {
+			t.Errorf("12 times %q in %v", failure, d)
+		}
+	}
 }
 
 // sharedSocketTunnel returns a Tunnel that uses the UDP resolver at addr with a

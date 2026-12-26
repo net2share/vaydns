@@ -903,28 +903,28 @@ func (t *Tunnel) ListenAndServeContext(ctx context.Context, listenAddr string) e
 		t.mu.Unlock()
 		return errClosed
 	}
-	ln, err := net.ListenTCP("tcp", localAddr)
+	tcpListener, err := net.ListenTCP("tcp", localAddr)
 	if err != nil {
 		t.mu.Unlock()
 		return fmt.Errorf("opening local listener: %v", err)
 	}
 	// Whoever closes the listener first, the others wait until it is closed.
-	closeListener := sync.OnceFunc(func() { ln.Close() })
+	closeListener := sync.OnceFunc(func() { tcpListener.Close() })
 	if t.listeners == nil {
 		t.listeners = make(map[*net.TCPListener]func())
 	}
-	t.listeners[ln] = closeListener
+	t.listeners[tcpListener] = closeListener
 	t.mu.Unlock()
 	defer func() {
 		t.mu.Lock()
-		delete(t.listeners, ln)
+		delete(t.listeners, tcpListener)
 		t.mu.Unlock()
 	}()
 	defer closeListener()
 	defer context.AfterFunc(ctx, closeListener)()
 	var tr transport // only for this call, so that others cannot interfere with it
 	defer tr.close()
-	log.Infof("listening on %v", ln.Addr())
+	log.Infof("listening on %v", tcpListener.Addr())
 
 	var sem chan struct{}
 	if maxStreams > 0 {
@@ -934,8 +934,12 @@ func (t *Tunnel) ListenAndServeContext(ctx context.Context, listenAddr string) e
 	var lastWarning time.Time // about an error of accept
 	var locals atomic.Int32   // open local connections
 	var connected time.Time   // when the latest session began
+	ln := newLocalListener(tcpListener, func() (net.Conn, error) {
+		return tr.accept(tcpListener, int(locals.Load()))
+	}, t.ReconnectMinDelay)
+	defer ln.closeWaiting()
 	for {
-		conn, sess, err := t.connect(ctx, &tr, mtu, connected.IsZero())
+		conn, sess, err := t.connect(ctx, &tr, mtu, ln, connected.IsZero())
 		if err != nil {
 			return err
 		}
@@ -945,9 +949,9 @@ func (t *Tunnel) ListenAndServeContext(ctx context.Context, listenAddr string) e
 		conv := conn.GetConv()
 
 		sessionAlive := true
+		ln.beginSession()
 		for sessionAlive {
-			ln.SetDeadline(time.Now().Add(t.SessionCheckInterval))
-			local, err := tr.accept(ln, int(locals.Load()))
+			local, waited, err := ln.next(t.SessionCheckInterval)
 			if err != nil {
 				if ne, ok := err.(net.Error); ok && ne.Temporary() {
 					if !ne.Timeout() {
@@ -985,33 +989,39 @@ func (t *Tunnel) ListenAndServeContext(ctx context.Context, listenAddr string) e
 
 			select {
 			case <-sessDone:
-				local.Close()
 				sessionAlive = false
-				continue
 			case tErr := <-transportErrCh:
 				log.Warnf("session %08x transport error: %v", conv, tErr)
-				local.Close()
 				sessionAlive = false
-				continue
 			default:
+			}
+			if !sessionAlive {
+				ln.putBack(local)
+				continue
 			}
 
 			locals.Add(1)
-			go func(sess *smux.Session, conv uint32) {
+			go func(sess *smux.Session, conv uint32, waited bool) {
 				defer locals.Add(-1)
 				// The local program may have stopped reading, which would block
 				// the copy.
 				defer context.AfterFunc(ctx, func() { local.Close() })()
+				defer local.Close()
+				if waited {
+					// After an outage, many programs have given up.
+					if _, useful := local.state(); !useful {
+						return
+					}
+				}
 				if sem != nil {
 					sem <- struct{}{}
 					defer func() { <-sem }()
 				}
-				defer local.Close()
-				err := t.handleConn(local.(*net.TCPConn), sess, conv)
+				err := t.handleConn(local, sess, conv)
 				if err != nil {
 					log.Warnf("handle: %v", err)
 				}
-			}(sess, conv)
+			}(sess, conv, waited)
 		}
 
 		if ctx.Err() == nil {
@@ -1081,9 +1091,10 @@ func checkFreeFiles(n int) error {
 }
 
 // connect builds the transport stack and creates a session on it. It retries
-// with exponential backoff until it succeeds or ctx is done. If hint is set, the
-// first failure also logs which settings to check.
-func (t *Tunnel) connect(ctx context.Context, tr *transport, mtu int, hint bool) (*kcp.UDPSession, *smux.Session, error) {
+// with exponential backoff until it succeeds or ctx is done, and sooner when a
+// program is waiting at ln. If hint is set, the first failure also logs which
+// settings to check.
+func (t *Tunnel) connect(ctx context.Context, tr *transport, mtu int, ln *localListener, hint bool) (*kcp.UDPSession, *smux.Session, error) {
 	sessionDelay := t.ReconnectMinDelay
 	for {
 		// Rebuild the transport stack from the resolver upward.
@@ -1096,9 +1107,9 @@ func (t *Tunnel) connect(ctx context.Context, tr *transport, mtu int, hint bool)
 				break
 			}
 			if ctx.Err() == nil {
-				log.Warnf("transport rebuild failed: %v; retrying in %v", err, delay)
+				log.Warnf("transport rebuild failed: %v; retrying in at most %v", err, delay)
 			}
-			pause(ctx, delay)
+			ln.pause(ctx, delay)
 		}
 
 		// A transport may be dead without any error, so build a new one
@@ -1114,12 +1125,12 @@ func (t *Tunnel) connect(ctx context.Context, tr *transport, mtu int, hint bool)
 			if ctx.Err() != nil {
 				break
 			}
-			log.Warnf("session creation failed: %v; retrying in %v", err, sessionDelay)
+			log.Warnf("session creation failed: %v; retrying in at most %v", err, sessionDelay)
 			if hint {
 				log.Warnf("if this continues, check that the server is running and that the domain, public key, record type, client ID size and dnstt compatibility match it, or try another resolver")
 				hint = false
 			}
-			pause(ctx, sessionDelay)
+			ln.pause(ctx, sessionDelay)
 			sessionDelay = min(2*sessionDelay, t.ReconnectMaxDelay)
 		}
 	}
@@ -1158,7 +1169,7 @@ func (t *Tunnel) createSession(ctx context.Context, tr *transport, mtu int) (*kc
 }
 
 // handleConn forwards a single TCP connection through the tunnel session.
-func (t *Tunnel) handleConn(local *net.TCPConn, sess *smux.Session, conv uint32) error {
+func (t *Tunnel) handleConn(local *localConn, sess *smux.Session, conv uint32) error {
 	stream, err := openStreamWithTimeout(conv, t.OpenStreamTimeout, sess.OpenStream)
 	if err != nil {
 		return err
@@ -1174,7 +1185,7 @@ func (t *Tunnel) handleConn(local *net.TCPConn, sess *smux.Session, conv uint32)
 	wg.Add(2)
 	go func() {
 		defer wg.Done()
-		_, err := io.Copy(stream, local)
+		_, err := io.Copy(stream, local.r)
 		if shouldLogCopyError(err) {
 			log.Warnf("stream %08x:%d copy stream←local: %v", conv, stream.ID(), err)
 		}
@@ -1183,7 +1194,7 @@ func (t *Tunnel) handleConn(local *net.TCPConn, sess *smux.Session, conv uint32)
 	}()
 	go func() {
 		defer wg.Done()
-		_, err := io.Copy(local, stream)
+		_, err := io.Copy(local.TCPConn, stream)
 		if shouldLogCopyError(err) {
 			log.Warnf("stream %08x:%d copy local←stream: %v", conv, stream.ID(), err)
 		}
