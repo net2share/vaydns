@@ -134,4 +134,6 @@ t.KCPWindowSize = 256                                  // KCP window (0 = queue-
 t.QueueOverflowMode = turbotunnel.QueueOverflowDrop    // "drop" or "block"
 ```
 
+For DoH over HTTP/2, the client opens up to 4 connections when it is busy, because some resolvers limit the rate of each. Each one has an HTTP transport of its own, and a new one after a reconnect or when it gets no answer any more. Without `UTLSClientHelloID`, that is a copy of `http.DefaultTransport`, if this is an `*http.Transport`. Protocols that were added with `RegisterProtocol` are not copied, and after `http2.ConfigureTransport` all copies share their HTTP/2 connections. Set `RoundTripper` to use a single transport of your own.
+
 Zero values use sensible defaults. See the [README](../README.md) for flag descriptions — each flag maps directly to a struct field.

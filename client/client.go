@@ -271,6 +271,7 @@ type Tunnel struct {
 	wireConfig    turbotunnel.WireConfig
 	forgedStats   *ForgedStats
 	resolverConn  net.PacketConn
+	dohLimit      *dohLimit
 	dnsPacketConn *DNSPacketConn
 	kcpConn       *kcp.UDPSession
 	noiseChannel  io.ReadWriteCloser
@@ -389,18 +390,24 @@ func (t *Tunnel) InitiateResolverConnection() error {
 
 	case ResolverTypeDOH:
 		t.remoteAddr = turbotunnel.DummyAddr{}
-		var rt http.RoundTripper
+		var rts []http.RoundTripper
+		var newTransport func() http.RoundTripper
 		if r.RoundTripper != nil {
-			rt = r.RoundTripper
+			rts = append(rts, r.RoundTripper)
 		} else if r.UTLSClientHelloID != nil {
-			rt = NewUTLSRoundTripper(nil, r.UTLSClientHelloID)
+			first := NewUTLSRoundTripper(nil, r.UTLSClientHelloID)
+			newTransport = func() http.RoundTripper { return first.another() }
 		} else {
-			rt = http.DefaultTransport
+			newTransport = func() http.RoundTripper { return newDoHTransport() }
 		}
-		conn, err := NewHTTPPacketConn(rt, r.ResolverAddr, 8, t.effectivePacketQueueSize(), t.effectiveQueueOverflowMode())
-		if err != nil {
-			return err
+		for newTransport != nil && len(rts) < numDoHConns {
+			rts = append(rts, newTransport())
 		}
+		if t.dohLimit == nil || t.dohLimit.urlString != r.ResolverAddr {
+			t.dohLimit = &dohLimit{urlString: r.ResolverAddr}
+		}
+		conn := newHTTPPacketConn(rts, t.dohLimit, numDoHConns, requestsPerConn, t.effectivePacketQueueSize(), t.effectiveQueueOverflowMode())
+		conn.newTransport = newTransport
 		t.resolverConn = conn
 		return nil
 

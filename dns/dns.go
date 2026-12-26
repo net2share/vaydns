@@ -68,6 +68,7 @@ const (
 	RcodeServerFailure  = 2 // a.k.a. SERVFAIL
 	RcodeNameError      = 3 // a.k.a. NXDOMAIN
 	RcodeNotImplemented = 4 // a.k.a. NOTIMPL
+	RcodeRefused        = 5 // a.k.a. REFUSED
 	// https://tools.ietf.org/html/rfc6891#section-9
 	ExtendedRcodeBadVers = 16 // a.k.a. BADVERS
 )

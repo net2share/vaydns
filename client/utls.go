@@ -12,6 +12,8 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
+	"time"
 
 	utls "github.com/refraction-networking/utls"
 	"golang.org/x/net/http2"
@@ -193,10 +195,11 @@ func fixRandomHello(uconn *utls.UConn) error {
 //
 // Can only be reused among servers which negotiate the same ALPN.
 type utlsRoundTripper struct {
-	clientHelloID *utls.ClientHelloID
+	clientHelloID *atomic.Pointer[utls.ClientHelloID] // see dial
 	config        *utls.Config
 	innerLock     sync.Mutex
 	inner         http.RoundTripper
+	plain         http.RoundTripper // for URLs without TLS
 }
 
 // NewUTLSRoundTripper creates a utlsRoundTripper with the given TLS
@@ -204,18 +207,39 @@ type utlsRoundTripper struct {
 // connections per host, or as many as http.DefaultTransport sets in
 // MaxConnsPerHost.
 func NewUTLSRoundTripper(config *utls.Config, id *utls.ClientHelloID) *utlsRoundTripper {
-	return &utlsRoundTripper{
-		clientHelloID: id,
+	rt := &utlsRoundTripper{
+		clientHelloID: new(atomic.Pointer[utls.ClientHelloID]),
 		config:        config,
+		plain:         newDoHTransport(),
 		// inner will be set in the first call to RoundTrip.
 	}
+	rt.clientHelloID.Store(id)
+	return rt
+}
+
+// another returns a utlsRoundTripper with connections of its own, but with the same
+// fingerprint, also if that is a randomized one.
+func (rt *utlsRoundTripper) another() *utlsRoundTripper {
+	return &utlsRoundTripper{clientHelloID: rt.clientHelloID, config: rt.config, plain: rt.plain}
+}
+
+// dial makes a TLS connection. When a randomized fingerprint has worked, all later
+// connections have the same, as those of a browser.
+func (rt *utlsRoundTripper) dial(ctx context.Context, addr string) (*utls.UConn, error) {
+	uconn, err := UTLSDialContext(ctx, "tcp", addr, rt.config, rt.clientHelloID.Load())
+	if err != nil {
+		return nil, err
+	}
+	id := uconn.ClientHelloID // with the seed
+	rt.clientHelloID.Store(&id)
+	return uconn, nil
 }
 
 func (rt *utlsRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
 	switch req.URL.Scheme {
 	case "http":
 		// If http, don't invoke uTLS; just pass it to an ordinary http.Transport.
-		return http.DefaultTransport.RoundTrip(req)
+		return rt.plain.RoundTrip(req)
 	case "https":
 	default:
 		return nil, fmt.Errorf("unsupported URL scheme %q", req.URL.Scheme)
@@ -226,7 +250,7 @@ func (rt *utlsRoundTripper) RoundTrip(req *http.Request) (*http.Response, error)
 	if rt.inner == nil {
 		// On the first call, make an http.Transport or http2.Transport
 		// as appropriate.
-		rt.inner, err = makeRoundTripper(req, rt.config, rt.clientHelloID)
+		rt.inner, err = rt.makeRoundTripper(req)
 	}
 	rt.innerLock.Unlock()
 	if err != nil {
@@ -237,18 +261,30 @@ func (rt *utlsRoundTripper) RoundTrip(req *http.Request) (*http.Response, error)
 	return rt.inner.RoundTrip(req)
 }
 
-// makeRoundTripper makes a bootstrap TLS configuration using the given TLS
-// configuration and ClientHelloID, and creates an http.Transport or
-// http2.Transport, depending on the negotated ALPN. The Transport is set up to
+// CloseIdleConnections closes the connections that are not in use. It is called
+// by the method of the same name of http.Client.
+func (rt *utlsRoundTripper) CloseIdleConnections() {
+	rt.innerLock.Lock()
+	inner := rt.inner
+	rt.innerLock.Unlock()
+	for _, tr := range []http.RoundTripper{inner, rt.plain} {
+		if tr, ok := tr.(interface{ CloseIdleConnections() }); ok {
+			tr.CloseIdleConnections()
+		}
+	}
+}
+
+// makeRoundTripper makes a bootstrap TLS connection, and creates an http.Transport
+// or http2.Transport, depending on the negotated ALPN. The Transport is set up to
 // make future TLS connections using the same TLS configuration and
 // ClientHelloID.
-func makeRoundTripper(req *http.Request, config *utls.Config, id *utls.ClientHelloID) (http.RoundTripper, error) {
+func (rt *utlsRoundTripper) makeRoundTripper(req *http.Request) (http.RoundTripper, error) {
 	addr, err := addrForDial(req.URL)
 	if err != nil {
 		return nil, err
 	}
 
-	bootstrapConn, err := UTLSDialContext(req.Context(), "tcp", addr, config, id)
+	bootstrapConn, err := rt.dial(req.Context(), addr)
 	if err != nil {
 		return nil, err
 	}
@@ -271,7 +307,7 @@ func makeRoundTripper(req *http.Request, config *utls.Config, id *utls.ClientHel
 		}
 
 		// Later dials make a new connection.
-		uconn, err := UTLSDialContext(ctx, "tcp", addr, config, id)
+		uconn, err := rt.dial(ctx, addr)
 		if err != nil {
 			return nil, err
 		}
@@ -296,18 +332,15 @@ func makeRoundTripper(req *http.Request, config *utls.Config, id *utls.ClientHel
 				// static config instead.
 				return dialTLSContext(ctx, network, addr)
 			},
+			// Like http.DefaultTransport.
+			IdleConnTimeout: 90 * time.Second,
 		}, nil
 	default:
 		// With http.Transport, copy important default fields from
 		// http.DefaultTransport, such as TLSHandshakeTimeout and
 		// IdleConnTimeout, before overriding DialTLSContext.
-		tr := http.DefaultTransport.(*http.Transport).Clone()
+		tr := newDoHTransport().(*http.Transport)
 		tr.DialTLSContext = dialTLSContext
-		// A dial goes on when another connection has already served its
-		// request, so dials that hang would pile up without a limit.
-		if tr.MaxConnsPerHost == 0 {
-			tr.MaxConnsPerHost = 16 // twice the number of senders
-		}
 		return tr, nil
 	}
 }
