@@ -925,7 +925,7 @@ func (t *Tunnel) handleConn(local *net.TCPConn, sess *smux.Session, conv uint32)
 		log.Debugf("stream %08x:%d closed", conv, stream.ID())
 		stream.Close()
 	}()
-	log.Infof("stream %08x:%d ready", conv, stream.ID())
+	log.Debugf("stream %08x:%d ready", conv, stream.ID())
 
 	var wg sync.WaitGroup
 	wg.Add(2)

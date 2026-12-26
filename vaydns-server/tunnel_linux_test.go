@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"syscall"
 	"testing"
@@ -56,6 +57,9 @@ func runClient(t *testing.T, resolverAddr, pubkey, listenAddr string) {
 	}()
 	t.Fatalf("client ended: %v", tunnel.ListenAndServe(listenAddr))
 }
+
+// acceptedLine is what the client logs for every connection it accepts.
+var acceptedLine = regexp.MustCompile(`msg="stream [0-9a-f]+:[0-9]+ ready"`)
 
 // echo sends a message over conn and waits until it comes back.
 func echo(conn net.Conn) error {
@@ -187,7 +191,7 @@ func TestClientWithoutFreeFiles(t *testing.T) {
 	}
 	// The client must leave as many files to its UDP workers as it has local
 	// connections, so it can accept about 48 of them.
-	if n := strings.Count(clientLog(), "level=info msg=\"stream"); n < 2 || n > 60 {
+	if n := len(acceptedLine.FindAllString(clientLog(), -1)); n < 2 || n > 60 {
 		t.Errorf("the client has accepted %d connections, expected 2 to 60", n)
 	}
 	for _, conn := range more {
