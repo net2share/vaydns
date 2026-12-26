@@ -20,7 +20,6 @@ package client
 
 import (
 	"context"
-	"crypto/tls"
 	"errors"
 	"fmt"
 	"io"
@@ -352,9 +351,7 @@ func (t *Tunnel) InitiateResolverConnection() error {
 				return UTLSDialContext(ctx, network, addr, nil, id)
 			}
 		} else {
-			dialTLSContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
-				return tls.DialWithDialer(&net.Dialer{}, network, addr, nil)
-			}
+			dialTLSContext = dialTLS
 		}
 		conn, err := NewTLSPacketConn(r.ResolverAddr, dialTLSContext, t.effectivePacketQueueSize(), t.effectiveQueueOverflowMode())
 		if err != nil {
