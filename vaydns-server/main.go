@@ -393,7 +393,7 @@ func acceptStreams(conn *kcp.UDPSession, sessions *sessionTable, privkey []byte,
 			}
 			return err
 		}
-		log.Infof("stream %08x:%d ready", conn.GetConv(), stream.ID())
+		log.Debugf("stream %08x:%d ready", conn.GetConv(), stream.ID())
 		go func() {
 			defer func() {
 				log.Debugf("stream %08x:%d closed", conn.GetConv(), stream.ID())
