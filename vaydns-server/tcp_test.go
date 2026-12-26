@@ -451,9 +451,33 @@ func TestTCPWorksFor(t *testing.T) {
 		t.Errorf("%d warnings: %q", n, logged.String())
 	}
 
+	// The sendLoops use this at the same time.
+	var wg sync.WaitGroup
+	var tries atomic.Int32
+	counted := queries.tries
+	for i := range 8 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for j := range 200 {
+				if queries.shouldTry(&net.UDPAddr{IP: net.IPv4(10, byte(i/2), byte(j), 1)}) {
+					tries.Add(1)
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	counted = queries.tries - counted
+	if n := tries.Load(); n != 800 || counted != 800 {
+		t.Errorf("%d tries, %d counted, expected 800", n, counted)
+	}
+	queries.networks.DeleteAll()
+
 	expect("127.0.0.1", false, true)
 	dial().Write([]byte("\x00\x01q"))
-	next(t, queries)
+	if _, addr := next(t, queries); ipOf(addr) != netip.MustParseAddr("127.0.0.1") {
+		t.Errorf("the resolver is %v", ipOf(addr))
+	}
 	expect("127.0.0.1", true, false)
 	expect("127.0.0.99", true, false)
 	for _, item := range queries.networks.Items() {

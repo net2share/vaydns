@@ -31,7 +31,7 @@ type answer struct {
 
 	truncated atomic.Pointer[time.Time] // when a resolver was told to use TCP
 
-	// Only sendLoop uses these.
+	// Only the sendLoop of the client uses these.
 	ready   bool
 	payload []byte
 }
