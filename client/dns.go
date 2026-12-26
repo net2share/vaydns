@@ -138,7 +138,7 @@ func (s *ForgedStats) Record(rcode uint16) {
 	}
 	total := atomic.AddUint64(&s.Total, 1)
 	if forgedInfoMilestone(total) {
-		log.Infof("forged DNS responses: total=%d, SERVFAIL=%d, NXDOMAIN=%d, other=%d",
+		log.Infof("unusable DNS responses (resolver failure, wrong settings or forged): total=%d, SERVFAIL=%d, NXDOMAIN=%d, other=%d",
 			total,
 			atomic.LoadUint64(&s.SERVFAIL),
 			atomic.LoadUint64(&s.NXDOMAIN),
