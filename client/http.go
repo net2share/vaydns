@@ -182,6 +182,18 @@ func newDoHTransport() http.RoundTripper {
 	return tr
 }
 
+// checkRedirect follows redirects like http.Client does by default, but not one from
+// a resolver with https to a URL without TLS.
+func checkRedirect(req *http.Request, via []*http.Request) error {
+	if via[0].URL.Scheme == "https" && req.URL.Scheme != "https" {
+		return errors.New("refusing a redirect from https to a URL without TLS")
+	}
+	if len(via) >= 10 {
+		return errors.New("stopped after 10 redirects")
+	}
+	return nil
+}
+
 // HTTPPacketConn is an HTTP-based transport for DNS messages, used for DNS over
 // HTTPS (DoH). Its WriteTo and ReadFrom methods exchange DNS messages over HTTP
 // requests and responses.
@@ -296,8 +308,9 @@ func newHTTPPacketConn(rts []http.RoundTripper, limit *dohLimit, numConns, perCo
 	}
 	for i := 0; i < numConns; i++ {
 		c.conns = append(c.conns, &dohConn{client: &http.Client{
-			Transport: rts[i%len(rts)],
-			Timeout:   1 * time.Minute,
+			Transport:     rts[i%len(rts)],
+			CheckRedirect: checkRedirect,
+			Timeout:       1 * time.Minute,
 		}})
 	}
 	c.running.Add(1)
@@ -471,7 +484,7 @@ func (c *HTTPPacketConn) next() (next *dohConn, opens bool) {
 			// transport would use it again, and can close it only a moment
 			// after the end of the last request.
 			old := next.client
-			next.client = &http.Client{Transport: c.newTransport(), Timeout: old.Timeout}
+			next.client = &http.Client{Transport: c.newTransport(), CheckRedirect: old.CheckRedirect, Timeout: old.Timeout}
 			time.AfterFunc(c.oldConnTime, old.CloseIdleConnections)
 			next.broken = false
 		}
