@@ -76,76 +76,118 @@ type TLSPacketConn struct {
 	*turbotunnel.QueuePacketConn
 	connMu sync.Mutex
 	conn   net.Conn
+	cancel context.CancelFunc // ends an attempt to connect, or the pause before it
+}
+
+// How long to wait before the next attempt to connect when the last one failed,
+// or gave a connection that ended without any answer. The delay doubles with
+// every such attempt.
+const (
+	minRedialDelay = 100 * time.Millisecond
+	maxRedialDelay = 5 * time.Second
+	// The limit while the resolver accepts connections. It may just end them
+	// sooner than the tunnel server answers.
+	maxReconnectDelay = 400 * time.Millisecond
+)
+
+func nextRedialDelay(delay time.Duration) time.Duration {
+	return min(max(2*delay, minRedialDelay), maxRedialDelay)
 }
 
 // NewTLSPacketConn creates a new TLSPacketConn configured to use the TLS
 // server at addr as a DNS over TLS resolver. It maintains a TLS connection to
-// the resolver, reconnecting as necessary. It closes the connection if any
-// reconnection attempt fails.
+// the resolver, reconnecting as necessary until it is closed. An error of the
+// first attempt to connect is returned.
 func NewTLSPacketConn(addr string, dialTLSContext func(ctx context.Context, network, addr string) (net.Conn, error), queueSize int, overflowMode turbotunnel.QueueOverflowMode) (*TLSPacketConn, error) {
+	ctx, cancel := context.WithCancel(context.Background()) // until Close
 	dial := func() (net.Conn, error) {
-		ctx, cancel := context.WithTimeout(context.Background(), dialTimeout)
+		ctx, cancel := context.WithTimeout(ctx, dialTimeout)
 		defer cancel()
 		return dialTLSContext(ctx, "tcp", addr)
 	}
-	// We maintain one TLS connection at a time, redialing it whenever it
-	// becomes disconnected. We do the first dial here, outside the
-	// goroutine, so that any immediate and permanent connection errors are
-	// reported directly to the caller of NewTLSPacketConn.
+	// We maintain one TLS connection at a time, and redial it after it has
+	// ended. We do the first dial here, outside the goroutine, so that any
+	// immediate and permanent connection errors are reported directly to the
+	// caller of NewTLSPacketConn.
 	conn, err := dial()
 	if err != nil {
+		cancel()
 		return nil, err
 	}
 	c := &TLSPacketConn{
 		QueuePacketConn: turbotunnel.NewQueuePacketConn(turbotunnel.DummyAddr{}, 0, queueSize, overflowMode),
+		cancel:          cancel,
 	}
 	c.setConn(conn)
 	go func() {
-		defer c.Close()
+		var first []byte        // the first message for the next connection
+		var delay time.Duration // before the next attempt to connect
 		for {
-			var wg sync.WaitGroup
-			wg.Add(2)
-			go func() {
-				err := c.recvLoop(conn)
-				if err != nil {
-					log.Errorf("recvLoop: %v", err)
-				}
-				wg.Done()
-			}()
-			go func() {
-				err := c.sendLoop(conn)
-				if err != nil {
-					log.Errorf("sendLoop: %v", err)
-				}
-				wg.Done()
-			}()
-			wg.Wait()
+			if c.exchange(conn, first) {
+				delay = 0
+			}
 			c.clearConn(conn)
-			conn.Close()
 
+			// Whenever the TLS connection dies, redial a new one, but only
+			// when there is something to send. Many resolvers soon end a
+			// connection that is idle.
+			pause := time.After(delay)
 			select {
-			case <-c.Closed():
-				return
-			default:
+			case <-ctx.Done():
+			case first = <-c.OutgoingQueue(turbotunnel.DummyAddr{}):
 			}
-
-			// Whenever the TLS connection dies, redial a new one.
-			conn, err = dial()
-			if err != nil {
-				log.Errorf("dial tls: %v", err)
-				break
-			}
-
-			select {
-			case <-c.Closed():
-				conn.Close()
-				return
-			default:
+			for {
+				select {
+				case <-ctx.Done():
+				case <-pause:
+				}
+				if ctx.Err() != nil {
+					return
+				}
+				delay = nextRedialDelay(delay)
+				conn, err = dial()
+				if err == nil {
+					delay = min(delay, maxReconnectDelay)
+					break
+				}
+				if ctx.Err() == nil {
+					log.Errorf("dial tls: %v; retrying in %v", err, delay)
+				}
+				pause = time.After(delay)
 			}
 			c.setConn(conn)
 		}
 	}()
 	return c, nil
+}
+
+// exchange sends and receives messages over conn until the connection ends, and
+// closes conn. The message first, if it is not nil, is sent before those in the
+// outgoing queue. exchange reports whether any message was received.
+func (c *TLSPacketConn) exchange(conn net.Conn, first []byte) bool {
+	received := false
+	recvDone := make(chan struct{})
+	go func() {
+		var err error
+		received, err = c.recvLoop(conn)
+		if err != nil {
+			log.Errorf("recvLoop: %v", err)
+		}
+		close(recvDone)
+		conn.Close() // ends sendLoop, if it waits in a write
+	}()
+	err := c.sendLoop(conn, first, recvDone)
+	if err != nil {
+		log.Errorf("sendLoop: %v", err)
+		// The resolver has probably ended the connection. Its last
+		// answers may not have been read yet.
+		timer := time.AfterFunc(time.Second, func() { conn.Close() })
+		<-recvDone
+		timer.Stop()
+	}
+	conn.Close() // ends recvLoop, if it has not ended yet
+	<-recvDone
+	return received
 }
 
 func (c *TLSPacketConn) setConn(conn net.Conn) {
@@ -175,13 +217,18 @@ func (c *TLSPacketConn) closeActiveConn() {
 // Close tears down both the packet queue and any active TLS connection,
 // ensuring the reconnect goroutine exits.
 func (c *TLSPacketConn) Close() error {
+	// This comes first, because the end of the connection makes the
+	// reconnect goroutine open a new one.
+	c.cancel()
+	err := c.QueuePacketConn.Close()
 	c.closeActiveConn()
-	return c.QueuePacketConn.Close()
+	return err
 }
 
 // recvLoop reads length-prefixed messages from conn and passes them to the
-// incoming queue.
-func (c *TLSPacketConn) recvLoop(conn net.Conn) error {
+// incoming queue. It reports whether there was at least one.
+func (c *TLSPacketConn) recvLoop(conn net.Conn) (bool, error) {
+	received := false
 	br := bufio.NewReader(conn)
 	for {
 		var length uint16
@@ -190,29 +237,43 @@ func (c *TLSPacketConn) recvLoop(conn net.Conn) error {
 			if err == io.EOF {
 				err = nil
 			}
-			return err
+			return received, err
 		}
 		p := make([]byte, int(length))
 		_, err = io.ReadFull(br, p)
 		if err != nil {
-			return err
+			return received, err
 		}
 		c.QueuePacketConn.QueueIncoming(p, turbotunnel.DummyAddr{})
+		received = true
 	}
 }
 
-// sendLoop reads messages from the outgoing queue and writes them,
-// length-prefixed, to conn.
-func (c *TLSPacketConn) sendLoop(conn net.Conn) error {
+// sendLoop writes the message first, if it is not nil, and then those from the
+// outgoing queue, length-prefixed, to conn. It returns when recvDone is closed,
+// because messages that are sent after the resolver has closed the connection are
+// lost.
+func (c *TLSPacketConn) sendLoop(conn net.Conn, first []byte, recvDone <-chan struct{}) error {
 	bw := bufio.NewWriter(conn)
 	outgoing := c.QueuePacketConn.OutgoingQueue(turbotunnel.DummyAddr{})
 	closed := c.QueuePacketConn.Closed()
-	for {
-		var p []byte
+	for p := first; ; p = nil {
+		// This comes first, even if there are messages to send.
 		select {
 		case <-closed:
 			return nil
-		case p = <-outgoing:
+		case <-recvDone:
+			return nil
+		default:
+		}
+		if p == nil {
+			select {
+			case <-closed:
+				return nil
+			case <-recvDone:
+				return nil
+			case p = <-outgoing:
+			}
 		}
 		length := uint16(len(p))
 		if int(length) != len(p) {
