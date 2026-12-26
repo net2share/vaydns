@@ -2,20 +2,168 @@ package client
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"io"
-	log "github.com/sirupsen/logrus"
+	"mime"
 	"net/http"
+	"slices"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"time"
 
+	"github.com/net2share/vaydns/dns"
 	"github.com/net2share/vaydns/turbotunnel"
+	log "github.com/sirupsen/logrus"
+	"golang.org/x/net/http2"
 )
 
-// A default Retry-After delay to use when there is no explicit Retry-After
-// header in an HTTP response.
-const defaultRetryAfter = 10 * time.Second
+// How many DoH requests may be under way at the same time over HTTP/2. Every
+// answer takes a round trip, so this number limits the throughput. dnstt uses the
+// same number, but on a single connection. Cloudflare answers only about 75
+// queries per second on each, so we use several.
+//
+// Over HTTP/1.1, where every request under way needs a connection of its own,
+// there are only requestsPerConn. The same is true for some time after the
+// resolver has refused a request, because it may have a limit: for afterRefusal,
+// or only for afterFailure after many requests failed in a way that may have other
+// reasons. If that happens again soon after this time, the next one is twice as
+// long.
+const (
+	numDoHConns     = 4
+	requestsPerConn = 8
+	afterRefusal    = 10 * time.Minute
+	afterFailure    = 2 * time.Second
+)
+
+// A connection counts as working if it had an answer within workingTime, which is
+// more than an idle tunnel has between two. One that could not be opened is not
+// tried again before retryConnTime.
+const (
+	workingTime   = 20 * time.Second
+	retryConnTime = 1 * time.Minute
+)
+
+// quickAnswer is how long a resolver takes at most to refuse a query. An error that
+// takes longer means that the resolver has got no answer from the tunnel server.
+const quickAnswer = 500 * time.Millisecond
+
+// How long to stop sending after an unexpected HTTP response that has no
+// Retry-After header. The pause doubles while such responses continue, and
+// starts over after the next good one.
+const (
+	minRetryAfter = 1 * time.Second
+	maxRetryAfter = 10 * time.Second
+)
+
+// errorLogInterval is how often an error of a request may be logged. Often, many
+// requests get the same error at the same time.
+const errorLogInterval = 10 * time.Second
+
+// dohLimit remembers that a DoH resolver has refused a request. A Tunnel keeps it
+// when it connects to the resolver again.
+type dohLimit struct {
+	urlString string // the resolver
+
+	lock     sync.Mutex
+	refusals backOff
+	failures backOff // after requests that failed, maybe for another reason
+	failed   int     // 10 for each of them, less 1 for each good answer
+}
+
+// manyFailures is the value of dohLimit.failed that means that the resolver has a
+// limit. It takes a tenth of all requests to get there.
+const manyFailures = 100
+
+// refused notes that the resolver refused a request at the time now.
+func (l *dohLimit) refused(now time.Time) {
+	l.lock.Lock()
+	defer l.lock.Unlock()
+	l.refusals.start(now, afterRefusal)
+}
+
+// dohResult is how a request ended.
+type dohResult int
+
+const (
+	goodAnswer dohResult = iota
+	failure              // maybe the resolver has refused the request
+	refusal              // the resolver has refused this query, maybe because of a limit
+)
+
+// answered notes that a request ended with result at the time now.
+func (l *dohLimit) answered(now time.Time, result dohResult) {
+	l.lock.Lock()
+	defer l.lock.Unlock()
+	if result == goodAnswer {
+		l.failed = max(l.failed-1, 0)
+		return
+	}
+	l.failed += 10
+	if l.failed < manyFailures {
+		return
+	}
+	l.failed = 0
+	if result == refusal || now.Before(l.refusals.until) {
+		l.refusals.start(now, afterRefusal) // the resolver may block us
+	} else {
+		l.failures.start(now, afterFailure)
+	}
+}
+
+// rest returns for how long only requestsPerConn may be under way from now on.
+func (l *dohLimit) rest() time.Duration {
+	l.lock.Lock()
+	defer l.lock.Unlock()
+	return max(time.Until(l.refusals.until), time.Until(l.failures.until))
+}
+
+// backOff is a time in which only requestsPerConn may be under way.
+type backOff struct {
+	until    time.Time
+	duration time.Duration
+}
+
+// start starts the time, which is at least shortest, or starts it again.
+func (b *backOff) start(now time.Time, shortest time.Duration) {
+	// For how long have more requests been allowed again?
+	switch more := now.Sub(b.until); {
+	case more < 0:
+	case more < b.duration:
+		b.duration *= 2
+	default:
+		b.duration = shortest
+	}
+	b.until = now.Add(b.duration)
+}
+
+// newDoHTransport returns a copy of http.DefaultTransport for one DoH resolver
+// connection. With connections of its own, a reconnect cannot end up on an old
+// connection that died without a reset.
+func newDoHTransport() http.RoundTripper {
+	tr, ok := http.DefaultTransport.(*http.Transport)
+	if !ok {
+		// The program has replaced http.DefaultTransport and may use it
+		// elsewhere, so hide its method CloseIdleConnections.
+		return struct{ http.RoundTripper }{http.DefaultTransport}
+	}
+	tr = tr.Clone()
+	if tr.TLSClientConfig != nil && slices.Contains(tr.TLSClientConfig.NextProtos, "h2") {
+		// net/http has made this TLSClientConfig because the original
+		// supports HTTP/2. The copy needs this setting for that.
+		tr.ForceAttemptHTTP2 = true
+	}
+	if tr.MaxConnsPerHost == 0 {
+		// A dial goes on when another connection has already served its
+		// request, so dials that hang would pile up without a limit.
+		tr.MaxConnsPerHost = 2 * requestsPerConn
+	}
+	if tr.IdleConnTimeout == 0 {
+		tr.IdleConnTimeout = 90 * time.Second // as in Go's default
+	}
+	return tr
+}
 
 // HTTPPacketConn is an HTTP-based transport for DNS messages, used for DNS over
 // HTTPS (DoH). Its WriteTo and ReadFrom methods exchange DNS messages over HTTP
@@ -27,11 +175,6 @@ const defaultRetryAfter = 10 * time.Second
 //
 // https://tools.ietf.org/html/rfc8484
 type HTTPPacketConn struct {
-	// client is the http.Client used to make requests. We use this instead
-	// of http.DefaultClient in order to support setting a timeout and a
-	// uTLS fingerprint.
-	client *http.Client
-
 	// urlString is the URL to which HTTP requests will be sent, for example
 	// "https://doh.example/dns-query".
 	urlString string
@@ -41,10 +184,34 @@ type HTTPPacketConn struct {
 	// is set when we get a 429 Too Many Requests HTTP response or other
 	// unexpected status code that causes us to need to slow down. It is set
 	// according to the Retry-After header if available, otherwise it is set
-	// to defaultRetryAfter in the future. notBeforeLock controls access to
-	// notBefore.
+	// to retryAfter in the future. notBeforeLock controls access to both.
 	notBefore     time.Time
+	retryAfter    time.Duration
 	notBeforeLock sync.RWMutex
+
+	limit *dohLimit
+
+	// conns are the connections to the resolver, and perConn is how many
+	// requests may be under way on each. freed gets a value when one ends.
+	conns     []*dohConn
+	perConn   int
+	http2     bool      // whether the resolver supports HTTP/2
+	busy      time.Time // when the first connection that works last had perConn requests
+	connsLock sync.Mutex
+	freed     chan struct{}
+
+	lastError atomic.Int64 // UnixNano of the last error that was logged
+
+	// newTransport returns a new transport for one of conns. It is nil if
+	// somebody else may use those that conns have. Otherwise their
+	// connections are closed when sendLoop and all requests have ended,
+	// which running counts.
+	newTransport func() http.RoundTripper
+	running      sync.WaitGroup
+
+	// oldConnTime is how long after its last request a connection is closed at
+	// the latest. net/http takes some time to notice that it is idle.
+	oldConnTime time.Duration
 
 	// QueuePacketConn is the direct receiver of ReadFrom and WriteTo calls.
 	// sendLoop, via send, removes messages from the outgoing queue that
@@ -53,49 +220,128 @@ type HTTPPacketConn struct {
 	*turbotunnel.QueuePacketConn
 }
 
-// NewHTTPPacketConn creates a new HTTPPacketConn configured to use the HTTP
-// server at urlString as a DNS over HTTP resolver. client is the http.Client
-// that will be used to make requests. urlString should include any necessary
-// path components; e.g., "/dns-query". numSenders is the number of concurrent
-// sender-receiver goroutines to run.
-func NewHTTPPacketConn(rt http.RoundTripper, urlString string, numSenders int, queueSize int, overflowMode turbotunnel.QueueOverflowMode) (*HTTPPacketConn, error) {
-	c := &HTTPPacketConn{
-		client: &http.Client{
-			Transport: rt,
-			Timeout:   1 * time.Minute,
-		},
-		urlString:       urlString,
-		QueuePacketConn: turbotunnel.NewQueuePacketConn(turbotunnel.DummyAddr{}, 0, queueSize, overflowMode),
-	}
-	for i := 0; i < numSenders; i++ {
-		go c.sendLoop()
-	}
-	return c, nil
+// dohConn is a connection to the resolver over HTTP/2. Over HTTP/1.1, the first
+// one stands for all connections.
+type dohConn struct {
+	// client is the http.Client used to make requests. We use this instead
+	// of http.DefaultClient in order to support setting a timeout and a
+	// uTLS fingerprint. It changes only when no request is under way.
+	client *http.Client
+
+	// These are protected by HTTPPacketConn.connsLock.
+	underWay int       // requests
+	answered time.Time // the last answer over HTTP/2, or zero after an error
+	last     time.Time // the last answer
+	broken   bool      // whether the last request, and all others since it was sent, got no answer
+	failed   time.Time // the last time that it could not be opened
 }
 
-// send sends a message in an HTTP request, and queues the body HTTP response to
-// be returned from a future call to ReadFrom.
-func (c *HTTPPacketConn) send(p []byte) error {
+// works returns whether requests are likely to get an answer.
+func (conn *dohConn) works(now time.Time) bool {
+	return now.Sub(conn.answered) < workingTime
+}
+
+// NewHTTPPacketConn creates a new HTTPPacketConn configured to use the HTTP
+// server at urlString as a DNS over HTTP resolver. rt is the http.RoundTripper
+// that will be used to make requests. urlString should include any necessary
+// path components; e.g., "/dns-query". numSenders is how many requests may be
+// under way at the same time.
+func NewHTTPPacketConn(rt http.RoundTripper, urlString string, numSenders int, queueSize int, overflowMode turbotunnel.QueueOverflowMode) (*HTTPPacketConn, error) {
+	return newHTTPPacketConn([]http.RoundTripper{rt}, &dohLimit{urlString: urlString}, 1, numSenders, queueSize, overflowMode), nil
+}
+
+// newHTTPPacketConn is like NewHTTPPacketConn, but uses up to numConns connections
+// over HTTP/2, with perConn requests at the same time on each. It distributes them
+// over rts.
+func newHTTPPacketConn(rts []http.RoundTripper, limit *dohLimit, numConns, perConn int, queueSize int, overflowMode turbotunnel.QueueOverflowMode) *HTTPPacketConn {
+	c := &HTTPPacketConn{
+		urlString:       limit.urlString,
+		limit:           limit,
+		perConn:         perConn,
+		freed:           make(chan struct{}, 1),
+		oldConnTime:     10 * time.Second,
+		QueuePacketConn: turbotunnel.NewQueuePacketConn(turbotunnel.DummyAddr{}, 0, queueSize, overflowMode),
+	}
+	for i := 0; i < numConns; i++ {
+		c.conns = append(c.conns, &dohConn{client: &http.Client{
+			Transport: rts[i%len(rts)],
+			Timeout:   1 * time.Minute,
+		}})
+	}
+	c.running.Add(1)
+	go c.sendLoop()
+	return c
+}
+
+// Close closes the queues. The connections are closed when the requests that are
+// under way have ended.
+func (c *HTTPPacketConn) Close() error {
+	err := c.QueuePacketConn.Close()
+	if c.newTransport != nil {
+		go func() {
+			c.running.Wait()
+			// A connection counts as idle only a moment after the end of
+			// a request that got no answer.
+			for _, wait := range []time.Duration{0, time.Second, c.oldConnTime} {
+				time.Sleep(wait)
+				for _, conn := range c.conns {
+					conn.client.CloseIdleConnections()
+				}
+			}
+		}()
+	}
+	return err
+}
+
+// send sends a message in an HTTP request on conn, and queues the body HTTP
+// response to be returned from a future call to ReadFrom. It returns the major
+// version of HTTP, or 0 without a response.
+func (c *HTTPPacketConn) send(conn *dohConn, p []byte) (int, error) {
 	req, err := http.NewRequest("POST", c.urlString, bytes.NewReader(p))
 	if err != nil {
-		return err
+		return 0, err
 	}
 	req.Header.Set("Accept", "application/dns-message")
 	req.Header.Set("Content-Type", "application/dns-message")
 	req.Header.Set("User-Agent", "") // Disable default "Go-http-client/1.1".
-	resp, err := c.client.Do(req)
+	start := time.Now()
+	resp, err := conn.client.Do(req)
 	if err != nil {
-		return err
+		if now := time.Now(); now.Sub(start) < quickAnswer {
+			// Some resolvers close the connection above a limit.
+			c.limit.answered(now, failure)
+		}
+		return 0, err
 	}
 	defer resp.Body.Close()
 
 	switch resp.StatusCode {
 	case http.StatusOK:
-		if ct := resp.Header.Get("Content-Type"); ct != "application/dns-message" {
-			return fmt.Errorf("unknown HTTP response Content-Type %+q", ct)
+		c.notBeforeLock.Lock()
+		if !start.Before(c.notBefore) {
+			c.retryAfter = 0
+		}
+		c.notBeforeLock.Unlock()
+		ct := resp.Header.Get("Content-Type")
+		if mt, _, _ := mime.ParseMediaType(ct); mt != "application/dns-message" {
+			return resp.ProtoMajor, fmt.Errorf("unknown HTTP response Content-Type %+q", ct)
 		}
 		body, err := io.ReadAll(io.LimitReader(resp.Body, 64000))
 		if err == nil {
+			if len(body) > 3 {
+				// Some resolvers have such an answer for requests above a limit.
+				now, result := time.Now(), goodAnswer
+				switch rcode := body[3] & 0xf; rcode {
+				case dns.RcodeNoError:
+				case dns.RcodeServerFailure:
+					if now.Sub(start) < quickAnswer {
+						result = failure
+					}
+				default: // the server has none of them for our queries
+					result = refusal
+				}
+				c.limit.answered(now, result)
+			}
 			c.QueuePacketConn.QueueIncoming(body, turbotunnel.DummyAddr{})
 		}
 		// Ignore err != nil; don't report an error if we at least
@@ -114,33 +360,135 @@ func (c *HTTPPacketConn) send(p []byte) error {
 				log.Warnf("cannot parse Retry-After value %+q", value)
 			}
 		}
+		if code := resp.StatusCode; (code == http.StatusBadGateway || code == http.StatusGatewayTimeout) &&
+			retryAfter.IsZero() && now.Sub(start) >= quickAnswer {
+			// The resolver has got no answer to our query. Any query
+			// can get lost, so that is no reason to slow down.
+			log.Debugf("got %+q", resp.Status)
+			return resp.ProtoMajor, nil
+		}
+		c.limit.refused(now)
+		c.notBeforeLock.Lock()
+		defer c.notBeforeLock.Unlock()
 		if retryAfter.IsZero() {
+			if start.Before(c.notBefore) {
+				// This request was already under way when the
+				// last pause began, so it does not count.
+				return resp.ProtoMajor, nil
+			}
 			// Supply a default.
-			retryAfter = now.Add(defaultRetryAfter)
+			c.retryAfter = min(max(minRetryAfter, 2*c.retryAfter), maxRetryAfter)
+			retryAfter = now.Add(c.retryAfter)
 		}
 		if retryAfter.Before(now) {
 			log.Warnf("got %+q, but Retry-After is %v in the past",
 				resp.Status, now.Sub(retryAfter))
+		} else if retryAfter.Before(c.notBefore) {
+			log.Warnf("got %+q, but Retry-After is %v earlier than already received Retry-After",
+				resp.Status, c.notBefore.Sub(retryAfter))
 		} else {
-			c.notBeforeLock.Lock()
-			if retryAfter.Before(c.notBefore) {
-				log.Warnf("got %+q, but Retry-After is %v earlier than already received Retry-After",
-					resp.Status, c.notBefore.Sub(retryAfter))
-			} else {
-				log.Warnf("got %+q; ceasing sending for %v",
-					resp.Status, retryAfter.Sub(now))
-				c.notBefore = retryAfter
-			}
-			c.notBeforeLock.Unlock()
+			log.Warnf("got %+q; ceasing sending for %v",
+				resp.Status, retryAfter.Sub(now))
+			c.notBefore = retryAfter
 		}
 	}
 
-	return nil
+	return resp.ProtoMajor, nil
+}
+
+// next returns the connection for the next request, which counts as under way from
+// then on, or nil if none is free: the one with the fewest requests, or the first
+// one after a refusal or if that has been enough for some time. If all working connections are busy, and the resolver
+// supports HTTP/2, it returns another one with opens set. While such a request is
+// under way, that connection gets no other, so that few messages have to wait for
+// new connections, or are lost if the resolver does not allow several.
+func (c *HTTPPacketConn) next() (next *dohConn, opens bool) {
+	now, refused := time.Now(), c.limit.rest() > 0
+	c.connsLock.Lock()
+	defer c.connsLock.Unlock()
+	works := false
+	for _, conn := range c.conns {
+		if !conn.works(now) {
+			continue
+		}
+		if !works && conn.underWay >= c.perConn {
+			c.busy = now
+		}
+		works = true
+		if conn.underWay < c.perConn && (next == nil || conn.underWay < next.underWay) {
+			next = conn
+		}
+		if refused || now.Sub(c.busy) >= workingTime {
+			break // one is enough, and the others can be closed
+		}
+	}
+	if first := c.conns[0]; !works && first.underWay < c.perConn {
+		next = first
+	}
+	if next == nil && c.http2 && !refused {
+		for _, conn := range c.conns {
+			if !conn.works(now) && conn.underWay == 0 && now.Sub(conn.failed) >= retryConnTime {
+				next, opens = conn, true
+				break
+			}
+		}
+	}
+	if next != nil {
+		if next.broken && next.underWay == 0 && c.newTransport != nil {
+			// The old connection may have died without a reset. Its
+			// transport would use it again, and can close it only a moment
+			// after the end of the last request.
+			old := next.client
+			next.client = &http.Client{Transport: c.newTransport(), Timeout: old.Timeout}
+			time.AfterFunc(c.oldConnTime, old.CloseIdleConnections)
+			next.broken = false
+		}
+		next.underWay++
+	}
+	return next, opens
+}
+
+// exchange sends a message on conn, and notes whether conn works.
+func (c *HTTPPacketConn) exchange(conn *dohConn, opens bool, p []byte) {
+	defer c.running.Done()
+	start := time.Now()
+	proto, err := c.send(conn, p)
+	if err != nil {
+		now, last := time.Now().UnixNano(), c.lastError.Load()
+		if now-last >= int64(errorLogInterval) && c.lastError.CompareAndSwap(last, now) {
+			log.Errorf("sendLoop: %v", err)
+		}
+	}
+
+	c.connsLock.Lock()
+	conn.underWay--
+	if proto > 0 {
+		conn.last = time.Now()
+	}
+	// A resolver may reset a single request; then the connection still works.
+	var reset http2.StreamError
+	conn.broken = proto == 0 && !errors.As(err, &reset) && conn.last.Before(start)
+	switch {
+	case proto >= 2:
+		conn.answered = time.Now()
+		c.http2 = true
+	case proto == 0:
+		conn.answered = time.Time{}
+		if opens {
+			conn.failed = time.Now()
+		}
+	}
+	c.connsLock.Unlock()
+	select {
+	case c.freed <- struct{}{}:
+	default:
+	}
 }
 
 // sendLoop loops over the contents of the outgoing queue and passes them to
-// send. It drops packets while c.notBefore is in the future.
+// exchange. It drops packets while c.notBefore is in the future.
 func (c *HTTPPacketConn) sendLoop() {
+	defer c.running.Done()
 	outgoing := c.QueuePacketConn.OutgoingQueue(turbotunnel.DummyAddr{})
 	closed := c.QueuePacketConn.Closed()
 	for {
@@ -150,19 +498,30 @@ func (c *HTTPPacketConn) sendLoop() {
 			return
 		case p = <-outgoing:
 		}
-		// Stop sending while we are rate-limiting ourselves (as a
-		// result of a Retry-After response header, for example).
-		c.notBeforeLock.RLock()
-		notBefore := c.notBefore
-		c.notBeforeLock.RUnlock()
-		if time.Until(notBefore) > 0 {
-			// Drop it.
-			continue
-		}
-
-		err := c.send(p)
-		if err != nil {
-			log.Errorf("sendLoop: %v", err)
+		for {
+			select {
+			case <-closed:
+				return
+			default:
+			}
+			// Stop sending while we are rate-limiting ourselves (as a
+			// result of a Retry-After response header, for example).
+			c.notBeforeLock.RLock()
+			notBefore := c.notBefore
+			c.notBeforeLock.RUnlock()
+			if time.Until(notBefore) > 0 {
+				break // drop it
+			}
+			if conn, opens := c.next(); conn != nil {
+				c.running.Add(1)
+				go c.exchange(conn, opens, p)
+				break
+			}
+			select {
+			case <-closed:
+			case <-c.freed:
+			case <-time.After(1 * time.Second): // next also depends on the time
+			}
 		}
 	}
 }

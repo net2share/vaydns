@@ -2,6 +2,7 @@ package client
 
 import (
 	"context"
+	"crypto/tls"
 	"crypto/x509"
 	"errors"
 	"io"
@@ -229,33 +230,43 @@ func TestDoHDialsInParallel(t *testing.T) {
 func TestDoHLimitsConnections(t *testing.T) {
 	setTLSHandshakeTimeout(t, time.Minute)
 	const good = 4 // connections that work
-	srv, ln := newSilentServer(t, false, func(n int) bool { return n > good },
-		func(w http.ResponseWriter, r *http.Request) { time.Sleep(time.Millisecond) })
-	rt := NewUTLSRoundTripper(&utls.Config{InsecureSkipVerify: true}, &utls.HelloFirefox_120)
-	var senders sync.WaitGroup
-	for i := 0; i < 8; i++ {
-		senders.Add(1)
-		go func() {
-			defer senders.Done()
-			for j := 0; j < 50; j++ {
-				req, err := http.NewRequest("GET", srv.URL, nil)
-				if err != nil {
-					t.Error(err)
-					return
-				}
-				resp, err := rt.RoundTrip(req)
-				if err != nil {
-					t.Error(err)
-					return
-				}
-				resp.Body.Close()
+	plain := newDoHTransport().(*http.Transport)
+	plain.TLSClientConfig = &tls.Config{InsecureSkipVerify: true}
+	plain.TLSHandshakeTimeout = time.Minute
+	for name, rt := range map[string]http.RoundTripper{
+		"crypto/tls": plain,
+		"uTLS":       NewUTLSRoundTripper(&utls.Config{InsecureSkipVerify: true}, &utls.HelloFirefox_120),
+	} {
+		t.Run(name, func(t *testing.T) {
+			srv, ln := newSilentServer(t, false, func(n int) bool { return n > good },
+				func(w http.ResponseWriter, r *http.Request) { time.Sleep(time.Millisecond) })
+			var senders sync.WaitGroup
+			for i := 0; i < requestsPerConn; i++ {
+				senders.Add(1)
+				go func() {
+					defer senders.Done()
+					for j := 0; j < 50; j++ {
+						req, err := http.NewRequest("GET", srv.URL, nil)
+						if err != nil {
+							t.Error(err)
+							return
+						}
+						resp, err := rt.RoundTrip(req)
+						if err != nil {
+							t.Error(err)
+							return
+						}
+						resp.Body.Close()
+					}
+				}()
 			}
-		}()
-	}
-	senders.Wait()
-	// On a slow computer net/http may close a good connection and replace it.
-	if n := ln.accepted(); n > 16+good {
-		t.Errorf("got %d connections, expected at most %d", n, 16+good)
+			senders.Wait()
+			// On a slow computer net/http may close a good connection
+			// and replace it.
+			if n := ln.accepted(); n > 16+good {
+				t.Errorf("got %d connections, expected at most %d", n, 16+good)
+			}
+		})
 	}
 }
 

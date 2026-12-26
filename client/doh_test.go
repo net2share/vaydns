@@ -1,0 +1,1209 @@
+package client
+
+import (
+	"bytes"
+	"crypto/tls"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"slices"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/net2share/vaydns/dns"
+	"github.com/net2share/vaydns/turbotunnel"
+	utls "github.com/refraction-networking/utls"
+	log "github.com/sirupsen/logrus"
+	"golang.org/x/net/http2"
+)
+
+// dohServer is a DoH resolver for tests. It counts connections and requests.
+type dohServer struct {
+	*httptest.Server
+	opened, closed           atomic.Int32
+	requests, underWay, most atomic.Int32 // most is the highest value of underWay
+	mostOnOne                atomic.Int32 // the same for a single connection
+
+	// Requests wait until so many have been under way at the same time.
+	expected atomic.Int32
+}
+
+// newDoHServer starts a dohServer. proto is "http", or "HTTP/1.1" or "HTTP/2"
+// for a server with TLS. With "not HTTP/2", the server offers HTTP/2, but the client
+// must not use it.
+func newDoHServer(t *testing.T, proto string, handler http.HandlerFunc) *dohServer {
+	s := new(dohServer)
+	var onOne sync.Map // *atomic.Int32 for the address of each client connection
+	s.Server = httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if (r.ProtoMajor == 2) != (proto == "HTTP/2") {
+			t.Errorf("got a request over %s, expected %s", r.Proto, proto)
+		}
+		n := s.underWay.Add(1)
+		defer s.underWay.Add(-1)
+		s.requests.Add(1)
+		for most := s.most.Load(); n > most && !s.most.CompareAndSwap(most, n); most = s.most.Load() {
+		}
+		v, _ := onOne.LoadOrStore(r.RemoteAddr, new(atomic.Int32))
+		n = v.(*atomic.Int32).Add(1)
+		defer v.(*atomic.Int32).Add(-1)
+		for most := s.mostOnOne.Load(); n > most && !s.mostOnOne.CompareAndSwap(most, n); most = s.mostOnOne.Load() {
+		}
+		for start := time.Now(); s.most.Load() < s.expected.Load(); time.Sleep(time.Millisecond) {
+			if time.Since(start) > 10*time.Second {
+				t.Errorf("only %d requests at the same time, expected %d", s.most.Load(), s.expected.Load())
+				s.expected.Store(0)
+			}
+		}
+		handler(w, r)
+	}))
+	s.Config.ConnState = func(_ net.Conn, state http.ConnState) {
+		switch state {
+		case http.StateNew:
+			s.opened.Add(1)
+		case http.StateClosed:
+			s.closed.Add(1)
+		}
+	}
+	if proto == "http" {
+		s.Start()
+	} else {
+		s.EnableHTTP2 = proto != "HTTP/1.1"
+		s.StartTLS()
+	}
+	t.Cleanup(s.Close)
+	return s
+}
+
+// connections are the ways to reach a DoH resolver.
+var connections = []struct {
+	proto       string
+	fingerprint *utls.ClientHelloID
+}{
+	{"http", nil},
+	{"HTTP/1.1", nil},
+	{"HTTP/2", nil},
+	{"http", &utls.HelloFirefox_120},
+	{"HTTP/1.1", &utls.HelloFirefox_120},
+	{"HTTP/2", &utls.HelloFirefox_120},
+}
+
+// dohTunnel returns a Tunnel that uses the resolver at url, without a session.
+func dohTunnel(t *testing.T, url string, fingerprint *utls.ClientHelloID) *Tunnel {
+	t.Helper()
+	resolver, err := NewResolver(ResolverTypeDOH, url)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resolver.UTLSClientHelloID = fingerprint
+	server, err := NewTunnelServer("t.example.com", strings.Repeat("01", 32))
+	if err != nil {
+		t.Fatal(err)
+	}
+	tunnel, err := NewTunnel(resolver, server)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return tunnel
+}
+
+// connect connects tunnel to its resolver, and accepts every certificate.
+func connect(t *testing.T, tunnel *Tunnel) *HTTPPacketConn {
+	t.Helper()
+	if err := tunnel.InitiateResolverConnection(); err != nil {
+		t.Fatal(err)
+	}
+	conn := tunnel.resolverConn.(*HTTPPacketConn)
+	acceptAll := func(rt http.RoundTripper) http.RoundTripper {
+		switch rt := rt.(type) {
+		case *http.Transport:
+			if rt.TLSClientConfig == nil {
+				rt.TLSClientConfig = new(tls.Config)
+			}
+			rt.TLSClientConfig.InsecureSkipVerify = true
+		case *utlsRoundTripper:
+			rt.config = &utls.Config{InsecureSkipVerify: true}
+		}
+		return rt
+	}
+	for _, c := range conn.conns {
+		acceptAll(c.client.Transport)
+	}
+	if newTransport := conn.newTransport; newTransport != nil {
+		conn.newTransport = func() http.RoundTripper { return acceptAll(newTransport()) }
+	}
+	return conn
+}
+
+// openAll sends messages until all connections work.
+func openAll(t *testing.T, conn *HTTPPacketConn) {
+	t.Helper()
+	exchange(t, conn, 1) // with several at first, net/http would open a connection for each
+	eventually(t, "not all connections are open", func() bool {
+		conn.connsLock.Lock()
+		defer conn.connsLock.Unlock()
+		for _, c := range conn.conns {
+			if !c.works(time.Now()) {
+				conn.connsLock.Unlock()
+				exchange(t, conn, 20)
+				conn.connsLock.Lock()
+				return false
+			}
+		}
+		return true
+	})
+}
+
+// exchange sends n messages at once and reads n answers.
+func exchange(t *testing.T, conn net.PacketConn, n int) {
+	t.Helper()
+	for i := 0; i < n; i++ {
+		if _, err := conn.WriteTo([]byte("query"), turbotunnel.DummyAddr{}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	done := make(chan error, 1)
+	go func() {
+		var buf [100]byte
+		for i := 0; i < n; i++ {
+			if _, _, err := conn.ReadFrom(buf[:]); err != nil {
+				done <- err
+				return
+			}
+		}
+		done <- nil
+	}()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(20 * time.Second):
+		t.Fatalf("no answer to some of %d messages", n)
+	}
+}
+
+func answer(w http.ResponseWriter) {
+	w.Header().Set("Content-Type", "application/dns-message")
+	w.Write([]byte{0, 0, 0x81, 0x80, 0, 0, 0, 0, 0, 0, 0, 0}) // NOERROR
+}
+
+// slowAnswer gives the client time to send other requests at the same time.
+func slowAnswer(w http.ResponseWriter, _ *http.Request) {
+	time.Sleep(20 * time.Millisecond)
+	answer(w)
+}
+
+// eventually waits until condition is true. what describes the opposite.
+func eventually(t *testing.T, what string, condition func() bool) {
+	t.Helper()
+	for start := time.Now(); !condition(); time.Sleep(time.Millisecond) {
+		if time.Since(start) > 20*time.Second {
+			t.Fatal(what)
+		}
+	}
+}
+
+// noneUnderWay waits until all requests have ended.
+func noneUnderWay(t *testing.T, conn *HTTPPacketConn) {
+	t.Helper()
+	eventually(t, "a request is still under way", func() bool {
+		conn.connsLock.Lock()
+		defer conn.connsLock.Unlock()
+		return !slices.ContainsFunc(conn.conns, func(c *dohConn) bool { return c.underWay > 0 })
+	})
+}
+
+// requestsEnd waits until sendLoop and all requests of conn have ended.
+func requestsEnd(t *testing.T, conn *HTTPPacketConn) {
+	t.Helper()
+	done := make(chan struct{})
+	go func() {
+		conn.running.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(20 * time.Second):
+		t.Fatal("some requests have not ended")
+	}
+}
+
+func TestDoHParallelRequests(t *testing.T) {
+	for _, test := range connections {
+		t.Run(fmt.Sprintf("%s, fingerprint %v", test.proto, test.fingerprint != nil), func(t *testing.T) {
+			srv := newDoHServer(t, test.proto, slowAnswer)
+			tunnel := dohTunnel(t, srv.URL, test.fingerprint)
+			defer tunnel.Close()
+			conn := connect(t, tunnel)
+			for i := 0; i < 10; i++ {
+				exchange(t, conn, 1)
+			}
+			if opened := srv.opened.Load(); opened != 1 {
+				t.Errorf("%d connections for one request at a time", opened)
+			}
+			expected := int32(8)
+			if test.proto == "HTTP/2" {
+				openAll(t, conn)
+				expected = 32
+			}
+			srv.expected.Store(expected)
+			exchange(t, conn, 100)
+			if most := srv.most.Load(); most > expected {
+				t.Errorf("%d requests at the same time, expected %d", most, expected)
+			}
+			if test.proto == "HTTP/2" {
+				if opened, most := srv.opened.Load(), srv.mostOnOne.Load(); opened != 4 || most != 8 {
+					t.Errorf("%d connections with %d requests at the same time, expected 4 with 8", opened, most)
+				}
+			}
+			tunnel.closeTransportLayers()
+			eventually(t, "a connection is still open", func() bool { return srv.closed.Load() == srv.opened.Load() })
+		})
+	}
+}
+
+// next must prefer the first connection when there is little to do, distribute many
+// requests, and use connections that may not work for one request at a time only.
+func TestDoHNext(t *testing.T) {
+	const none = -1
+	type state struct {
+		underWay         int
+		answered, failed time.Duration // how long ago, or 0 for never
+	}
+	good := func(underWay int) state { return state{underWay, time.Second, 0} }
+	old := state{0, workingTime + time.Second, 0}
+	for _, test := range []struct {
+		name    string
+		conns   [4]state
+		http1   bool
+		refused bool
+		next    int
+		opens   bool
+	}{
+		{"start", [4]state{}, true, false, 0, false},
+		{"HTTP/1.1", [4]state{{underWay: 7}}, true, false, 0, false},
+		{"HTTP/1.1, busy", [4]state{{underWay: 8}}, true, false, none, false},
+		{"one works", [4]state{good(7)}, false, false, 0, false},
+		{"one is busy", [4]state{good(8)}, false, false, 1, true},
+		{"another is being opened", [4]state{good(8), {underWay: 1}}, false, false, 2, true},
+		{"all are being opened", [4]state{good(8), {underWay: 1}, {underWay: 1}, {underWay: 1}}, false, false, none, false},
+		{"one could not be opened", [4]state{good(8), {0, 0, time.Second}}, false, false, 2, true},
+		{"one could not be opened long ago", [4]state{good(8), {0, 0, retryConnTime}}, false, false, 1, true},
+		{"idle", [4]state{good(0), good(0), good(0), good(0)}, false, false, 0, false},
+		{"not busy for some time", [4]state{good(7), good(0), good(0), good(0)}, false, false, 0, false},
+		{"not busy for some time, the first one was closed", [4]state{{}, good(7), good(0), good(0)}, false, false, 1, false},
+		{"busy again", [4]state{good(8), good(1), good(0), good(0)}, false, false, 2, false},
+		{"fewest requests", [4]state{good(3), good(3), good(2), good(2)}, false, false, 2, false},
+		{"all are busy", [4]state{good(8), good(8), good(8), good(8)}, false, false, none, false},
+		{"others not used for some time", [4]state{good(3), old, old, old}, false, false, 0, false},
+		{"others not used for some time, busy", [4]state{good(8), old, old, old}, false, false, 1, true},
+		{"the first one is dead", [4]state{{8, workingTime, 0}, good(5), good(4), good(8)}, false, false, 2, false},
+		{"the first one was closed", [4]state{{}, good(5), good(4), good(8)}, false, false, 2, false},
+		{"the first one was closed, busy", [4]state{{}, good(8), good(8), good(8)}, false, false, 0, true},
+		{"none used for some time", [4]state{old, old, old, old}, false, false, 0, false},
+		{"none works", [4]state{{underWay: 8}, old, old, old}, false, false, 1, true},
+		{"refused", [4]state{good(3), good(0), good(0), good(0)}, false, true, 0, false},
+		{"refused, busy", [4]state{good(8), good(0), old, old}, false, true, none, false},
+		{"refused, the first one was closed", [4]state{{}, good(1), good(0), good(0)}, false, true, 1, false},
+		{"refused, none works", [4]state{{underWay: 7}, old, old, old}, false, true, 0, false},
+		{"refused, none works, busy", [4]state{{underWay: 8}, old, old, old}, false, true, none, false},
+	} {
+		c := newHTTPPacketConn([]http.RoundTripper{nil}, new(dohLimit), 4, 8, 1, turbotunnel.QueueOverflowDrop)
+		c.http2 = !test.http1
+		if test.refused {
+			c.limit.refused(time.Now())
+		}
+		c.busy = time.Now().Add(-workingTime + time.Second)
+		if strings.HasPrefix(test.name, "not busy") || test.name == "busy again" {
+			c.busy = time.Now().Add(-workingTime)
+		}
+		for i, state := range test.conns {
+			c.conns[i].underWay = state.underWay
+			if state.answered != 0 {
+				c.conns[i].answered = time.Now().Add(-state.answered)
+			}
+			if state.failed != 0 {
+				c.conns[i].failed = time.Now().Add(-state.failed)
+			}
+		}
+		conn, opens := c.next()
+		if next := slices.Index(c.conns, conn); next != test.next || opens != test.opens {
+			t.Errorf("%s: connection %d, opens %v; expected %d, %v", test.name, next, opens, test.next, test.opens)
+		} else if conn != nil && conn.underWay != test.conns[next].underWay+1 {
+			t.Errorf("%s: the request is not counted", test.name)
+		}
+		c.Close()
+	}
+}
+
+// proxy forwards connections to a dohServer.
+type proxy struct {
+	net.Listener
+	conns  chan net.Conn // one value for each connection of the client
+	frozen atomic.Int32  // the number of the connection that gets no answers from now on, or 0
+}
+
+// newProxy starts a proxy that forwards the first connections, and leaves the others
+// without an answer.
+func newProxy(t *testing.T, srv *dohServer, forwarded int) *proxy {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := &proxy{Listener: ln, conns: make(chan net.Conn, 100)}
+	t.Cleanup(func() {
+		ln.Close()
+		for len(p.conns) > 0 {
+			(<-p.conns).Close()
+		}
+	})
+	go func() {
+		for n := int32(1); ; n++ {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			p.conns <- conn
+			if int(n) > forwarded {
+				continue
+			}
+			to, err := net.Dial("tcp", srv.Listener.Addr().String())
+			if err != nil {
+				t.Error(err)
+				return
+			}
+			go func() {
+				io.Copy(to, conn)
+				to.Close()
+			}()
+			go func() {
+				buf := make([]byte, 10000)
+				for {
+					k, err := to.Read(buf)
+					if err != nil {
+						conn.Close()
+						return
+					}
+					if p.frozen.Load() != n {
+						conn.Write(buf[:k])
+					}
+				}
+			}()
+		}
+	}()
+	return p
+}
+
+// Some resolvers may not allow several connections. Then the client must not lose
+// more than one message for each of them, and not try them again at once.
+func TestDoHSingleConnection(t *testing.T) {
+	for _, fingerprint := range []*utls.ClientHelloID{nil, &utls.HelloFirefox_120} {
+		srv := newDoHServer(t, "HTTP/2", slowAnswer)
+		p := newProxy(t, srv, 1)
+		tunnel := dohTunnel(t, "https://"+p.Addr().String(), fingerprint)
+		conn := connect(t, tunnel)
+		for _, c := range conn.conns[1:] {
+			c.client.Timeout = 500 * time.Millisecond
+		}
+		exchange(t, conn, 1)
+		for i := 0; i < 100; i++ {
+			conn.WriteTo([]byte("query"), turbotunnel.DummyAddr{})
+		}
+		eventually(t, "more than 3 messages were lost", func() bool { return srv.requests.Load() >= 98 })
+		noneUnderWay(t, conn)
+		exchange(t, conn, 97) // the answers to the first ones
+		exchange(t, conn, 100)
+		if n := len(p.conns); n != 4 {
+			t.Errorf("%d connections", n)
+		}
+		tunnel.Close()
+	}
+}
+
+// When a connection dies without a reset, the client must not lose more messages
+// than were under way on it, replace it, and close it later.
+func TestDoHDeadConnection(t *testing.T) {
+	for _, fingerprint := range []*utls.ClientHelloID{nil, &utls.HelloFirefox_120} {
+		for _, dead := range []int32{1, 3} {
+			t.Run(fmt.Sprintf("connection %d, fingerprint %v", dead, fingerprint != nil), func(t *testing.T) {
+				t.Parallel()
+				srv := newDoHServer(t, "HTTP/2", slowAnswer)
+				p := newProxy(t, srv, 100)
+				tunnel := dohTunnel(t, "https://"+p.Addr().String(), fingerprint)
+				conn := connect(t, tunnel)
+				conn.oldConnTime = 2 * time.Second // nothing is replaced yet
+				for _, c := range conn.conns {
+					c.client.Timeout = 2 * time.Second
+				}
+				openAll(t, conn)
+				p.frozen.Store(dead)
+				for i := 0; i < 100; i++ {
+					conn.WriteTo([]byte("query"), turbotunnel.DummyAddr{})
+				}
+				var buf [100]byte
+				for i := 0; i < 92; i++ {
+					conn.ReadFrom(buf[:]) // blocks if more are lost
+				}
+				eventually(t, "the connection is not replaced", func() bool {
+					for i := 0; i < 40; i++ {
+						conn.WriteTo([]byte("query"), turbotunnel.DummyAddr{})
+					}
+					time.Sleep(50 * time.Millisecond)
+					conn.connsLock.Lock()
+					defer conn.connsLock.Unlock()
+					return srv.opened.Load() == 5 && conn.conns[dead-1].works(time.Now()) && !conn.conns[dead-1].broken
+				})
+				eventually(t, "the old connection is still open", func() bool { return srv.closed.Load() == 1 })
+				if timeout := conn.conns[dead-1].client.Timeout; timeout != 2*time.Second {
+					t.Errorf("the time limit for requests is %v now", timeout)
+				}
+				tunnel.Close()
+				eventually(t, "a connection is still open", func() bool { return srv.closed.Load() == 5 })
+			})
+		}
+	}
+}
+
+// A connection stays when the resolver resets or ignores a single request, but goes on
+// with others.
+func TestDoHSingleRequestFails(t *testing.T) {
+	for _, fingerprint := range []*utls.ClientHelloID{nil, &utls.HelloFirefox_120} {
+		var failed atomic.Int32
+		srv := newDoHServer(t, "HTTP/2", func(w http.ResponseWriter, r *http.Request) {
+			switch body, _ := io.ReadAll(r.Body); string(body) {
+			case "reset":
+				failed.Add(1)
+				panic(http.ErrAbortHandler)
+			case "ignored":
+				defer failed.Add(1)
+				<-r.Context().Done()
+			default:
+				answer(w)
+			}
+		})
+		tunnel := dohTunnel(t, srv.URL, fingerprint)
+		conn := connect(t, tunnel)
+		conn.conns[0].client.Timeout = 500 * time.Millisecond
+		exchange(t, conn, 1)
+		for i := range int32(10) {
+			kind := []string{"reset", "ignored"}[i%2]
+			conn.WriteTo([]byte(kind), turbotunnel.DummyAddr{})
+			eventually(t, "the request has not failed", func() bool {
+				if kind == "ignored" {
+					exchange(t, conn, 1)
+				}
+				return failed.Load() == i+1
+			})
+			noneUnderWay(t, conn)
+			exchange(t, conn, 1)
+		}
+		if n := srv.opened.Load(); n != 1 {
+			t.Errorf("fingerprint %v: %d connections", fingerprint != nil, n)
+		}
+		tunnel.Close()
+	}
+}
+
+// The first connection is replaced as well when no other works.
+func TestDoHAllConnectionsDead(t *testing.T) {
+	t.Parallel()
+	srv := newDoHServer(t, "HTTP/2", slowAnswer)
+	p := newProxy(t, srv, 100)
+	tunnel := dohTunnel(t, "https://"+p.Addr().String(), nil)
+	conn := connect(t, tunnel)
+	defer tunnel.Close()
+	for _, c := range conn.conns {
+		c.client.Timeout = time.Second
+	}
+	exchange(t, conn, 1)
+	p.frozen.Store(1)
+	conn.WriteTo([]byte("lost"), turbotunnel.DummyAddr{})
+	eventually(t, "the only connection is not replaced", func() bool {
+		conn.WriteTo([]byte("query"), turbotunnel.DummyAddr{})
+		time.Sleep(50 * time.Millisecond)
+		conn.connsLock.Lock()
+		defer conn.connsLock.Unlock()
+		return srv.opened.Load() >= 2 && conn.conns[0].works(time.Now())
+	})
+}
+
+// Close closes the connections also if the last requests get no answer.
+func TestDoHCloseDeadConnection(t *testing.T) {
+	t.Parallel()
+	for _, fingerprint := range []*utls.ClientHelloID{nil, &utls.HelloFirefox_120} {
+		srv := newDoHServer(t, "HTTP/2", slowAnswer)
+		p := newProxy(t, srv, 100)
+		tunnel := dohTunnel(t, "https://"+p.Addr().String(), fingerprint)
+		conn := connect(t, tunnel)
+		conn.conns[0].client.Timeout = 500 * time.Millisecond
+		exchange(t, conn, 1)
+		p.frozen.Store(1)
+		for range 5 {
+			conn.WriteTo([]byte("lost"), turbotunnel.DummyAddr{})
+		}
+		eventually(t, "the requests are not sent", func() bool { return srv.requests.Load() == 6 })
+		tunnel.Close()
+		eventually(t, "the connection is still open", func() bool { return srv.closed.Load() == 1 })
+	}
+}
+
+// An idle client uses only one connection, so that the others can be closed.
+func TestDoHIdle(t *testing.T) {
+	srv := newDoHServer(t, "HTTP/2", slowAnswer)
+	tunnel := dohTunnel(t, srv.URL, nil)
+	conn := connect(t, tunnel)
+	defer tunnel.Close()
+	openAll(t, conn)
+	idle := func(since time.Duration) (n int) {
+		noneUnderWay(t, conn)
+		conn.connsLock.Lock()
+		conn.busy = time.Now().Add(-since)
+		conn.connsLock.Unlock()
+		start := time.Now()
+		for range 5 {
+			exchange(t, conn, requestsPerConn-1)
+			noneUnderWay(t, conn)
+		}
+		conn.connsLock.Lock()
+		defer conn.connsLock.Unlock()
+		for _, c := range conn.conns {
+			if c.answered.After(start) {
+				n++
+			}
+		}
+		return n
+	}
+	if n := idle(workingTime); n != 1 {
+		t.Errorf("an idle client uses %d connections", n)
+	}
+	if n := idle(0); n != numDoHConns {
+		t.Errorf("a busy client uses %d connections", n)
+	}
+}
+
+// All connections must have the same fingerprint, also if it is a randomized one.
+func TestDoHSameFingerprint(t *testing.T) {
+	for i := 0; i < 10; i++ {
+		srv := newDoHServer(t, "HTTP/2", slowAnswer)
+		var lock sync.Mutex
+		hellos := make(map[string]int)
+		srv.TLS.GetConfigForClient = func(hello *tls.ClientHelloInfo) (*tls.Config, error) {
+			lock.Lock()
+			defer lock.Unlock()
+			hellos[fmt.Sprint(hello.CipherSuites, hello.SupportedCurves, hello.SignatureSchemes, hello.SupportedVersions)]++
+			return nil, nil
+		}
+		tunnel := dohTunnel(t, srv.URL, &utls.HelloRandomizedALPN)
+		openAll(t, connect(t, tunnel))
+		tunnel.Close()
+		lock.Lock()
+		if len(hellos) != 1 {
+			t.Errorf("%d different fingerprints", len(hellos))
+		}
+		lock.Unlock()
+	}
+}
+
+// After a reconnect the client must not use the old connection again, because it
+// may have died without a reset. The old one is closed, if necessary after the end
+// of its last request.
+func TestDoHNewConnectionAfterReconnect(t *testing.T) {
+	for _, test := range connections {
+		t.Run(fmt.Sprintf("%s, fingerprint %v", test.proto, test.fingerprint != nil), func(t *testing.T) {
+			release := make(chan struct{})
+			srv := newDoHServer(t, test.proto, func(w http.ResponseWriter, r *http.Request) {
+				if body, _ := io.ReadAll(r.Body); string(body) == "slow" {
+					<-release
+				}
+				answer(w)
+			})
+			tunnel := dohTunnel(t, srv.URL, test.fingerprint)
+			for i := int32(1); i <= 4; i++ {
+				conn := connect(t, tunnel)
+				exchange(t, conn, 1)
+				if n := srv.opened.Load(); n != i {
+					t.Errorf("%d connections after %d times connecting", n, i)
+				}
+				slow := i%2 == 0
+				if slow {
+					conn.WriteTo([]byte("slow"), turbotunnel.DummyAddr{})
+					eventually(t, "no request is under way", func() bool { return srv.underWay.Load() == 1 })
+				}
+				tunnel.closeTransportLayers()
+				if slow {
+					time.Sleep(20 * time.Millisecond)
+					release <- struct{}{}
+				}
+				eventually(t, "an old connection is still open", func() bool { return srv.closed.Load() == i })
+			}
+		})
+	}
+}
+
+// After Close, no more messages may be sent, and sendLoop must end.
+func TestDoHClose(t *testing.T) {
+	release := make(chan struct{})
+	srv := newDoHServer(t, "http", func(w http.ResponseWriter, _ *http.Request) {
+		<-release
+		answer(w)
+	})
+	conn := connect(t, dohTunnel(t, srv.URL, nil))
+	for i := 0; i < 100; i++ {
+		conn.WriteTo([]byte("query"), turbotunnel.DummyAddr{})
+	}
+	eventually(t, "fewer than 8 requests under way", func() bool { return srv.underWay.Load() == 8 })
+	conn.Close()
+	close(release)
+	requestsEnd(t, conn)
+	if n := srv.requests.Load(); n != 8 {
+		t.Errorf("%d requests, but only 8 were under way at the time of Close", n)
+	}
+
+	srv = newDoHServer(t, "HTTP/2", slowAnswer)
+	tunnel := dohTunnel(t, srv.URL, nil)
+	conn = connect(t, tunnel)
+	openAll(t, conn)
+	conn.Close()
+	requestsEnd(t, conn)
+}
+
+func TestDoHTransportLimits(t *testing.T) {
+	// A program may have replaced http.DefaultTransport by one without a time
+	// limit for idle connections.
+	defer func(old http.RoundTripper) { http.DefaultTransport = old }(http.DefaultTransport)
+	for own, expected := range map[int]int{0: 16, 5: 5, 50: 50} {
+		http.DefaultTransport = &http.Transport{MaxConnsPerHost: own}
+		tr := newDoHTransport().(*http.Transport)
+		if tr == http.DefaultTransport {
+			t.Error("http.DefaultTransport is not copied")
+		}
+		if tr.IdleConnTimeout == 0 {
+			t.Error("no time limit for idle connections")
+		}
+		if tr.MaxConnsPerHost != expected {
+			t.Errorf("at most %d connections, expected %d", tr.MaxConnsPerHost, expected)
+		}
+	}
+
+	srv := newDoHServer(t, "HTTP/2", slowAnswer)
+	for _, tr := range []*http.Transport{{}, {MaxIdleConnsPerHost: 100}, {ForceAttemptHTTP2: true}} {
+		http.DefaultTransport = tr
+		conn := connect(t, dohTunnel(t, srv.URL, nil))
+		exchange(t, conn, 1)
+		conn.Close()
+	}
+	other := newDoHServer(t, "not HTTP/2", slowAnswer)
+	for _, tr := range []*http.Transport{
+		{TLSNextProto: map[string]func(string, *tls.Conn) http.RoundTripper{}},
+		{TLSClientConfig: new(tls.Config)},
+	} {
+		http.DefaultTransport = tr
+		conn := connect(t, dohTunnel(t, other.URL, nil))
+		exchange(t, conn, 1)
+		conn.Close()
+	}
+
+	conn := connect(t, dohTunnel(t, srv.URL, &utls.HelloFirefox_120))
+	defer conn.Close()
+	exchange(t, conn, 1)
+	if tr := conn.conns[0].client.Transport.(*utlsRoundTripper).inner.(*http2.Transport); tr.IdleConnTimeout == 0 {
+		t.Error("no time limit for idle HTTP/2 connections")
+	}
+}
+
+// roundTripper counts requests and calls of CloseIdleConnections.
+type roundTripper struct {
+	http.RoundTripper
+	requests, closed atomic.Int32
+}
+
+func (rt *roundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
+	rt.requests.Add(1)
+	return rt.RoundTripper.RoundTrip(req)
+}
+
+func (rt *roundTripper) CloseIdleConnections() { rt.closed.Add(1) }
+
+// The client uses a transport that the program provides, but never closes its
+// connections, because the program may use them elsewhere.
+func TestDoHTransportOfProgram(t *testing.T) {
+	defer func(old http.RoundTripper) { http.DefaultTransport = old }(http.DefaultTransport)
+	srv := newDoHServer(t, "http", func(w http.ResponseWriter, r *http.Request) { answer(w) })
+	for _, which := range []string{"Resolver.RoundTripper", "http.DefaultTransport"} {
+		rt := &roundTripper{RoundTripper: &http.Transport{}}
+		tunnel := dohTunnel(t, srv.URL, nil)
+		if which == "http.DefaultTransport" {
+			http.DefaultTransport = rt
+		} else {
+			tunnel.Resolver.RoundTripper = rt
+		}
+		conn := connect(t, tunnel)
+		exchange(t, conn, 1)
+		tunnel.Close()
+		requestsEnd(t, conn)
+		time.Sleep(50 * time.Millisecond) // CloseIdleConnections would be called in the background
+		if n := rt.requests.Load(); n != 1 {
+			t.Errorf("%s: %d requests, expected 1", which, n)
+		}
+		if rt.closed.Load() != 0 {
+			t.Errorf("%s: its connections were closed", which)
+		}
+	}
+}
+
+// All requests use the transport that the program provides, also over HTTP/2.
+func TestDoHTransportOfProgramHTTP2(t *testing.T) {
+	srv := newDoHServer(t, "HTTP/2", slowAnswer)
+	tunnel := dohTunnel(t, srv.URL, nil)
+	tunnel.Resolver.RoundTripper = &http.Transport{ForceAttemptHTTP2: true, TLSClientConfig: &tls.Config{InsecureSkipVerify: true}}
+	conn := connect(t, tunnel)
+	defer tunnel.Close()
+	conn.conns[1].broken = true // must not lead to another transport
+	openAll(t, conn)
+	srv.expected.Store(32)
+	exchange(t, conn, 100)
+	if opened, most := srv.opened.Load(), srv.most.Load(); opened != 1 || most != 32 {
+		t.Errorf("%d connections and %d requests at the same time, expected 1 and 32", opened, most)
+	}
+}
+
+// When the time with fewer requests is over, the client must send more at once, even
+// if no request ends.
+func TestDoHMoreRequestsLater(t *testing.T) {
+	release := make(chan struct{})
+	srv := newDoHServer(t, "HTTP/2", func(w http.ResponseWriter, r *http.Request) {
+		if body, _ := io.ReadAll(r.Body); string(body) == "slow" {
+			<-release
+		}
+		answer(w)
+	})
+	defer close(release)
+	tunnel := dohTunnel(t, srv.URL, nil)
+	conn := connect(t, tunnel)
+	defer tunnel.Close()
+	exchange(t, conn, 1)
+	conn.limit.lock.Lock()
+	conn.limit.failures.until = time.Now().Add(time.Second)
+	conn.limit.lock.Unlock()
+	for range requestsPerConn + 1 {
+		conn.WriteTo([]byte("slow"), turbotunnel.DummyAddr{})
+	}
+	eventually(t, "the last request is not sent", func() bool { return srv.requests.Load() == requestsPerConn+2 })
+	if most := srv.mostOnOne.Load(); most != requestsPerConn {
+		t.Errorf("%d requests on a connection", most)
+	}
+}
+
+// Some resolvers refuse requests above a limit. Then the client must go on with
+// fewer requests at a time, also after a reconnect, so that it is not refused
+// again and again. After some time it tries more again.
+func TestDoHFewerRequestsAfterRefusal(t *testing.T) {
+	var srv *dohServer
+	var limit, refused, paused atomic.Int32
+	srv = newDoHServer(t, "HTTP/2", func(w http.ResponseWriter, r *http.Request) {
+		if body, _ := io.ReadAll(r.Body); string(body) == "paused" {
+			paused.Add(1)
+		}
+		if srv.underWay.Load() > limit.Load() {
+			refused.Add(1)
+			w.WriteHeader(http.StatusTooManyRequests)
+			return
+		}
+		slowAnswer(w, r)
+	})
+	tunnel := dohTunnel(t, srv.URL, nil)
+	defer func() { tunnel.Close() }()
+	var conn *HTTPPacketConn
+	reconnect := func() {
+		t.Helper()
+		tunnel.closeTransportLayers()
+		conn = connect(t, tunnel)
+		exchange(t, conn, 1)
+	}
+	send100 := func(message string) {
+		t.Helper()
+		for i := 0; i < 100; i++ {
+			conn.WriteTo([]byte(message), turbotunnel.DummyAddr{})
+		}
+		eventually(t, "some messages stay in the queue", func() bool {
+			return len(conn.OutgoingQueue(turbotunnel.DummyAddr{})) == 0 && srv.underWay.Load() == 0
+		})
+	}
+	// check sends 100 messages at once and checks how many requests are under
+	// way at the same time.
+	check := func(when string, expected int32) {
+		t.Helper()
+		if expected == 32 {
+			openAll(t, conn)
+		}
+		srv.most.Store(0)
+		srv.expected.Store(expected)
+		defer srv.expected.Store(0)
+		before := srv.requests.Load()
+		send100("query")
+		eventually(t, when+": some messages were not sent", func() bool {
+			return srv.requests.Load() == before+100 && srv.underWay.Load() == 0
+		})
+		if most := srv.most.Load(); most != expected || refused.Load() != 0 {
+			t.Errorf("%s: %d requests at the same time, expected %d; %d refused", when, most, expected, refused.Load())
+		}
+	}
+	pause := func() time.Duration {
+		conn.notBeforeLock.RLock()
+		defer conn.notBeforeLock.RUnlock()
+		return time.Until(conn.notBefore)
+	}
+
+	limit.Store(100)
+	reconnect()
+	check("at first", 32)
+
+	limit.Store(10)
+	send100("query")
+	eventually(t, "no pause", func() bool { return pause() > 0 })
+	send100("paused")
+	if n := paused.Load(); n != 0 && pause() > 0 {
+		t.Errorf("%d requests during the pause", n)
+	}
+	eventually(t, "the pause does not end", func() bool { return pause() <= 0 })
+	refused.Store(0)
+	check("after a refusal", 8)
+	reconnect()
+	check("after a reconnect", 8)
+
+	// setRest changes how long only few senders work from now on.
+	setRest := func(rest time.Duration) {
+		tunnel.dohLimit.lock.Lock()
+		defer tunnel.dohLimit.lock.Unlock()
+		tunnel.dohLimit.refusals.until = time.Now().Add(rest)
+	}
+	limit.Store(100)
+	reconnect()
+	check("after another reconnect", 8)
+	setRest(0)
+	reconnect()
+	check("later", 32)
+
+	setRest(time.Minute)
+	tunnel.Resolver.ResolverAddr = srv.URL + "/other"
+	reconnect()
+	check("with another resolver", 32)
+}
+
+func TestDoHLimit(t *testing.T) {
+	var limit dohLimit
+	start := time.Now()
+	const (
+		httpError = 0
+		refused   = -10 // that many REFUSED answers
+	)
+	for _, test := range []struct {
+		after  time.Duration
+		failed int // how many requests fail then, or httpError or refused
+		good   int // how many get a good answer after that
+		until  time.Duration
+	}{
+		{0, 9, 0, 0},
+		{0, 1, 0, 2 * time.Second},
+		{time.Second, 9, 0, 2 * time.Second},
+		{time.Second, 1, 0, 3 * time.Second}, // no new attempt
+		{4 * time.Second, 10, 0, 8 * time.Second},
+		{9 * time.Second, 10, 0, 17 * time.Second},
+		{30 * time.Second, 9, 90, 17 * time.Second},
+		{30 * time.Second, 9, 0, 17 * time.Second},
+		{30 * time.Second, 1, 0, 32 * time.Second}, // more than 8 seconds without failures
+		{40 * time.Second, httpError, 0, 10*time.Minute + 40*time.Second},
+		{5 * time.Minute, 9, 0, 10*time.Minute + 40*time.Second},
+		{6 * time.Minute, 1, 0, 16 * time.Minute}, // the resolver may block us
+		{17 * time.Minute, 10, 0, 17*time.Minute + 2*time.Second},
+		{20 * time.Minute, httpError, 0, 40 * time.Minute},
+		{69 * time.Minute, httpError, 0, 79 * time.Minute}, // more than 20 minutes without a refusal
+		{90 * time.Minute, refused, 0, 100 * time.Minute},
+	} {
+		now := start.Add(test.after)
+		if test.failed == httpError {
+			limit.refused(now)
+		}
+		for i := 0; i < test.failed; i++ {
+			limit.answered(now, failure)
+		}
+		for i := 0; i > test.failed; i-- {
+			limit.answered(now, refusal)
+		}
+		for i := 0; i < test.good; i++ {
+			limit.answered(now, goodAnswer)
+		}
+		if until := max(0, limit.refusals.until.Sub(start), limit.failures.until.Sub(start)); until != test.until {
+			t.Errorf("few requests until %v after %d failures at %v, expected %v", until, test.failed, test.after, test.until)
+		}
+	}
+	if rest := limit.rest(); rest < 90*time.Minute || rest > 100*time.Minute {
+		t.Errorf("few requests for %v", rest)
+	}
+
+	limit = dohLimit{}
+	for i := 0; i < 10000; i++ {
+		result := goodAnswer
+		if i%12 == 0 {
+			result = refusal
+		}
+		limit.answered(start, result)
+	}
+	if !limit.refusals.until.IsZero() {
+		t.Error("few requests although only one of twelve failed")
+	}
+	for i := 0; i < 10; i++ {
+		limit.answered(start, failure)
+	}
+	if limit.failures.until.IsZero() {
+		t.Error("many requests although all fail now")
+	}
+}
+
+// Every unexpected answer means that the resolver refuses requests, except when it
+// had to wait for an answer to our query in vain. Resolvers that refuse many requests
+// in another way get fewer requests for a short time only.
+func TestDoHRefusals(t *testing.T) {
+	const closed = 0       // close the connection without an answer
+	const noMessage = 0xff // the body is too short
+	const short, long = afterFailure, afterRefusal
+	for _, test := range []struct {
+		status     int
+		rcode      byte
+		slow       bool
+		retryAfter string
+		rest       time.Duration
+	}{
+		{http.StatusOK, dns.RcodeNoError, false, "", 0},
+		{http.StatusOK, dns.RcodeNameError, false, "", afterRefusal},
+		{http.StatusOK, dns.RcodeNotImplemented, false, "", afterRefusal},
+		{http.StatusOK, dns.RcodeRefused, false, "", long},
+		{http.StatusOK, dns.RcodeRefused, true, "", long},
+		{http.StatusOK, dns.RcodeServerFailure, false, "", short},
+		{http.StatusOK, dns.RcodeServerFailure, true, "", 0},
+		{http.StatusOK, noMessage, false, "", 0},
+		{closed, 0, false, "", short},
+		{closed, 0, true, "", 0},
+		{http.StatusForbidden, 0, false, "", long},
+		{http.StatusTooManyRequests, 0, false, "", long},
+		{http.StatusInternalServerError, 0, false, "", long},
+		{http.StatusBadGateway, 0, false, "", long},
+		{http.StatusServiceUnavailable, 0, false, "", long},
+		{http.StatusGatewayTimeout, 0, false, "", long},
+		{http.StatusTooManyRequests, 0, true, "", long},
+		{http.StatusBadGateway, 0, true, "", 0},
+		{http.StatusBadGateway, 0, true, "10", long},
+		{http.StatusServiceUnavailable, 0, true, "", long},
+		{http.StatusGatewayTimeout, 0, true, "", 0},
+	} {
+		t.Run(fmt.Sprintf("%d, RCODE %d, slow %v, Retry-After %q", test.status, test.rcode, test.slow, test.retryAfter), func(t *testing.T) {
+			t.Parallel()
+			srv := newDoHServer(t, "http", func(w http.ResponseWriter, _ *http.Request) {
+				if test.slow {
+					time.Sleep(quickAnswer + 100*time.Millisecond)
+				}
+				switch test.status {
+				case closed:
+					panic(http.ErrAbortHandler)
+				case http.StatusOK:
+					w.Header().Set("Content-Type", "application/dns-message")
+					body := []byte{0, 0, 0x81, 0x80 | test.rcode, 0, 0, 0, 0, 0, 0, 0, 0}
+					if test.rcode == noMessage {
+						body = body[:3]
+					}
+					w.Write(body)
+					return
+				}
+				if test.retryAfter != "" {
+					w.Header().Set("Retry-After", test.retryAfter)
+				}
+				w.WriteHeader(test.status)
+			})
+			// Not http.DefaultTransport, because the end of any test
+			// server closes its connections.
+			conn, err := NewHTTPPacketConn(&http.Transport{}, srv.URL, 1, 100, turbotunnel.QueueOverflowDrop)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer conn.Close()
+			requests := 1
+			if test.status == http.StatusOK || test.status == closed {
+				requests = manyFailures / 10
+			}
+			var senders sync.WaitGroup
+			for i := 0; i < requests; i++ {
+				senders.Add(1)
+				go func() {
+					defer senders.Done()
+					if _, err := conn.send(conn.conns[0], []byte("query")); (err != nil) != (test.status == closed) {
+						t.Error(err)
+					}
+				}()
+			}
+			senders.Wait()
+			if rest := conn.limit.rest(); rest > test.rest || rest < test.rest-time.Second && test.rest > 0 {
+				t.Errorf("fewer requests for %v after this answer, expected %v", rest, test.rest)
+			}
+			if pause := !conn.notBefore.IsZero(); pause != (test.rest == long && test.status != http.StatusOK) {
+				t.Errorf("pause after this answer: %v", pause)
+			}
+		})
+	}
+}
+
+// All senders that a program asks for work at any time.
+func TestNewHTTPPacketConnSenders(t *testing.T) {
+	srv := newDoHServer(t, "http", slowAnswer)
+	conn, err := NewHTTPPacketConn(http.DefaultTransport, srv.URL, 20, 100, turbotunnel.QueueOverflowDrop)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	conn.limit.refused(time.Now())
+	srv.expected.Store(20)
+	exchange(t, conn, 100)
+}
+
+// errorLog counts the errors of requests that are logged.
+type errorLog struct{ lines atomic.Int32 }
+
+func (l *errorLog) Write(p []byte) (int, error) {
+	if bytes.Contains(p, []byte("sendLoop:")) {
+		l.lines.Add(1)
+	}
+	return len(p), nil
+}
+
+func TestDoHLogsFewErrors(t *testing.T) {
+	srv := newDoHServer(t, "http", func(http.ResponseWriter, *http.Request) {
+		panic(http.ErrAbortHandler) // closes the connection
+	})
+	var errors errorLog
+	log.SetOutput(&errors)
+	defer log.SetOutput(os.Stderr)
+	conn := connect(t, dohTunnel(t, srv.URL, nil))
+	for i := 0; i < 100; i++ {
+		conn.WriteTo([]byte("query"), turbotunnel.DummyAddr{})
+	}
+	eventually(t, "some messages were not sent", func() bool { return srv.requests.Load() >= 100 })
+	conn.Close()
+	requestsEnd(t, conn)
+	if n := errors.lines.Load(); n != 1 {
+		t.Errorf("%d errors logged, expected 1", n)
+	}
+}
+
+func TestDoHPauseAfterError(t *testing.T) {
+	const (
+		none    = iota // no pause before this request
+		running        // the request was sent before a pause that is running
+		ended          // the request was sent before a pause that has ended
+	)
+	var conn *HTTPPacketConn
+	var status, pause int
+	var header http.Header
+	srv := newDoHServer(t, "http", func(w http.ResponseWriter, r *http.Request) {
+		if pause == ended {
+			conn.notBeforeLock.Lock()
+			conn.notBefore = time.Now()
+			conn.notBeforeLock.Unlock()
+		}
+		for k, v := range header {
+			w.Header()[k] = v
+		}
+		if status != http.StatusOK {
+			w.WriteHeader(status)
+			return
+		}
+		answer(w)
+	})
+	// Nothing is in the queue, so only this test sends.
+	var err error
+	conn, err = NewHTTPPacketConn(http.DefaultTransport, srv.URL, 1, 100, turbotunnel.QueueOverflowDrop)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+
+	const same = -1 // no new pause
+	for i, step := range []struct {
+		status     int
+		retryAfter string
+		pause      int
+		expected   time.Duration
+	}{
+		{200, "", none, same},
+		{429, "", none, 1 * time.Second},
+		{429, "", running, same},
+		{503, "", running, same},
+		{429, "", none, 2 * time.Second},
+		{200, "", running, same},
+		{502, "", none, 4 * time.Second},
+		{504, "", ended, same},
+		{200, "", ended, same},
+		{429, "", none, 8 * time.Second},
+		{429, "", none, 10 * time.Second},
+		{429, "", none, 10 * time.Second},
+		{200, "", none, same},
+		{429, "", none, 1 * time.Second},
+		{429, "30", running, 30 * time.Second},
+		{429, "5", running, same},
+		{429, "30", none, 30 * time.Second},
+		{429, "", none, 2 * time.Second},
+		{429, "nonsense", none, 4 * time.Second},
+	} {
+		status, header, pause = step.status, http.Header{}, step.pause
+		if step.retryAfter != "" {
+			header.Set("Retry-After", step.retryAfter)
+		}
+		if step.pause != running {
+			conn.notBefore = time.Time{}
+		}
+		before, start := conn.notBefore, time.Now()
+		if _, err := conn.send(conn.conns[0], []byte("query")); err != nil {
+			t.Fatal(err)
+		}
+		end := time.Now()
+		if step.expected == same {
+			if conn.notBefore != before && conn.notBefore.After(end) {
+				t.Errorf("step %d: new pause of %v", i, conn.notBefore.Sub(start))
+			}
+		} else if conn.notBefore.Before(start.Add(step.expected)) || conn.notBefore.After(end.Add(step.expected)) {
+			t.Errorf("step %d: pause of %v, expected %v", i, conn.notBefore.Sub(start), step.expected)
+		}
+	}
+}
+
+func TestDoHContentType(t *testing.T) {
+	var contentType string
+	srv := newDoHServer(t, "http", func(w http.ResponseWriter, r *http.Request) {
+		w.Header()["Content-Type"] = []string{contentType}
+		io.WriteString(w, "answer")
+	})
+	conn, err := NewHTTPPacketConn(http.DefaultTransport, srv.URL, 1, 100, turbotunnel.QueueOverflowDrop)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	for value, ok := range map[string]bool{
+		"application/dns-message":                true,
+		"application/dns-message; charset=utf-8": true,
+		"application/dns-message;charset":        true,
+		"Application/DNS-Message":                true,
+		"application/dns-message2":               false,
+		"application/dns-json":                   false,
+		"text/html; charset=utf-8":               false,
+		"":                                       false,
+	} {
+		contentType = value
+		if _, err := conn.send(conn.conns[0], []byte("query")); (err == nil) != ok {
+			t.Errorf("%+q: got error %v", value, err)
+		}
+	}
+}
