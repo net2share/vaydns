@@ -9,7 +9,7 @@ require (
 	github.com/jellydator/ttlcache/v3 v3.4.0
 	github.com/refraction-networking/utls v1.8.2
 	github.com/sirupsen/logrus v1.9.4
-	github.com/xtaci/kcp-go/v5 v5.6.73 // not every version works, see TestKCPPacketSizes
+	github.com/xtaci/kcp-go/v5 v5.6.73 // not every version works, see client/kcp_test.go
 	golang.org/x/crypto v0.62.0
 	golang.org/x/net v0.65.0
 	golang.org/x/sys v0.51.0
