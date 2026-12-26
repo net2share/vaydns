@@ -195,7 +195,7 @@ Default:
 
 .It Fl max-qname-len Ar N
 Maximum total QNAME length in wire format.
-0 means the RFC 1035 maximum of 253.
+0 means the default.
 Shorter values improve compatibility with restrictive resolvers
 but reduce upstream throughput.
 Default:
@@ -230,7 +230,7 @@ Only applies when using
 without
 .Fl udp-shared-socket .
 Default:
-.Cm 400ms .
+.Cm 500ms .
 
 .It Fl udp-shared-socket
 Use a single shared UDP socket instead of per-query sockets.

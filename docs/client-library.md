@@ -54,7 +54,7 @@ if err != nil {
 return useStream(stream) // your code; stream is a net.Conn
 ```
 
-Each `Initiate*` method sets up one layer of the protocol stack, and returns an error if the layer below is missing. `OpenStream()` returns a `net.Conn` that can be used like any TCP connection.
+Each `Initiate*` method sets up one layer of the protocol stack, and returns an error if the layer below is missing. `OpenStream()` returns a `net.Conn`. Unlike a TCP connection, it has no `CloseWrite`, so one direction cannot be closed alone, and its `LocalAddr()` and `RemoteAddr()` return nil. `t.Handle(conn)` forwards a local `*net.TCPConn` through a new stream, and returns when both are done. It does not close `conn`.
 
 ### Managed API
 
@@ -96,6 +96,28 @@ client.ResolverTypeDOT  // DNS over TLS (RFC 7858)
 client.ResolverTypeDOH  // DNS over HTTPS (RFC 8484)
 ```
 
+## TLS fingerprint
+
+Without a fingerprint, DoT and DoH use the TLS of Go, which observers can tell apart from that of a browser. The library sets none by default, unlike the command-line client. To use the same list as that, set it before calling `NewTunnel`:
+
+```go
+r.UTLSFingerprints, err = client.NewUTLSFingerprints("4*random,4*Chrome_133,2*Chrome_131,3*Firefox_120")
+if err != nil {
+	return err
+}
+```
+
+For a single fingerprint, chosen at random once:
+
+```go
+r.UTLSClientHelloID, err = client.SampleUTLSDistribution("3*Chrome,1*Firefox")
+if err != nil {
+	return err
+}
+```
+
+Both return an error for an unknown name. `client.UTLSLookup` returns nil instead, which means no fingerprint.
+
 ## Configuration
 
 All configuration is done through struct fields. Set those of `Resolver` and `TunnelServer` before calling `NewTunnel`, which copies them, and those of `Tunnel` before calling `Initiate*` or `ListenAndServe`:
@@ -105,7 +127,7 @@ All configuration is done through struct fields. Set those of `Resolver` and `Tu
 r.UTLSClientHelloID = &utls.ClientHelloID{...} // TLS fingerprint
 r.UTLSFingerprints = fingerprints              // several, from client.NewUTLSFingerprints("Chrome,Firefox"), one for each resolver; another one when a handshake fails (overrides UTLSClientHelloID)
 r.RoundTripper = customTransport                // custom HTTP transport for DoH (overrides both)
-r.DialerControl = controlFunc                   // socket options callback (SO_MARK, SO_BINDTODEVICE, etc.)
+r.DialerControl = controlFunc                   // socket options callback for UDP (SO_MARK, SO_BINDTODEVICE, etc.)
 r.UDPWorkers = 200                              // concurrent UDP workers
 r.UDPSharedSocket = true                        // single socket mode
 r.UDPTimeout = 500 * time.Millisecond           // per-query timeout
@@ -123,7 +145,7 @@ ts.RecordType = "cname"  // DNS record type for downstream data: txt, null, cnam
 t.IdleTimeout = 60 * time.Second
 t.KeepAlive = 10 * time.Second
 t.OpenStreamTimeout = 10 * time.Second
-t.MaxStreams = 256
+t.MaxStreams = 256       // only for ListenAndServe; OpenStream and Handle have no limit
 t.SessionCheckInterval = 500 * time.Millisecond
 t.ReconnectMinDelay = 1 * time.Second
 t.ReconnectMaxDelay = 30 * time.Second
@@ -135,7 +157,7 @@ t.KCPWindowSize = 256                                  // KCP window (0 = queue-
 t.QueueOverflowMode = turbotunnel.QueueOverflowDrop    // "drop" or "block"
 ```
 
-`DialerControl` is called for every new socket: with `UDPSharedSocket` also when sending fails, for example after a change of the network, up to once a second. Calls can overlap, so it has to be safe for parallel use.
+`DialerControl` is only for UDP: DoT and DoH do not call it. By default, it is called for every query, because each has a new socket. With `UDPSharedSocket`, it is called when the client connects or reconnects, and when sending fails, for example after a change of the network, up to once a second. Calls can overlap, so it has to be safe for parallel use.
 
 For DoH over HTTP/2, the client opens up to 4 connections when it is busy, because some resolvers limit the rate of each. Each one has an HTTP transport of its own, and a new one after a reconnect or when it gets no answer any more. Without `UTLSClientHelloID`, that is a copy of `http.DefaultTransport`, if this is an `*http.Transport`. Protocols that were added with `RegisterProtocol` and settings that were made through `http2.ConfigureTransports` are not copied; use the `HTTP2` field of `http.Transport` for the latter. Set `RoundTripper` to use a single transport of your own.
 

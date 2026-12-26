@@ -196,7 +196,8 @@ type TunnelServer struct {
 	RPS float64
 
 	// RecordType selects the DNS record type for downstream data.
-	// Supported values: "txt" (default), "cname", "a", "aaaa", "mx", "ns", "srv".
+	// Supported values: "txt" (default), "null", "cname", "a", "aaaa", "mx", "ns",
+	// "srv", "caa".
 	RecordType string
 }
 
@@ -263,7 +264,7 @@ type Tunnel struct {
 	IdleTimeout          time.Duration                 // default: 10s (2m with DnsttCompat)
 	KeepAlive            time.Duration                 // default: 2s (10s with DnsttCompat)
 	OpenStreamTimeout    time.Duration                 // default: 10s
-	MaxStreams           int                           // default: 0 (0 = unlimited)
+	MaxStreams           int                           // default: 0 (unlimited); only for ListenAndServe
 	ReconnectMinDelay    time.Duration                 // default: 1s
 	ReconnectMaxDelay    time.Duration                 // default: 30s
 	SessionCheckInterval time.Duration                 // default: 500ms
@@ -503,7 +504,7 @@ func (t *Tunnel) InitiateKCPConn(mtu int) error {
 }
 
 // InitiateNoiseChannel performs the Noise protocol handshake with a timeout.
-// The timeout is controlled by HandshakeTimeout (default 30s).
+// The timeout is controlled by HandshakeTimeout (default 15s).
 func (t *Tunnel) InitiateNoiseChannel() error {
 	if t.kcpConn == nil {
 		return errors.New("KCP connection is not initialized")
@@ -635,6 +636,7 @@ func (t *Tunnel) OpenStream() (net.Conn, error) {
 }
 
 // Handle forwards data between a local TCP connection and a tunnel stream.
+// It does not close lconn.
 func (t *Tunnel) Handle(lconn *net.TCPConn) error {
 	stream, err := t.OpenStream()
 	if err != nil {
