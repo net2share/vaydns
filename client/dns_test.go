@@ -3,6 +3,8 @@ package client
 import (
 	"bytes"
 	"io"
+	"net"
+	"strings"
 	"testing"
 	"time"
 
@@ -53,21 +55,6 @@ func TestNextPacket(t *testing.T) {
 				test.input, packets, err, test.packets, test.err)
 		}
 	}
-}
-
-// computeQueryNameLen calculates the total length of a DNS query name
-// given encoded data length and domain labels.
-func computeQueryNameLen(encodedLen int, domain dns.Name) int {
-	const labelLen = 63
-	numLabels := (encodedLen + labelLen - 1) / labelLen
-	if numLabels == 0 {
-		numLabels = 1
-	}
-	queryNameLen := encodedLen + (numLabels - 1) // encoded data + separator dots
-	for _, label := range domain {
-		queryNameLen += 1 + len(label)
-	}
-	return queryNameLen
 }
 
 func TestRateLimiter(t *testing.T) {
@@ -142,38 +129,65 @@ func TestRateLimiterNil(t *testing.T) {
 	rl.Wait() // should be a no-op
 }
 
+// sentQuery keeps the last query that was sent.
+type sentQuery struct {
+	net.PacketConn
+	message []byte
+}
+
+func (c *sentQuery) WriteTo(p []byte, _ net.Addr) (int, error) {
+	c.message = append([]byte(nil), p...)
+	return len(p), nil
+}
+
+// The largest packet that DNSNameCapacity allows must arrive complete, in a
+// name that respects both limits.
 func TestLabelConstraints(t *testing.T) {
-	const labelLen = 63
-	testCases := []struct {
+	for _, tc := range []struct {
 		maxQnameLen  int
 		maxNumLabels int
 		domainStr    string
+		wireConfig   turbotunnel.WireConfig
 	}{
-		{0, 1, "d.example.org"},
-		{0, 0, "t.example.com"},
-		{200, 2, "short.io"},
-	}
-
-	for _, tc := range testCases {
+		{0, 0, "t.example.com", turbotunnel.WireConfig{ClientIDSize: 2}},
+		{101, 0, "t.example.com", turbotunnel.WireConfig{ClientIDSize: 2}},
+		{0, 1, "d.example.org", turbotunnel.WireConfig{ClientIDSize: 2}},
+		{200, 2, "short.io", turbotunnel.WireConfig{ClientIDSize: 2}},
+		{0, 0, "t.example.com", turbotunnel.WireConfig{ClientIDSize: 8, Compat: true}},
+	} {
 		domain, err := dns.ParseName(tc.domainStr)
 		if err != nil {
 			t.Fatalf("failed to parse domain %q: %v", tc.domainStr, err)
 		}
-
-		maxEncoded := labelLen * 4
-		if tc.maxNumLabels > 0 {
-			maxEncoded = tc.maxNumLabels * labelLen
+		c := &DNSPacketConn{
+			clientID:     turbotunnel.NewClientID(tc.wireConfig.ClientIDSize),
+			wireConfig:   tc.wireConfig,
+			domain:       domain,
+			rrType:       dns.RRTypeTXT,
+			maxQnameLen:  tc.maxQnameLen,
+			maxNumLabels: tc.maxNumLabels,
 		}
-
-		queryNameLen := computeQueryNameLen(maxEncoded, domain)
-
-		actualLabels := (maxEncoded + labelLen - 1) / labelLen
-		if tc.maxNumLabels > 0 && actualLabels > tc.maxNumLabels {
-			t.Errorf("maxQnameLen=%d maxNumLabels=%d: produced %d labels, expected max %d",
-				tc.maxQnameLen, tc.maxNumLabels, actualLabels, tc.maxNumLabels)
+		packet := bytes.Repeat([]byte("x"), DNSNameCapacity(domain, tc.maxQnameLen, tc.maxNumLabels)-tc.wireConfig.DataOverhead())
+		var sent sentQuery
+		if err := c.send(&sent, packet, nil); err != nil {
+			t.Errorf("%+v: %v", tc, err)
+			continue
 		}
-
-		t.Logf("maxQnameLen=%d maxNumLabels=%d domain=%s: maxEncoded=%d queryNameLen=%d",
-			tc.maxQnameLen, tc.maxNumLabels, tc.domainStr, maxEncoded, queryNameLen)
+		query, err := dns.MessageFromWireFormat(sent.message)
+		if err != nil {
+			t.Fatal(err)
+		}
+		name := query.Question[0].Name
+		if n := len(name.WireFormat()) - 1; tc.maxQnameLen > 0 && n > tc.maxQnameLen {
+			t.Errorf("%+v: name of %d bytes", tc, n)
+		}
+		labels, ok := name.TrimSuffix(domain)
+		if !ok || (tc.maxNumLabels > 0 && len(labels) > tc.maxNumLabels) {
+			t.Errorf("%+v: %d labels before the domain in %v", tc, len(labels), name)
+		}
+		data, err := base32Encoding.DecodeString(strings.ToUpper(string(bytes.Join(labels, nil))))
+		if err != nil || !bytes.HasPrefix(data, c.clientID.Bytes()) || !bytes.HasSuffix(data, append([]byte{byte(len(packet))}, packet...)) {
+			t.Errorf("%+v: packet is not complete in %v (%v)", tc, name, err)
+		}
 	}
 }

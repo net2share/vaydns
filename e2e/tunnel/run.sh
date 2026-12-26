@@ -19,9 +19,10 @@ trap cleanup EXIT
 echo "--- Building and starting services (record-type: $RT) ---"
 docker compose up -d --build
 
-echo "--- Waiting for tunnel (up to 30s) ---"
-for i in $(seq 1 30); do
-    if docker compose exec -T client wget -q -O- http://localhost:7000 2>/dev/null | grep -q "Welcome to nginx"; then
+echo "--- Waiting for tunnel (up to 60s) ---"
+end=$((SECONDS + 60))
+while [ $SECONDS -lt $end ]; do
+    if docker compose exec -T client wget -q -T 10 -O- http://localhost:7000 2>/dev/null | grep -q "Welcome to nginx"; then
         echo ""
         echo "=== PASS ($RT) ==="
         exit 0

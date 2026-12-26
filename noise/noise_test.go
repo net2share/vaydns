@@ -44,6 +44,7 @@ func TestReadMessage(t *testing.T) {
 		{"\x00\x00", [][]byte{{}}, io.EOF},
 		{"\x00\x00\x00", [][]byte{{}}, io.ErrUnexpectedEOF},
 		{"\x00\x01", [][]byte{}, io.ErrUnexpectedEOF},
+		{"\x00\x05hel", [][]byte{}, io.ErrUnexpectedEOF},
 		{"\x00\x05hello\x00\x05world", [][]byte{[]byte("hello"), []byte("world")}, io.EOF},
 	} {
 		packets, err := allMessages([]byte(test.input))
@@ -57,6 +58,8 @@ func TestReadMessage(t *testing.T) {
 func TestMessageRoundTrip(t *testing.T) {
 	for _, messages := range [][][]byte{
 		{},
+		{{}},
+		{[]byte("hello"), {}, []byte("world"), make([]byte, 65535)},
 	} {
 		var buf bytes.Buffer
 		for _, msg := range messages {

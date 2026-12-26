@@ -13,7 +13,7 @@ echo "--- Waiting for SOCKS tunnel (up to 30s) ---"
 for i in $(seq 1 30); do
     if docker compose exec -T client curl -s \
         --socks5-hostname localhost:7000 --proxy-user user:pass \
-        --connect-timeout 5 http://heavy/ 2>/dev/null | grep -q "Welcome to nginx"; then
+        --connect-timeout 5 --max-time 10 http://heavy/ 2>/dev/null | grep -q "Welcome to nginx"; then
         echo ""
         echo "--- SOCKS tunnel is up, starting download ---"
         break
