@@ -180,6 +180,10 @@ func (r *Resolver) checkAddr() error {
 	return nil
 }
 
+// defaultMaxQnameLen leaves as much room for data as 101 did with ClientIDs of two
+// bytes, for every length of the tunnel domain.
+const defaultMaxQnameLen = 105
+
 // TunnelServer holds tunnel server configuration (domain + public key).
 type TunnelServer struct {
 	Addr               dns.Name
@@ -191,11 +195,12 @@ type TunnelServer struct {
 	// padding prefixes). When true, ClientIDSize is forced to 8.
 	DnsttCompat bool
 
-	// ClientIDSize is the ClientID size in bytes (default: 2).
-	// Ignored when DnsttCompat is true.
+	// ClientIDSize is the ClientID size in bytes (default: 4). The server must
+	// use the same; before v0.3.0, the default was 2. Ignored when DnsttCompat
+	// is true.
 	ClientIDSize int
 
-	// MaxQnameLen is the maximum QNAME wire length (default: 101, or 253 with DnsttCompat).
+	// MaxQnameLen is the maximum QNAME wire length (default: 105, or 253 with DnsttCompat).
 	MaxQnameLen int
 
 	// MaxNumLabels is the maximum number of data labels (default: 0 = unlimited).
@@ -237,9 +242,19 @@ func (ts *TunnelServer) wireConfig() turbotunnel.WireConfig {
 	}
 	size := ts.ClientIDSize
 	if size <= 0 {
-		size = 2
+		size = turbotunnel.DefaultClientIDSize
 	}
 	return turbotunnel.WireConfig{ClientIDSize: size}
+}
+
+// whatToCheck returns what may be wrong if the client has never reached the server.
+func (ts *TunnelServer) whatToCheck() string {
+	const same = "check that the server is running and has the same domain, public key"
+	if ts.DnsttCompat {
+		return same + " and dnstt compatibility"
+	}
+	return fmt.Sprintf(same+", record type and client ID size %d (the default is %d, and 2 before v0.3.0), and no dnstt compatibility",
+		ts.wireConfig().ClientIDSize, turbotunnel.DefaultClientIDSize)
 }
 
 // effectiveRRType returns the DNS RR type for downstream data.
@@ -259,7 +274,7 @@ func (ts *TunnelServer) effectiveMaxQnameLen() int {
 	if ts.DnsttCompat {
 		return 253
 	}
-	return 101
+	return defaultMaxQnameLen
 }
 
 // Tunnel represents a DNS tunnel connection. Create with NewTunnel, then
@@ -1127,7 +1142,7 @@ func (t *Tunnel) connect(ctx context.Context, tr *transport, mtu int, ln *localL
 			}
 			log.Warnf("session creation failed: %v; retrying in at most %v", err, sessionDelay)
 			if hint {
-				log.Warnf("if this continues, check that the server is running and that the domain, public key, record type, client ID size and dnstt compatibility match it, or try another resolver")
+				log.Warnf("if this continues, %s, or try another resolver", t.TunnelServer.whatToCheck())
 				hint = false
 			}
 			ln.pause(ctx, sessionDelay)

@@ -220,8 +220,10 @@ option is ignored.
 
 .It Fl clientid-size Ar N
 Set the ClientID size in bytes.
+The client must use the same.
 Default:
-.Cm 2 .
+.Cm 4
+.Pq Cm 2 No before v0.3.0 .
 Ignored when
 .Fl dnstt-compat
 is set.

@@ -138,8 +138,8 @@ r.UDPAcceptErrors = true                        // accept the first response, al
 
 // Tunnel server options
 ts.DnsttCompat = true    // original dnstt wire format
-ts.ClientIDSize = 1      // smaller ClientID
-ts.MaxQnameLen = 101     // QNAME length constraint
+ts.ClientIDSize = 2      // must be the same as on the server; leave it 0 (the default, 4) unless the server uses another size, such as 2 before v0.3.0
+ts.MaxQnameLen = 105     // QNAME length constraint
 ts.MaxNumLabels = 2      // label count constraint
 ts.RPS = 200             // rate limit queries/second
 ts.RecordType = "cname"  // DNS record type for downstream data: txt, null, cname, a, aaaa, mx, ns, srv, caa (default: "txt")

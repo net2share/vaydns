@@ -52,6 +52,8 @@ func TestStart(t *testing.T) {
 		expected string // part of the output
 	}{
 		{"", "effective MTU 50"},
+		{"-clientid-size 2", "effective MTU 52"},
+		{"", "clientid-size=4 compat=false"},
 		{"-keepalive 10s", "-keepalive (10s) must be less than -idle-timeout (10s)"},
 		{"-keepalive -1s", "-keepalive (-1s) must not be negative"},
 		{"-keepalive 0", starts}, // the default
