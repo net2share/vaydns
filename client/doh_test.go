@@ -279,7 +279,9 @@ func TestBracketIPv6(t *testing.T) {
 		{"https://192.0.2.1/dns-query", ""},
 		{"http://:8080/", ""},
 		{"http://::/dns-query", ""},
+		{"https://2001:db8::1/dns-query", ""}, // no port, and refused by checkAddr
 		{"other:resolver", ""},
+		{"other://foo:bar:80/x", ""},
 		{"%", ""},
 	} {
 		expected := test[1]

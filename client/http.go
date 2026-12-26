@@ -8,6 +8,7 @@ import (
 	"mime"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"slices"
 	"strconv"
@@ -249,7 +250,10 @@ func (conn *dohConn) works(now time.Time) bool {
 // ones without a pause.
 func bracketIPv6(urlString string) string {
 	u, err := url.Parse(urlString)
-	if err != nil || u.Port() == "" || strings.HasPrefix(u.Host, "[") || !strings.Contains(u.Hostname(), ":") {
+	if err != nil || u.Port() == "" || strings.HasPrefix(u.Host, "[") {
+		return urlString
+	}
+	if ip, err := netip.ParseAddr(u.Hostname()); err != nil || !ip.Is6() {
 		return urlString
 	}
 	u.Host = net.JoinHostPort(u.Hostname(), u.Port())
