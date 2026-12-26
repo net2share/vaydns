@@ -493,16 +493,25 @@ func noiseHandshake(conn *kcp.UDPSession, pubkey []byte, timeout time.Duration) 
 	return rw, nil
 }
 
+// smuxConfig returns the configuration for a new smux session.
+func (t *Tunnel) smuxConfig() *smux.Config {
+	config := smux.DefaultConfig()
+	config.Version = 2
+	config.KeepAliveInterval = t.KeepAlive
+	config.KeepAliveTimeout = t.IdleTimeout
+	config.MaxStreamBuffer = 1 * 1024 * 1024
+	// Other streams have to wait until a frame is sent. With the default of 32
+	// KB, an upload would make every small request wait for seconds. With its
+	// header of 8 bytes, a full frame fits into one Noise message of 4096.
+	config.MaxFrameSize = 4096 - 8
+	return config
+}
+
 // InitiateSmuxSession establishes a multiplexed session over the Noise channel.
 func (t *Tunnel) InitiateSmuxSession() error {
 	t.applyDefaults()
 
-	smuxConfig := smux.DefaultConfig()
-	smuxConfig.Version = 2
-	smuxConfig.KeepAliveInterval = t.KeepAlive
-	smuxConfig.KeepAliveTimeout = t.IdleTimeout
-	smuxConfig.MaxStreamBuffer = 1 * 1024 * 1024
-	sess, err := smux.Client(t.noiseChannel, smuxConfig)
+	sess, err := smux.Client(t.noiseChannel, t.smuxConfig())
 	if err != nil {
 		return fmt.Errorf("opening smux session: %v", err)
 	}
@@ -808,12 +817,7 @@ func (t *Tunnel) createSession(mtu int) (*kcp.UDPSession, *smux.Session, error) 
 		return nil, nil, err
 	}
 
-	smuxConfig := smux.DefaultConfig()
-	smuxConfig.Version = 2
-	smuxConfig.KeepAliveInterval = t.KeepAlive
-	smuxConfig.KeepAliveTimeout = t.IdleTimeout
-	smuxConfig.MaxStreamBuffer = 1 * 1024 * 1024
-	sess, err := smux.Client(rw, smuxConfig)
+	sess, err := smux.Client(rw, t.smuxConfig())
 	if err != nil {
 		conn.Close()
 		return nil, nil, fmt.Errorf("opening smux session: %v", err)
