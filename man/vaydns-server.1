@@ -276,6 +276,23 @@ will log a message like this:
 
 .Dl FORMERR: requester payload size 512 is too small (minimum 1232)
 
+.Pp
+The record types
+.Cm cname ,
+.Cm ns ,
+.Cm mx
+and
+.Cm srv
+have smaller responses, and only queries with long names are refused:
+the minimum is 300 bytes plus the length of the name.
+If that happens, set
+.Fl mtu
+to the resolver's size.
+A message about a
+.Dq repeated query
+is normal with these types, because some resolvers announce less
+when they repeat a query.
+
 
 .Sh SEE ALSO
 
