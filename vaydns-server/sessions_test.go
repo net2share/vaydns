@@ -723,3 +723,166 @@ func TestQueueKCP(t *testing.T) {
 		t.Errorf("a packet that is not KCP was queued, from %v", addr)
 	}
 }
+
+// Only the first packets of a session may open one.
+func TestLeftoverPackets(t *testing.T) {
+	ttConn := turbotunnel.NewQueuePacketConn(turbotunnel.DummyAddr{}, 0, 64, "")
+	defer ttConn.Close()
+	table := newSessionTable(time.Minute)
+	conn := sessionPacketConn{ttConn, table}
+	packet := func(conv uint32, cmd byte, sn uint32) []byte {
+		p := firstPacket(conv)
+		p[4] = cmd
+		binary.LittleEndian.PutUint32(p[kcp.IKCP_SN_OFFSET:], sn)
+		return p
+	}
+	// passes returns whether KCP gets p.
+	passes := func(p []byte) bool {
+		t.Helper()
+		queueKCP(ttConn, p, "ab")
+		queueKCP(ttConn, packet(99, kcp.IKCP_CMD_PUSH, 0), "ab") // passes always
+		buf := make([]byte, 100)
+		n, _, err := conn.ReadFrom(buf)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if binary.LittleEndian.Uint32(buf) == 99 {
+			return false
+		}
+		if _, _, err := conn.ReadFrom(buf[n:]); err != nil {
+			t.Fatal(err)
+		}
+		return true
+	}
+
+	later := []struct {
+		name string
+		p    []byte
+	}{
+		{"data 16", packet(1, kcp.IKCP_CMD_PUSH, maxFirstSN)},
+		{"data 1000", packet(1, kcp.IKCP_CMD_PUSH, 1000)},
+		{"acknowledgement", packet(1, kcp.IKCP_CMD_ACK, 0)},
+		{"window probe", packet(1, kcp.IKCP_CMD_WASK, 0)},
+		{"window size", packet(1, kcp.IKCP_CMD_WINS, 0)},
+	}
+	expect := func(when string, want bool) {
+		t.Helper()
+		for _, test := range later {
+			if got := passes(test.p); got != want {
+				t.Errorf("%s, %s: passed %v, expected %v", when, test.name, got, want)
+			}
+		}
+		for _, sn := range []uint32{0, 1, maxFirstSN - 1} {
+			if !passes(packet(1, kcp.IKCP_CMD_PUSH, sn)) {
+				t.Errorf("%s: data %d did not pass", when, sn)
+			}
+		}
+	}
+
+	expect("without a session", false)
+	old := newTestSession(t, sessionAddr{"ab", 1})
+	table.add(old)
+	expect("with a new session", true)
+	if passes(packet(2, kcp.IKCP_CMD_ACK, 0)) {
+		t.Error("passed for another conversation")
+	}
+	if err := table.accept(old); err != nil {
+		t.Fatal(err)
+	}
+	expect("with an accepted session", true)
+	table.establish(old)
+	expect("with an established session", true)
+	// Its end must not be that of a newer one with the same address.
+	newer := newTestSession(t, sessionAddr{"ab", 1})
+	table.add(newer)
+	table.remove(old)
+	expect("with a newer session", true)
+	table.remove(newer)
+	expect("after the session", false)
+}
+
+// A client that goes on after the server has ended its session does not get
+// another one.
+func TestNoSessionForLeftoverPackets(t *testing.T) {
+	srv := newTestServer(t, time.Minute)
+	c := newClientConn(t, srv, "ab")
+	stream := mustEcho(t, mustConnect(t, c))
+	for range maxFirstSN { // more packets than may open a session
+		if err := echoes(stream, 5*time.Second); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// sessions returns how many sessions the server has open.
+	sessions := func() int {
+		srv.sessions.mu.Lock()
+		defer srv.sessions.mu.Unlock()
+		return len(srv.sessions.open)
+	}
+	srv.sessions.mu.Lock()
+	conn := srv.sessions.established[c.id]
+	srv.sessions.mu.Unlock()
+	srv.sessions.end(conn) // no longer open when it returns
+	// The client does not know, so it goes on sending.
+	stream.SetDeadline(time.Now().Add(time.Second))
+	stream.Write(bytes.Repeat([]byte("tunnel "), 200))
+	for deadline := time.Now().Add(time.Second); time.Now().Before(deadline); time.Sleep(10 * time.Millisecond) {
+		if n := sessions(); n != 0 {
+			t.Fatalf("%d new sessions", n)
+		}
+	}
+}
+
+// A session that the server ends counts as open no longer, already before it is
+// removed, so that a packet that is on its way does not open it again.
+func TestEndedSessionIsNotOpen(t *testing.T) {
+	table := newSessionTable(time.Minute)
+	add := func(clientID string, conv uint32) (*kcp.UDPSession, sessionAddr) {
+		t.Helper()
+		addr := sessionAddr{turbotunnel.ClientID(clientID), conv}
+		conn := newTestSession(t, addr)
+		table.add(conn)
+		return conn, addr
+	}
+	accept := func(conn *kcp.UDPSession) {
+		t.Helper()
+		if err := table.accept(conn); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	conn, addr := add("ab", 1)
+	table.end(conn)
+	if table.seen(addr) {
+		t.Error("open after its end")
+	}
+
+	older, addr := add("cd", 1)
+	accept(older)
+	newer, newerAddr := add("cd", 2)
+	accept(newer)
+	table.establish(newer)
+	if table.seen(addr) || !table.seen(newerAddr) {
+		t.Error("open after a newer session took over")
+	}
+
+	_, addr = add("ef", 1) // the oldest pending one
+	for i := range uint32(maxPendingSessions) {
+		add("gh", i)
+	}
+	if table.seen(addr) {
+		t.Error("open after it made room for pending sessions")
+	}
+
+	first, addr := add("ij", 1)
+	accept(first)
+	table.mu.Lock()
+	table.accepted = table.accepted[len(table.accepted)-1:] // only this one
+	table.mu.Unlock()
+	for i := range uint32(maxAcceptedSessions) {
+		conn, _ := add("kl", i)
+		accept(conn)
+	}
+	if table.seen(addr) {
+		t.Error("open after it made room for accepted sessions")
+	}
+}
