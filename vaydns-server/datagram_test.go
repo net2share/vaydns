@@ -36,7 +36,7 @@ func TestRecvLoopLongDatagram(t *testing.T) {
 		ch := make(chan *record, 8)
 		ended := make(chan error, 1)
 		go func() {
-			ended <- recvLoop(testDomain, server, ttConn, ch, nil, &ServerStats{}, turbotunnel.WireConfig{ClientIDSize: 2})
+			ended <- recvLoop(testDomain, server, ttConn, newRecentAnswers(), newClientPaths(nil), ch, nil, &ServerStats{}, turbotunnel.WireConfig{ClientIDSize: 2})
 		}()
 		for _, p := range [][]byte{make([]byte, 5000), testQuery(t, []byte("ab"))} {
 			if _, err := client.Write(p); err != nil {

@@ -1,6 +1,10 @@
 package main
 
-import "time"
+import (
+	"sync"
+	"sync/atomic"
+	"time"
+)
 
 const (
 	// How long to remember the answer to a question. Resolvers repeat a query
@@ -25,6 +29,8 @@ type answer struct {
 	question string
 	time     time.Time // of the first query
 
+	truncated atomic.Pointer[time.Time] // when a resolver was told to use TCP
+
 	// Only sendLoop uses these.
 	ready   bool
 	payload []byte
@@ -32,6 +38,7 @@ type answer struct {
 
 // recentAnswers finds the answers to recent questions.
 type recentAnswers struct {
+	mu      sync.Mutex
 	answers map[string]*answer
 	queue   []*answer // the oldest one first
 }
@@ -43,6 +50,8 @@ func newRecentAnswers() *recentAnswers {
 // get returns the answer to question, which is the payload of a query with its
 // ClientID, and whether it has been asked recently.
 func (r *recentAnswers) get(question []byte, now time.Time) (*answer, bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
 	for len(r.queue) > 0 && now.Sub(r.queue[0].time) > recentTime {
 		r.removeOldest()
 	}

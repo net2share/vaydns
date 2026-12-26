@@ -20,6 +20,7 @@
 
 .Nm
 .Fl udp Ar ADDR : Ns Ar PORT
+.Op Fl tcp Ar ADDR : Ns Ar PORT | Cm none
 .Op Fl privkey Ar HEX | Fl privkey-file Ar FILENAME
 .Op Fl mtu Ar MTU
 .Fl domain Ar DOMAIN
@@ -30,7 +31,7 @@
 
 .Nm
 is the server portion of a DNS tunnel.
-It receives DNS over UDP messages at
+It receives DNS messages at
 .Ar ADDR : Ns Ar PORT ,
 decodes the streams they contain,
 and forwards the streams as TCP connections to the address given by
@@ -105,6 +106,20 @@ unless you have made some other provision for forwarding
 port 53 to
 .Ar PORT .
 
+.It Fl tcp Ar ADDR : Ns Ar PORT | Cm none
+Listen for DNS over TCP at the given address, or not at all with
+.Cm none .
+Default: the address of
+.Fl udp .
+Recursive resolvers use TCP for responses that are too large for them
+over UDP, and some also after timeouts,
+so TCP port 53 should reach
+.Nm
+in the same way as UDP port 53.
+Use
+.Cm none
+if another program needs this TCP port.
+
 .It Fl domain Ar DOMAIN
 Tunnel domain.
 Required.
@@ -132,8 +147,12 @@ bytes.
 Default:
 .Cm 1232 .
 Some recursive resolvers only support a maximum of 512.
-You will know you need to use this option when you see messages like:
-.Dl FORMERR: requester payload size 512 is too small (minimum 1232)
+They get larger responses over TCP.
+If TCP port 53 cannot be opened,
+.Nm
+logs a warning when such a resolver is used, and
+.Fl mtu Cm 512
+makes it work.
 Values above 4096 count as 4096, the largest response that clients accept.
 The smallest value depends on
 .Fl record-type :
@@ -299,26 +318,13 @@ value and the value of
 .Dl effective MTU 932
 
 .Pp
-If the recursive resolver's stated maximum UDP payload size
-is smaller than
-.Fl mtu ,
+If a response is larger than the recursive resolver's stated maximum
+UDP payload size, the resolver has to ask again over TCP.
+If no query arrives over TCP,
 .Nm
-will log a message like this:
+will log this warning:
 
-.Dl FORMERR: requester payload size 512 is too small (minimum 1232)
-
-.Pp
-The record types
-.Cm cname ,
-.Cm ns ,
-.Cm mx
-and
-.Cm srv
-have smaller responses, and only queries with long names are refused:
-the minimum is 300 bytes plus the length of the name.
-If that happens, set
-.Fl mtu
-to the resolver's size.
+.Dl resolvers need DNS over TCP for large responses, but no query has arrived over TCP; is port 53 open for TCP?
 
 
 .Sh SEE ALSO

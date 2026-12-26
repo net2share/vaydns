@@ -109,7 +109,7 @@ func TestClientWithoutFreeFiles(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer dnsConn.Close()
-	go run(privkey, domain, upstream.Addr().String(), dnsConn, nil, defaultIdleTimeout, defaultKeepAlive,
+	go run(privkey, domain, upstream.Addr().String(), dnsConn, nil, nil, defaultIdleTimeout, defaultKeepAlive,
 		100, 100, turbotunnel.QueueOverflowDrop, turbotunnel.WireConfig{ClientIDSize: 2})
 
 	// The client. It listens on a port that was free a moment ago, on an

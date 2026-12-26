@@ -103,7 +103,7 @@ docker run --rm -v vaydns-keys:/keys ghcr.io/net2share/vaydns \
 docker run --rm -v vaydns-keys:/keys ghcr.io/net2share/vaydns cat /keys/server.pub
 
 # Server, with the upstream on another host or container.
-docker run -d --restart unless-stopped -p 53:53/udp -v vaydns-keys:/keys ghcr.io/net2share/vaydns \
+docker run -d --restart unless-stopped -p 53:53/udp -p 53:53/tcp -v vaydns-keys:/keys ghcr.io/net2share/vaydns \
   vaydns-server -udp :53 -privkey-file /keys/server.key -domain t.example.com -upstream proxy.example:8000
 
 # Or in the network of the host, with the upstream on the host.
@@ -146,11 +146,17 @@ Queries for `*.t.example.com` will now be forwarded to your tunnel server.
 The server needs to receive DNS on port 53. Rather than running as root, listen on an unprivileged port and redirect:
 
 ```sh
-sudo iptables -I INPUT -p udp --dport 5300 -j ACCEPT
-sudo iptables -t nat -I PREROUTING -i eth0 -p udp --dport 53 -j REDIRECT --to-ports 5300
-sudo ip6tables -I INPUT -p udp --dport 5300 -j ACCEPT
-sudo ip6tables -t nat -I PREROUTING -i eth0 -p udp --dport 53 -j REDIRECT --to-ports 5300
+for proto in udp tcp; do
+  sudo iptables -I INPUT -p $proto --dport 5300 -j ACCEPT
+  sudo iptables -t nat -I PREROUTING -i eth0 -p $proto --dport 53 -j REDIRECT --to-ports 5300
+  sudo ip6tables -I INPUT -p $proto --dport 5300 -j ACCEPT
+  sudo ip6tables -t nat -I PREROUTING -i eth0 -p $proto --dport 53 -j REDIRECT --to-ports 5300
+done
 ```
+
+Most queries come over UDP. Resolvers use TCP for responses that are too large for them over UDP, and some also after timeouts. If TCP does not work then, a resolver such as Knot Resolver may not use the server again for an hour or more.
+
+If another program on the machine uses TCP port 53, add `-tcp none`, and leave `tcp` out of the rules above. Otherwise it depends on the order of the start which of the two gets the port.
 
 ## Configuration reference
 
@@ -159,6 +165,7 @@ sudo ip6tables -t nat -I PREROUTING -i eth0 -p udp --dport 53 -j REDIRECT --to-p
 | Flag                 | Description                                | Default    |
 | -------------------- | ------------------------------------------ | ---------- |
 | `-udp ADDR`          | Listen address for UDP DNS                                        | (required) |
+| `-tcp ADDR`          | Listen address for DNS over TCP, or `none`                        | same as `-udp` |
 | `-domain NAME`       | Tunnel domain                                                     | (required) |
 | `-upstream ADDR`     | Forward tunnel streams to this TCP address                        | (required) |
 | `-privkey-file PATH` | Server private key file                                           | —          |
@@ -422,6 +429,8 @@ Downstream (server → client) payload depends on the UDP response size. The `-m
 With the record types `cname`, `ns`, `mx` and `srv`, responses are small anyway, and a larger `-mtu` does not make room for more data.
 
 The smallest `-mtu` is 730 for `a`, 450 for `aaaa`, and about 380 for `txt`, `null` and `caa`. The types `cname`, `ns`, `mx` and `srv` need about 400 bytes, more with a long tunnel domain, which can have up to 118 characters with them.
+
+A resolver that accepts less gets the larger responses over TCP, which is slower. If TCP port 53 cannot be opened, use `-mtu 512` for clients behind such resolvers.
 
 Both client and server log their effective MTU at startup. The server's effective MTU is the minimum guaranteed across all responses (some responses may have more space depending on the query size).
 

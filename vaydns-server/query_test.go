@@ -41,7 +41,7 @@ func TestRecvLoopCountsRecords(t *testing.T) {
 	ch := make(chan *record, 8)
 	fallback := NewFallbackManager(server, fallbackServer.LocalAddr())
 	t.Cleanup(fallback.sessions.DeleteAll) // ends its forwarders
-	go recvLoop(testDomain, server, ttConn, ch, fallback, &ServerStats{}, turbotunnel.WireConfig{ClientIDSize: 2})
+	go recvLoop(testDomain, server, ttConn, newRecentAnswers(), newClientPaths(nil), ch, fallback, &ServerStats{}, turbotunnel.WireConfig{ClientIDSize: 2})
 
 	send := func(buf []byte) {
 		if _, err := client.Write(buf); err != nil {
@@ -80,7 +80,7 @@ func TestRecvLoopDropsManyRecords(t *testing.T) {
 	ttConn := turbotunnel.NewQueuePacketConn(turbotunnel.DummyAddr{}, 0, 8, "")
 	defer ttConn.Close()
 	ch := make(chan *record, 8)
-	go recvLoop(testDomain, server, ttConn, ch, nil, &ServerStats{}, turbotunnel.WireConfig{ClientIDSize: 2})
+	go recvLoop(testDomain, server, ttConn, newRecentAnswers(), newClientPaths(nil), ch, nil, &ServerStats{}, turbotunnel.WireConfig{ClientIDSize: 2})
 
 	// Too short for a header.
 	if _, err := client.Write([]byte("x")); err != nil {
