@@ -172,6 +172,8 @@ UDP endpoint to forward non-DNS packets to.
 If an incoming packet is not a valid DNS message,
 it will be forwarded to this address.
 This allows another service to share the same UDP port.
+There are at most 4096 senders at a time;
+when one more comes, the one that has been silent the longest is dropped.
 
 .It Fl dnstt-compat
 Enable original dnstt wire protocol compatibility.

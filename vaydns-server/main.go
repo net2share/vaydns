@@ -39,7 +39,9 @@
 // The -fallback option specifies a UDP address (host:port). If an incoming
 // packet is not a valid DNS message, it will be forwarded to this address.
 // This acts as a simple UDP proxy for non-DNS traffic, allowing another
-// service to run on the same port.
+// service to run on the same port. It does so for at most 4096 senders at a
+// time; when one more comes, the one that has been silent the longest is
+// dropped.
 //
 // The -domain option specifies the root of the DNS zone reserved for the
 // tunnel. See README for instructions on setting it up.
@@ -64,6 +66,7 @@ import (
 	"slices"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	log "github.com/sirupsen/logrus"
@@ -103,6 +106,10 @@ const (
 
 	// How long a fallback session can be idle before being torn down.
 	fallbackIdleTimeout = 2 * time.Minute
+
+	// How many fallback sessions there can be at the same time. Each has a
+	// socket of its own.
+	maxFallbackSessions = 4096
 
 	// The UDP payload size that clients announce, and the size of their
 	// buffer for responses.
@@ -742,15 +749,20 @@ type FallbackManager struct {
 	sessions     *ttlcache.Cache[UDPAddrKey, net.PacketConn]
 	mainConn     net.PacketConn
 	fallbackAddr net.Addr
+	lastWarning  time.Time // that the limit is reached; only for the caller of HandlePacket
 }
 
 // NewFallbackManager creates a new manager for forwarding non-DNS packets.
 func NewFallbackManager(mainConn net.PacketConn, fallbackAddr net.Addr) *FallbackManager {
 	log.Infof("non-DNS packets will be forwarded to %s", fallbackAddr)
 
-	cache := ttlcache.New(ttlcache.WithTTL[UDPAddrKey, net.PacketConn](fallbackIdleTimeout))
+	// Past the capacity, the session that has had no packet from its client
+	// for the longest time makes room.
+	cache := ttlcache.New(ttlcache.WithTTL[UDPAddrKey, net.PacketConn](fallbackIdleTimeout),
+		ttlcache.WithCapacity[UDPAddrKey, net.PacketConn](maxFallbackSessions))
 	cache.OnEviction(func(ctx context.Context, reason ttlcache.EvictionReason, i *ttlcache.Item[UDPAddrKey, net.PacketConn]) {
-		// This function is called when a client session expires due to inactivity.
+		// This function is called when a client session expires due to
+		// inactivity, or makes room for a new one.
 		// Closing the connection will cause the corresponding forwardReplies goroutine to exit.
 		i.Value().Close()
 	})
@@ -776,7 +788,9 @@ func (m *FallbackManager) HandlePacket(packet []byte, clientAddr net.Addr) {
 	var proxyConn net.PacketConn
 
 	if item == nil {
-		// Session doesn't exist, create a new one.
+		// Session doesn't exist, create a new one. One that has expired may
+		// still be in the cache: delete it, or its socket is never closed.
+		m.sessions.Delete(clientKey)
 		newConn, err := net.ListenPacket("udp", ":0")
 		if err != nil {
 			log.Errorf("failed to create fallback socket for %v: %v", clientKey, err)
@@ -784,6 +798,10 @@ func (m *FallbackManager) HandlePacket(packet []byte, clientAddr net.Addr) {
 		}
 		proxyConn = newConn // Use the new connection
 
+		if m.sessions.Len() >= maxFallbackSessions && time.Since(m.lastWarning) >= 10*time.Second {
+			m.lastWarning = time.Now()
+			log.Warnf("%d fallback sessions, the most there can be: the one that has been silent the longest makes room", maxFallbackSessions)
+		}
 		// Add the new session to the cache.
 		// The TTL is set to the default defined in the cache constructor.
 		m.sessions.Set(clientKey, newConn, ttlcache.DefaultTTL)
@@ -811,9 +829,13 @@ func (m *FallbackManager) HandlePacket(packet []byte, clientAddr net.Addr) {
 func (m *FallbackManager) forwardReplies(proxyConn net.PacketConn, clientAddr net.Addr) {
 	defer log.Infof("ending fallback reply forwarder for %s", clientAddr.String())
 
-	buf := make([]byte, 65535) // max UDP packet size
+	raw, err := proxyConn.(syscall.Conn).SyscallConn()
+	if err != nil {
+		log.Errorf("fallback read from proxy conn for %s failed: %v", clientAddr, err)
+		return
+	}
 	for {
-		n, _, err := proxyConn.ReadFrom(buf)
+		buf, n, err := readReply(proxyConn, raw)
 		if err != nil {
 			// Error is expected when the connection is closed by the eviction handler.
 			// net.ErrClosed is the specific error returned in this case.
@@ -825,6 +847,7 @@ func (m *FallbackManager) forwardReplies(proxyConn net.PacketConn, clientAddr ne
 
 		// Got a reply from the fallback server. Forward it to the original client.
 		_, writeErr := m.mainConn.WriteTo(buf[:n], clientAddr)
+		replyBuffers.Put(buf)
 		if writeErr != nil {
 			log.Errorf("fallback write to client %s failed: %v", clientAddr, writeErr)
 			// If we can't write to the client, we don't need to do anything special.
@@ -1465,7 +1488,7 @@ Example:
 	flag.StringVar(&privkeyFilename, "privkey-file", "", "read server private key from file (with -gen-key, write to file)")
 	flag.StringVar(&pubkeyFilename, "pubkey-file", "", "with -gen-key, write server public key to file")
 	flag.StringVar(&udpAddr, "udp", "", "UDP address to listen on (required)")
-	flag.StringVar(&fallbackAddrString, "fallback", "", "UDP endpoint to forward non-DNS packets to (e.g., 127.0.0.1:8888)")
+	flag.StringVar(&fallbackAddrString, "fallback", "", "UDP endpoint to forward non-DNS packets to (e.g., 127.0.0.1:8888), for at most 4096 senders at a time")
 	flag.StringVar(&domainArg, "domain", "", "tunnel domain (e.g., t.example.com)")
 	flag.StringVar(&upstream, "upstream", "", "TCP address to forward tunneled connections to (e.g., 127.0.0.1:8000)")
 	// idle-timeout: if no packet is received from a client for twice this
