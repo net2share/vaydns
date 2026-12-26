@@ -1,0 +1,8 @@
+# The build needs only these files.
+*
+!**/go.mod
+!**/go.sum
+!**/*.go
+**/temp/**
+**/.*/**
+!vendor/**
