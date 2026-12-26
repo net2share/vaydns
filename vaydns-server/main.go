@@ -708,16 +708,20 @@ func (m *FallbackManager) forwardReplies(proxyConn net.PacketConn, clientAddr ne
 // a query calls for a response, constructs a partial response and passes it to
 // sendLoop over ch. Invalid DNS packets are passed to the FallbackManager.
 func recvLoop(domain dns.Name, dnsConn net.PacketConn, ttConn *turbotunnel.QueuePacketConn, ch chan<- *record, fallbackMgr *FallbackManager, stats *ServerStats, wireConfig turbotunnel.WireConfig) error {
+	var pause time.Duration // after the next temporary error
 	for {
 		var buf [4096]byte
 		n, addr, err := dnsConn.ReadFrom(buf[:])
 		if err != nil {
 			if err, ok := err.(net.Error); ok && err.Temporary() {
-				log.Warnf("ReadFrom temporary error: %v", err)
+				log.Warnf("ReadFrom temporary error: %v; retrying in %v", err, pause)
+				time.Sleep(pause)
+				pause = min(max(2*pause, 5*time.Millisecond), time.Second)
 				continue
 			}
 			return err
 		}
+		pause = 0
 
 		stats.incTotal()
 
@@ -1207,11 +1211,18 @@ func run(privkey []byte, domain dns.Name, upstream string, dnsConn net.PacketCon
 	}
 
 	stats := &ServerStats{}
+	done := make(chan struct{})
+	defer close(done)
 	go func() {
 		ticker := time.NewTicker(5 * time.Second)
 		defer ticker.Stop()
-		for range ticker.C {
-			stats.log()
+		for {
+			select {
+			case <-ticker.C:
+				stats.log()
+			case <-done:
+				return
+			}
 		}
 	}()
 
