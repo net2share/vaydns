@@ -172,6 +172,19 @@ func isICMPError(err error) bool {
 	return errors.As(err, &errno) && isNetworkError(err) && !errno.Timeout()
 }
 
+// refusesTCP reports whether err, of an attempt to connect, may mean that nothing at the
+// address accepts TCP connections, or that they are blocked. It says nothing about that if
+// the lookup of a name has failed.
+func refusesTCP(err error) bool {
+	const refusedOnWindows = syscall.Errno(10061)
+	var lookup *net.DNSError
+	var ne net.Error
+	if errors.As(err, &lookup) {
+		return false
+	}
+	return errors.Is(err, syscall.ECONNREFUSED) || errors.Is(err, refusedOnWindows) || errors.As(err, &ne) && ne.Timeout()
+}
+
 // ReadFrom reads one message.
 func (c *dialedConn) ReadFrom(p []byte) (int, net.Addr, error) {
 	for {
@@ -216,8 +229,8 @@ type connectOptionsKey struct{}
 // on the context of that: it carries the queue settings of the tunnel, what an answer of
 // its server looks like, the time that a DoH resolver has told the client to wait, and the
 // TLS fingerprint that has worked. ctx is only for connecting; the connection stays open
-// until it is closed. DoT and UDPSharedSocket connect at once. Otherwise, the first message
-// does that, so there is no error when the resolver cannot be reached.
+// until it is closed. TCP, DoT and UDPSharedSocket connect at once. Otherwise, the first
+// message does that, so there is no error when the resolver cannot be reached.
 //
 // The connection carries whole DNS messages. WriteTo sends to the resolver, whatever the
 // address is. Answers come in any order, and some get lost. The connection opens new

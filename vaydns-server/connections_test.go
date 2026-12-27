@@ -27,7 +27,7 @@ import (
 )
 
 // These tests run a whole client over connections that a program opens or changes, against
-// the real server behind resolvers for UDP, DoT and DoH.
+// the real server behind resolvers for UDP, TCP, DoT and DoH.
 
 // trustTestServers makes the client trust the certificate of httptest, which is valid for
 // 127.0.0.1 and example.com.
@@ -79,7 +79,8 @@ func (r *resolverServer) serveHTTP(w http.ResponseWriter, req *http.Request) {
 	w.Write(answer)
 }
 
-func (r *resolverServer) serveDoT(conn net.Conn) {
+// serveStream is for TCP and DoT.
+func (r *resolverServer) serveStream(conn net.Conn) {
 	r.opened.Add(1)
 	defer r.closed.Add(1)
 	defer conn.Close()
@@ -103,7 +104,7 @@ func (r *resolverServer) serveDoT(conn net.Conn) {
 	}
 }
 
-// startResolver starts a resolver of the given kind: DoT, DoH/1.1 or DoH/2.
+// startResolver starts a resolver of the given kind: TCP, DoT, DoH/1.1 or DoH/2.
 func startResolver(t *testing.T, kind, serverAddr string) *resolverServer {
 	t.Helper()
 	r := &resolverServer{serverAddr: serverAddr}
@@ -120,12 +121,15 @@ func startResolver(t *testing.T, kind, serverAddr string) *resolverServer {
 	srv.StartTLS()
 	t.Cleanup(srv.Close)
 	r.addr = srv.Listener.Addr().String()
-	if kind != "DoT" {
+	if kind != "TCP" && kind != "DoT" {
 		return r
 	}
-	ln, err := tls.Listen("tcp", "127.0.0.1:0", &tls.Config{Certificates: srv.TLS.Certificates})
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
+	}
+	if kind == "DoT" {
+		ln = tls.NewListener(ln, &tls.Config{Certificates: srv.TLS.Certificates})
 	}
 	t.Cleanup(func() { ln.Close() })
 	go func() {
@@ -134,7 +138,7 @@ func startResolver(t *testing.T, kind, serverAddr string) *resolverServer {
 			if err != nil {
 				return
 			}
-			go r.serveDoT(conn)
+			go r.serveStream(conn)
 		}
 	}()
 	r.addr = ln.Addr().String()
@@ -149,6 +153,7 @@ var carriers = []struct {
 	{"UDP", "UDP", client.Resolver{}},
 	{"UDP, 10 queries for a socket", "UDP", client.Resolver{UDPQueriesPerSocket: 10}},
 	{"UDP, shared socket", "UDP", client.Resolver{UDPSharedSocket: true}},
+	{"TCP", "TCP", client.Resolver{}},
 	{"DoT", "DoT", client.Resolver{Fingerprints: "none"}},
 	{"DoT with a fingerprint", "DoT", client.Resolver{Fingerprints: "Firefox_120"}},
 	{"DoH over HTTP/1.1", "DoH/1.1", client.Resolver{Fingerprints: "none"}},
@@ -220,12 +225,14 @@ func TestResolverConnections(t *testing.T) {
 				var proxy *socksProxy
 				host := resolver.addr
 				if way == "SOCKS5" { // only the proxy knows this name
-					host = "example.com:" + map[string]string{"UDP": "53", "DoT": "853", "DoH/1.1": "443", "DoH/2": "443"}[carrier.kind]
+					host = "example.com:" + map[string]string{"UDP": "53", "TCP": "53", "DoT": "853", "DoH/1.1": "443", "DoH/2": "443"}[carrier.kind]
 					proxy = newSocksProxy(t, map[string]string{host: resolver.addr})
 				}
 				switch r.ResolverAddr = host; carrier.kind {
 				case "UDP":
 					r.ResolverType = client.ResolverTypeUDP
+				case "TCP":
+					r.ResolverType = client.ResolverTypeTCP
 				case "DoT":
 					r.ResolverType = client.ResolverTypeDOT
 				default:

@@ -2,7 +2,7 @@
 //
 // Usage:
 //
-//	vaydns-client [-doh URL|-dot ADDR|-udp ADDR] [-pubkey HEX|-pubkey-file FILENAME] -domain DOMAIN -listen LOCALADDR
+//	vaydns-client [-doh URL|-dot ADDR|-tcp ADDR|-udp ADDR] [-pubkey HEX|-pubkey-file FILENAME] -domain DOMAIN -listen LOCALADDR
 package main
 
 import (
@@ -82,6 +82,7 @@ func main() {
 	var showVersion bool
 	var dohURL string
 	var dotAddr string
+	var tcpAddr string
 	var domainArg string
 	var listenAddr string
 	var pubkeyFilename string
@@ -112,7 +113,7 @@ func main() {
 
 	flag.Usage = func() {
 		fmt.Fprintf(flag.CommandLine.Output(), `Usage:
-  %[1]s [-doh URL|-dot ADDR|-udp ADDR] -pubkey-file PUBKEYFILE -domain DOMAIN -listen LOCALADDR
+  %[1]s [-doh URL|-dot ADDR|-tcp ADDR|-udp ADDR] -pubkey-file PUBKEYFILE -domain DOMAIN -listen LOCALADDR
 
 Examples:
   %[1]s -doh https://resolver.example/dns-query -pubkey-file server.pub -domain t.example.com -listen 127.0.0.1:7000
@@ -159,6 +160,7 @@ Known TLS fingerprints for -utls are:
 	flag.StringVar(&pubkeyString, "pubkey", "", fmt.Sprintf("server public key (%d hex digits)", noise.KeyLen*2))
 	flag.StringVar(&pubkeyFilename, "pubkey-file", "", "read server public key from file")
 	flag.StringVar(&udpAddr, "udp", "", "address of UDP DNS resolver")
+	flag.StringVar(&tcpAddr, "tcp", "", "address of TCP DNS resolver")
 	flag.StringVar(&utlsDistribution, "utls",
 		client.DefaultFingerprints,
 		"choose TLS fingerprint from weighted distribution")
@@ -255,17 +257,23 @@ Known TLS fingerprints for -utls are:
 		flagNames["ResolverAddr"] = "-dot"
 		transportCount++
 	}
+	if tcpAddr != "" {
+		resolverType = client.ResolverTypeTCP
+		resolverAddr = tcpAddr
+		flagNames["ResolverAddr"] = "-tcp"
+		transportCount++
+	}
 	if udpAddr != "" {
 		resolverType = client.ResolverTypeUDP
 		resolverAddr = udpAddr
 		transportCount++
 	}
 	if transportCount == 0 {
-		fmt.Fprintf(os.Stderr, "one of -doh, -dot, or -udp is required\n")
+		fmt.Fprintf(os.Stderr, "one of -doh, -dot, -tcp, or -udp is required\n")
 		os.Exit(1)
 	}
 	if transportCount > 1 {
-		fmt.Fprintf(os.Stderr, "only one of -doh, -dot, and -udp may be given\n")
+		fmt.Fprintf(os.Stderr, "only one of -doh, -dot, -tcp, and -udp may be given\n")
 		os.Exit(1)
 	}
 

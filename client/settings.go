@@ -223,7 +223,7 @@ func (t *Tunnel) logSettings() {
 	if r.ResolverType == ResolverTypeUDP {
 		line += fmt.Sprintf(" UDPWorkers=%d UDPTimeout=%v UDPSharedSocket=%t UDPQueriesPerSocket=%d UDPAcceptErrors=%t",
 			r.UDPWorkers, r.UDPTimeout, r.UDPSharedSocket, r.UDPQueriesPerSocket, r.UDPAcceptErrors)
-	} else if r.Fingerprints != "" && (r.RoundTripper == nil || r.ResolverType != ResolverTypeDOH) {
+	} else if r.ResolverType != ResolverTypeTCP && r.Fingerprints != "" && (r.RoundTripper == nil || r.ResolverType != ResolverTypeDOH) {
 		line += " Fingerprints=" + r.Fingerprints
 	}
 	t.mu.Unlock() // a log hook of the program may use t

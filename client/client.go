@@ -71,6 +71,7 @@ type ResolverType string
 
 const (
 	ResolverTypeUDP ResolverType = "udp"
+	ResolverTypeTCP ResolverType = "tcp"
 	ResolverTypeDOT ResolverType = "dot"
 	ResolverTypeDOH ResolverType = "doh"
 )
@@ -78,7 +79,7 @@ const (
 // Resolver holds DNS resolver configuration.
 type Resolver struct {
 	ResolverType ResolverType
-	ResolverAddr string // UDP: "1.1.1.1:53", DoT: "resolver:853", DoH: "https://resolver/dns-query"
+	ResolverAddr string // UDP and TCP: "1.1.1.1:53", DoT: "resolver:853", DoH: "https://resolver/dns-query"
 
 	// Fingerprints says what connections to a DoH or DoT resolver look like: a list
 	// of TLS fingerprints with optional weights, such as "3*Chrome,2*Firefox". One of
@@ -109,9 +110,10 @@ type Resolver struct {
 	DialerControl func(network, address string, c syscall.RawConn) error
 
 	// DialContext, if set, opens every connection to the resolver: for the network
-	// "udp", or "tcp" below TLS and HTTP. The address is that of ResolverAddr, and may
-	// have a host name. For "udp", every Write must send one message without waiting for
-	// long, and every Read return one. The proxy of the environment is not used.
+	// "udp", or "tcp" for the other types, also below TLS and HTTP. The address is that
+	// of ResolverAddr, and may have a host name. For "udp", every Write must send one
+	// message without waiting for long, and every Read return one. The proxy of the
+	// environment is not used.
 	//
 	// ctx is only for opening the connection. It ends after 30 seconds, or 10 for
 	// "udp", or when the tunnel is closed, and also as soon as DialContext has
@@ -150,7 +152,7 @@ type Resolver struct {
 // NewResolver creates a Resolver with the given type and address.
 func NewResolver(resolverType ResolverType, resolverAddr string) (Resolver, error) {
 	switch resolverType {
-	case ResolverTypeUDP, ResolverTypeDOT, ResolverTypeDOH:
+	case ResolverTypeUDP, ResolverTypeTCP, ResolverTypeDOT, ResolverTypeDOH:
 	default:
 		return Resolver{}, fmt.Errorf("unsupported resolver type: %s", resolverType)
 	}
@@ -194,8 +196,11 @@ func (r *Resolver) checkAddr() error {
 			return invalid(errors.New("an IPv6 address must be in brackets"))
 		}
 	} else {
-		if r.ResolverType == ResolverTypeUDP {
+		switch r.ResolverType {
+		case ResolverTypeUDP:
 			network, needHost = "udp", false
+		case ResolverTypeTCP:
+			needHost = false
 		}
 		var err error
 		host, port, err = net.SplitHostPort(r.ResolverAddr)
@@ -664,6 +669,16 @@ func (r Resolver) connect(ctx context.Context, o connectOptions) (net.PacketConn
 		conn := newHTTPPacketConn(rts, limit, numDoHConns, requestsPerConn, o.queueSize, o.overflowMode)
 		conn.newTransport = newTransport
 		conn.cancelDials = cancel
+		return conn, turbotunnel.DummyAddr{}, nil
+
+	case ResolverTypeTCP:
+		conn, err := newTLSPacketConn(ctx, r.ResolverAddr, r.dialer(), o.queueSize, o.overflowMode)
+		if err != nil {
+			if refusesTCP(err) {
+				err = fmt.Errorf("%w (does the resolver offer DNS over TCP?)", err)
+			}
+			return nil, nil, err
+		}
 		return conn, turbotunnel.DummyAddr{}, nil
 
 	case ResolverTypeDOT:

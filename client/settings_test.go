@@ -128,6 +128,7 @@ func TestResolverWithoutTunnelServer(t *testing.T) {
 	addr, _ := helloServer(t)
 	for _, resolver := range []Resolver{
 		{ResolverType: ResolverTypeUDP, ResolverAddr: settingstest.Addr},
+		{ResolverType: ResolverTypeTCP, ResolverAddr: addr},
 		{ResolverType: ResolverTypeDOH, ResolverAddr: "https://" + addr},
 		{ResolverType: ResolverTypeDOT, ResolverAddr: addr},
 	} {

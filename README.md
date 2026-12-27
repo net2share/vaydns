@@ -1,12 +1,12 @@
 # VayDNS
 
-Userspace DNS tunnel with support for DoH, DoT, and plaintext UDP.
+Userspace DNS tunnel with support for DoH, DoT, and plaintext DNS over UDP or TCP.
 
 > VayDNS is a fork of [dnstt](https://www.bamsoftware.com/software/dnstt/) by David Fifield, with protocol optimizations and additional features. The wire protocol differs from upstream dnstt by default, but the `-dnstt-compat` flag enables interoperability with original dnstt clients and servers.
 
 ## Features
 
-- **Multiple transports** — DNS over HTTPS (DoH), DNS over TLS (DoT), and plaintext UDP
+- **Multiple transports** — DNS over HTTPS (DoH), DNS over TLS (DoT), and plaintext DNS over UDP or TCP
 - **Reliable delivery** — KCP/smux session protocol with automatic retransmission
 - **End-to-end encryption** — Noise protocol with server authentication by public key
 - **TLS fingerprint camouflage** — uTLS randomizes the client's TLS fingerprint
@@ -87,6 +87,13 @@ Using DoT:
 
 ```sh
 ./vaydns-client -dot dot.example:853 \
+  -pubkey-file server.pub -domain t.example.com -listen 127.0.0.1:7000
+```
+
+Using plaintext TCP (no covertness), if UDP does not work:
+
+```sh
+./vaydns-client -tcp 8.8.8.8:53 \
   -pubkey-file server.pub -domain t.example.com -listen 127.0.0.1:7000
 ```
 
@@ -201,6 +208,18 @@ If another program on the machine uses TCP port 53, add `-tcp none`, and leave `
 | `-doh URL`  | Use DNS over HTTPS with the given resolver URL   |
 | `-dot ADDR` | Use DNS over TLS with the given resolver address |
 | `-udp ADDR` | Use plaintext UDP DNS (no covertness)            |
+| `-tcp ADDR` | Use plaintext DNS over TCP (no covertness)       |
+
+Which one to choose:
+
+| Transport | Encrypted | Use it when |
+| --------- | --------- | ----------- |
+| `-doh` | yes | DoH resolvers can be reached. On the network, it looks like other HTTPS connections. |
+| `-dot` | yes | DoH is blocked. DoT has a port of its own, 853, so it is easy to block as well. |
+| `-udp` | no | DoH and DoT are blocked, or nobody has to be kept from seeing the tunnel. Nearly every resolver offers it. |
+| `-tcp` | no | DoH and DoT are blocked, and UDP to port 53 is blocked, forged or throttled. |
+
+`-tcp` is no protection from a censor: the queries can be read and recognised as easily as with `-udp`. It only helps where a network treats TCP differently. All queries go over one connection, so if that is cut, the client has to open another one. Not all resolvers offer DNS over TCP; the log says if there is no answer.
 
 #### Required
 
@@ -257,7 +276,7 @@ The fewer source ports the client uses, the easier it is to forge answers to it,
 
 #### Queue and KCP tuning
 
-These flags apply to all transports (UDP, DoH, DoT) on the client side. The server has the same flags.
+These flags apply to all transports (UDP, TCP, DoH, DoT) on the client side. The server has the same flags.
 
 | Flag                   | Description                                                        | Default |
 | ---------------------- | ------------------------------------------------------------------ | ------- |
@@ -319,7 +338,10 @@ The fingerprints `iOS`, `iOS_13`, `iOS_14`, `Safari`, and `Safari_16` do not wor
 
 ### Resolver notes
 
-- With `-dot`, use a resolver that can answer queries out of order ([RFC 7766, section 7](https://www.rfc-editor.org/rfc/rfc7766#section-7)). CoreDNS answers the queries of a connection one after another: downloads are slow and uploads time out.
+- With `-dot` and `-tcp`, use a resolver that can answer queries out of order ([RFC 7766, section 7](https://www.rfc-editor.org/rfc/rfc7766#section-7)). CoreDNS, dnsmasq (in many home routers), and dnsdist without `maxInFlight` answer the queries of a connection one after another: downloads are slow and uploads time out.
+- With `-dot` and `-tcp`, BIND works on at most 23 queries of a connection at the same time, and PowerDNS Recursor by default on 10. When the tunnel server is far away from such a resolver, uploads are much slower than with `-udp`.
+- Do not use `-tcp` with BIND 9.11. It mixes up the queries of a connection when it gets more than 23 at a time, so the client has to open a new one again and again.
+- With `-tcp`, Unbound (1.26) holds back an answer until the one before has arrived, so small requests take one more round trip to the resolver.
 - BIND 9.11 accepts only 512 bytes over UDP at first and after lost packets. Open TCP port 53 of the server for it: without TCP, small requests can then take more than a second.
 - `-record-type ns` behind BIND 9.18 or 9.20 needs `-max-num-labels 1` on the client, which more than halves the upload speed.
 - `-record-type caa` does not work through CoreDNS and AdGuard dnsproxy, because they remove backslashes from the data.
@@ -409,7 +431,7 @@ smux              (stream multiplexing)
 Noise             (encryption + authentication)
 KCP               (reliable delivery over datagrams)
 DNS messages
-DoH / DoT / UDP
+DoH / DoT / UDP / TCP
 ```
 
 An observer at the resolver level can see KCP headers but cannot read smux frames or application data.
@@ -441,7 +463,7 @@ If no key is provided, the server generates a temporary keypair on each start.
 
 ### Covertness
 
-DoH/DoT hides tunnel traffic from local network observers — they can see you're connecting to a resolver but not the tunnel destination or contents. An observer can likely infer from traffic volume that a tunnel is being used, but cannot determine the remote endpoint or read the contents. Without DoH/DoT (plaintext UDP), the tunnel is visible to anyone on the path, including its destination.
+DoH/DoT hides tunnel traffic from local network observers — they can see you're connecting to a resolver but not the tunnel destination or contents. An observer can likely infer from traffic volume that a tunnel is being used, but cannot determine the remote endpoint or read the contents. Without DoH/DoT (plaintext UDP or TCP), the tunnel is visible to anyone on the path, including its destination.
 
 Observers between the resolver and the tunnel server (including the resolver itself) can identify the tunnel and its destination, but cannot read the encrypted contents.
 
@@ -458,7 +480,7 @@ Downstream (server → client) payload depends on the UDP response size. The `-m
 ```
 
 - Default: `1232` bytes (safe for most EDNS(0) resolvers)
-- Larger: the tunnel connects, but larger transfers stop behind resolvers that accept only smaller responses, and many accept at most 1232 bytes. Only with `-dot` or `-doh` and an open TCP port 53 of the server do they work. Above about 1452 bytes, responses are also split into IP fragments, which some networks drop. The maximum is `4096`.
+- Larger: the tunnel connects, but larger transfers stop behind resolvers that accept only smaller responses, and many accept at most 1232 bytes. Only with `-dot`, `-doh` or `-tcp` and an open TCP port 53 of the server do they work. Above about 1452 bytes, responses are also split into IP fragments, which some networks drop. The maximum is `4096`.
 - Smaller: less bandwidth, but some resolvers accept only `512` bytes
 
 With the record types `cname`, `ns`, `mx` and `srv`, responses are small anyway, and a larger `-mtu` does not make room for more data.
