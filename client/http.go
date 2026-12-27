@@ -62,10 +62,19 @@ const (
 	maxRetryAfter = 10 * time.Second
 )
 
-// maxPause limits the pause that a Retry-After header asks for. In a censored network, the
+// How long a pause that a Retry-After header asks for may last. In a censored network, the
 // resolver or somebody on the way may lie about it, and a date is wrong if a clock is. So
-// the client tries again after this time.
-const maxPause = 30 * time.Second
+// the client tries again after firstMaxPause. But the block may be real, and every request
+// may start it again. So when the resolver still refuses requests after a pause that was
+// shorter than it had asked for, the next one may last twice as long, up to lastMaxPause.
+//
+// After enoughAnswers good answers in a row, that starts over. A few are not enough,
+// because a resolver may let some requests through between two blocks.
+const (
+	firstMaxPause = 15 * time.Second
+	lastMaxPause  = 2 * time.Minute
+	enoughAnswers = 20
+)
 
 // firstAnswer is how long the first request after a pause goes alone if it gets no answer.
 const firstAnswer = 1 * time.Second
@@ -93,11 +102,19 @@ type dohLimit struct {
 	// queries; queries are buffered or dropped until that time. notBefore
 	// is set when we get a 429 Too Many Requests HTTP response or other
 	// unexpected status code that causes us to need to slow down. It is set
-	// according to the Retry-After header if available, but at most maxPause
-	// in the future, otherwise it is set to retryAfter in the future.
+	// according to the Retry-After header if available, but at most
+	// longestPause in the future, otherwise it is set to retryAfter in the
+	// future.
 	notBefore  time.Time
 	asked      bool // whether notBefore comes from a Retry-After header
 	retryAfter time.Duration
+
+	// maxPause limited the last pause that the resolver has asked for, and cut is
+	// whether that made it shorter. answers counts the good answers since the last
+	// pause. After enoughAnswers, maxPause is zero, as without a pause.
+	maxPause time.Duration
+	cut      bool
+	answers  int
 
 	refusing bool      // since the last pause began, until the next good answer
 	tried    time.Time // when mayTry last returned true
@@ -156,6 +173,18 @@ func (l *dohLimit) pause() (left time.Duration, asked bool) {
 	l.lock.Lock()
 	defer l.lock.Unlock()
 	return time.Until(l.notBefore), l.asked
+}
+
+// longestPause returns how long a pause may last that the resolver asks for when it refuses
+// a request that was sent at the time sent. The caller holds l.lock.
+func (l *dohLimit) longestPause(sent time.Time) time.Duration {
+	switch {
+	case l.maxPause == 0:
+		return firstMaxPause
+	case !l.cut, sent.Before(l.notBefore): // or it was already under way when the last pause began
+		return l.maxPause
+	}
+	return min(2*l.maxPause, lastMaxPause)
 }
 
 // mayTry returns whether a request may be sent at the time now. After a pause, the
@@ -437,6 +466,11 @@ func (c *HTTPPacketConn) send(conn *dohConn, p []byte) (int, error) {
 		if !start.Before(c.limit.notBefore) {
 			c.limit.retryAfter = 0
 			c.limit.refusing = false
+			if c.limit.maxPause > 0 {
+				if c.limit.answers++; c.limit.answers >= enoughAnswers {
+					c.limit.maxPause = 0
+				}
+			}
 		}
 		c.limit.lock.Unlock()
 		ct := resp.Header.Get("Content-Type")
@@ -499,9 +533,14 @@ func (c *HTTPPacketConn) send(conn *dohConn, p []byte) (int, error) {
 			retryAfter = now.Add(c.limit.retryAfter)
 		}
 		wait, running := retryAfter.Sub(now), c.limit.notBefore.Sub(now)
-		pause := min(wait, maxPause)
+		longest := c.limit.longestPause(start)
+		pause := min(wait, longest)
 		if pause > 0 && pause >= running {
 			c.limit.notBefore, c.limit.asked, c.limit.refusing = now.Add(pause), asked, true
+			c.limit.answers = 0
+			if asked {
+				c.limit.maxPause, c.limit.cut = longest, pause < wait
+			}
 		}
 		// Not while logging: a log hook of the program may connect again.
 		c.limit.lock.Unlock()

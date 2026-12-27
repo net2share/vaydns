@@ -16,6 +16,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/net2share/vaydns/dns"
@@ -1046,7 +1047,7 @@ func TestDoHPauseAfterReconnect(t *testing.T) {
 	defer func() { log.StandardLogger().ReplaceHooks(hooks) }()
 	again := make(chan error, 1)
 	log.AddHook(hookFunc(func(message string) {
-		if strings.HasSuffix(message, "ceasing sending for 30s (the resolver asked for 1h0m0s)") {
+		if strings.HasSuffix(message, "ceasing sending for 15s (the resolver asked for 1h0m0s)") {
 			refuse.Store(false)
 			again <- tunnel.InitiateResolverConnection()
 		}
@@ -1065,6 +1066,193 @@ func TestDoHPauseAfterReconnect(t *testing.T) {
 	conn.limit.notBefore, conn.limit.tried = time.Now(), time.Time{}
 	conn.limit.lock.Unlock()
 	exchange(t, conn, 1)
+}
+
+// A reconnect or a new start must not shorten the next pause. Another resolver has nothing
+// to do with it.
+func TestDoHPauseAfterNewStart(t *testing.T) {
+	srv := newDoHServer(t, "http", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Retry-After", "3600")
+		w.WriteHeader(http.StatusTooManyRequests)
+	})
+	tunnel := dohTunnel(t, srv.URL, nil)
+	defer tunnel.Close()
+	for i, test := range []struct {
+		path     string
+		expected time.Duration
+	}{
+		{"", firstMaxPause},
+		{"", 2 * firstMaxPause},
+		{"/other", firstMaxPause},
+	} {
+		tunnel.Close()
+		tunnel.Resolver.ResolverAddr = srv.URL + test.path
+		conn := connect(t, tunnel)
+		conn.limit.lock.Lock()
+		conn.limit.notBefore = time.Now() // the last pause has ended
+		conn.limit.lock.Unlock()
+		start := time.Now()
+		if _, err := conn.send(conn.conns[0], []byte("query")); err != nil {
+			t.Fatal(err)
+		}
+		if end := conn.limit.notBefore; end.Before(start.Add(test.expected)) || end.After(time.Now().Add(test.expected)) {
+			t.Errorf("start %d: pause of %v, expected %v", i, end.Sub(start), test.expected)
+		}
+	}
+}
+
+// refusingResolver is a DoH resolver on the clock of a synctest bubble. It answers a
+// request if passes returns true, and refuses it otherwise.
+type refusingResolver struct {
+	passes     func(now time.Time) bool
+	retryAfter string
+
+	lock     sync.Mutex
+	start    time.Time
+	refused  []time.Duration // when, without those that came within a second
+	requests int             // that were refused
+	answered time.Duration   // when a request got the first good answer
+}
+
+func (r *refusingResolver) RoundTrip(req *http.Request) (*http.Response, error) {
+	time.Sleep(50 * time.Millisecond)
+	r.lock.Lock()
+	defer r.lock.Unlock()
+	now := time.Now()
+	since := now.Sub(r.start).Truncate(time.Second)
+	w := httptest.NewRecorder()
+	if r.passes(now) {
+		if r.answered == 0 {
+			r.answered = since
+		}
+		answer(w)
+		return w.Result(), nil
+	}
+	r.requests++
+	if n := len(r.refused); n == 0 || since > r.refused[n-1]+time.Second {
+		r.refused = append(r.refused, since)
+	}
+	if r.retryAfter != "" {
+		w.Header().Set("Retry-After", r.retryAfter)
+	}
+	w.WriteHeader(http.StatusTooManyRequests)
+	return w.Result(), nil
+}
+
+// send sends messages through conn for some time.
+func (r *refusingResolver) send(conn *HTTPPacketConn, d time.Duration) {
+	for start := time.Now(); time.Since(start) < d; time.Sleep(10 * time.Millisecond) {
+		conn.WriteTo([]byte("query"), turbotunnel.DummyAddr{})
+	}
+}
+
+// A resolver may begin a block again with each request that it refuses. The client must
+// wait longer and longer until it gets out of it, but not long when the resolver only
+// asks for that.
+func TestDoHPausesDuringBlock(t *testing.T) {
+	const s = time.Second
+	for _, test := range []struct {
+		name       string
+		block      time.Duration
+		renewed    bool
+		retryAfter string
+		refused    []time.Duration // when requests are refused
+		answered   time.Duration   // when they work again
+	}{
+		{"wrong Retry-After", s, false, "3600", []time.Duration{0}, 15 * s},
+		{"short, renewed", 14 * s, true, "14", []time.Duration{0}, 14 * s},
+		{"60 s, renewed", 60 * s, true, "60", []time.Duration{0, 15 * s, 45 * s}, 105 * s},
+		{"120 s, renewed", 2 * time.Minute, true, "3600", []time.Duration{0, 15 * s, 45 * s, 105 * s}, 225 * s},
+		{"100 s, not renewed", 100 * s, false, "3600", []time.Duration{0, 15 * s, 45 * s}, 105 * s},
+		{"10 minutes, not renewed", 10 * time.Minute, false, "3600",
+			[]time.Duration{0, 15 * s, 45 * s, 105 * s, 225 * s, 345 * s, 465 * s, 585 * s}, 705 * s},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				r := &refusingResolver{retryAfter: test.retryAfter, start: time.Now()}
+				until := r.start.Add(test.block)
+				r.passes = func(now time.Time) bool {
+					if !now.Before(until) {
+						return true
+					}
+					if test.renewed {
+						until = now.Add(test.block)
+					}
+					return false
+				}
+				conn := newHTTPPacketConn([]http.RoundTripper{r}, new(dohLimit), numDoHConns, requestsPerConn, 100, turbotunnel.QueueOverflowDrop)
+				r.send(conn, test.answered+10*s)
+				conn.Close()
+				conn.running.Wait()
+				// Each pause begins when the refusal arrives, so they last a little longer.
+				if !slices.EqualFunc(r.refused, test.refused, about) || !about(r.answered, test.answered) {
+					t.Errorf("requests refused after %v, answered after %v, expected %v and %v", r.refused, r.answered, test.refused, test.answered)
+				}
+				// Before the first pause, several are under way, and after the others one goes first.
+				if most := requestsPerConn + len(test.refused) - 1; r.requests > most {
+					t.Errorf("%d requests refused, expected at most %d", r.requests, most)
+				}
+			})
+		})
+	}
+}
+
+// A few good answers between two refusals do not mean that the resolver has stopped to
+// refuse requests. After enoughAnswers, a wrong Retry-After must not cost much again.
+func TestDoHGoodAnswersAfterPause(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		r := &refusingResolver{start: time.Now()}
+		conn := newHTTPPacketConn([]http.RoundTripper{r}, new(dohLimit), 1, 1, 1, turbotunnel.QueueOverflowDrop)
+		defer conn.Close()
+		send := func() {
+			if _, err := conn.send(conn.conns[0], []byte("query")); err != nil {
+				t.Error(err)
+			}
+		}
+		refused := func(retryAfter string) time.Duration {
+			t.Helper()
+			r.passes, r.retryAfter = func(time.Time) bool { return false }, retryAfter
+			send()
+			left, _ := conn.limit.pause()
+			return left
+		}
+		answered := func(n int) {
+			r.passes = func(time.Time) bool { return true }
+			for range n {
+				send()
+			}
+		}
+		for i, step := range []struct {
+			answers  int // since the last pause
+			expected time.Duration
+		}{
+			{0, firstMaxPause},
+			{0, 2 * firstMaxPause},
+			{enoughAnswers - 1, 4 * firstMaxPause},
+			{1, lastMaxPause},
+			{enoughAnswers, firstMaxPause},
+			{enoughAnswers + 1, firstMaxPause},
+			{enoughAnswers - 1, 2 * firstMaxPause},
+		} {
+			answered(step.answers)
+			if pause := refused("3600"); pause != step.expected {
+				t.Errorf("step %d: pause of %v after %d good answers, expected %v", i, pause, step.answers, step.expected)
+			}
+			answered(enoughAnswers) // sent before the pause has ended, so they do not count
+			time.Sleep(step.expected)
+		}
+		answered(enoughAnswers - 1)
+		time.Sleep(refused("")) // so the good answers are not in a row
+		answered(enoughAnswers - 1)
+		if pause := refused("3600"); pause != 4*firstMaxPause {
+			t.Errorf("pause of %v after a refusal without Retry-After, expected %v", pause, 4*firstMaxPause)
+		}
+	})
+}
+
+// about returns whether a pause that should end at the time expected has ended at the time got.
+func about(got, expected time.Duration) bool {
+	return got >= expected && got <= expected+2*time.Second
 }
 
 // After a pause, the resolver may still refuse everything, so it must not get many
@@ -1426,18 +1614,27 @@ func TestDoHPauseAfterError(t *testing.T) {
 		{200, "", none, same},
 		{429, "0", none, same},
 		{429, "", none, 1 * time.Second},
-		{429, "30", running, 30 * time.Second},
+		{429, "15", running, 15 * time.Second},
 		{429, "5", running, same},
-		{429, "30", none, 30 * time.Second},
+		{429, "15", none, 15 * time.Second},
 		{429, "", none, 2 * time.Second},
 		{429, "nonsense", none, 4 * time.Second},
-		{429, "29", none, 29 * time.Second},
-		{503, "3600", none, maxPause},
-		{503, "3600", none, maxPause}, // still refused after the pause
-		{503, "4294967295", none, maxPause},
+		{429, "14", none, 14 * time.Second},
+		// None of these pauses was shorter than the resolver has asked for.
+		{503, "3600", none, 15 * time.Second},
+		{503, "3600", running, 15 * time.Second},
+		{503, "3600", ended, 15 * time.Second},
+		{503, "4294967295", none, 30 * time.Second}, // still refused after the pause
+		{503, "3600", running, 30 * time.Second},
 		{503, "99999999999999999999", none, 8 * time.Second}, // like nonsense
-		{503, "Fri, 31 Dec 9999 23:59:59 GMT", none, maxPause},
+		{503, "20", none, 20 * time.Second},
+		{503, "Fri, 31 Dec 9999 23:59:59 GMT", none, 1 * time.Minute},
 		{503, "Fri, 31 Dec 1999 23:59:59 GMT", none, same},
+		{503, "3600", none, 2 * time.Minute},
+		{503, "3600", none, 2 * time.Minute},
+		{503, "119", none, 119 * time.Second},
+		{503, "40", none, 40 * time.Second},
+		{503, "40", running, 40 * time.Second}, // not measured against a shorter limit
 	} {
 		status, header, pause = step.status, http.Header{}, step.pause
 		if step.retryAfter != "" {
