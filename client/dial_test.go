@@ -1463,7 +1463,7 @@ func TestCloseDuringOpen(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			opening := make(chan struct{})
-			conn := newQueueConn(nil)
+			conn := newQueueConn(func([]byte, chan<- []byte) error { return nil })
 			tunnel := openTunnel(t, func(ctx context.Context) (net.PacketConn, error) {
 				close(opening)
 				<-ctx.Done()
