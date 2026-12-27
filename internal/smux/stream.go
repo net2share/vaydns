@@ -203,7 +203,13 @@ func (s *stream) tryReadV2(b []byte) (n int, err error) {
 
 	select {
 	case <-s.die:
-		return 0, io.EOF
+		// VayDNS: the session may be lost, so this is the end only if the peer has said so.
+		select {
+		case <-s.chFinEvent:
+			return 0, io.EOF
+		default:
+			return 0, io.ErrClosedPipe
+		}
 	default:
 		return 0, ErrWouldBlock
 	}
@@ -318,6 +324,14 @@ func (s *stream) writeToV2(w io.Writer) (n int64, err error) {
 
 // sendWindowUpdate sends a window update command to the peer.
 func (s *stream) sendWindowUpdate(consumed uint32) error {
+	// VayDNS: a peer that has finished needs none, and the session may have ended,
+	// which must not keep the reader from the rest of the data.
+	select {
+	case <-s.chFinEvent:
+		return nil
+	default:
+	}
+
 	var timer *time.Timer
 	var deadline <-chan time.Time
 	if d, ok := s.readDeadline.Load().(time.Time); ok && !d.IsZero() {
@@ -345,9 +359,9 @@ func (s *stream) waitRead() error {
 		deadline = timer.C
 	}
 
+	// VayDNS: check this first and alone. Once the peer has finished, all data is
+	// here, and the end of the session is no error.
 	select {
-	case <-s.chReaderWakeup: // notify some data has arrived, or closed
-		return nil
 	case <-s.chFinEvent:
 		// BUGFIX(xtaci): Fix for https://github.com/xtaci/smux/issues/82
 		s.bufferLock.Lock()
@@ -356,6 +370,14 @@ func (s *stream) waitRead() error {
 			return nil
 		}
 		return io.EOF
+	default:
+	}
+
+	select {
+	case <-s.chReaderWakeup: // notify some data has arrived, or closed
+		return nil
+	case <-s.chFinEvent: // the next call checks the buffers
+		return nil
 	case <-s.sess.chSocketReadError:
 		return s.sess.socketReadError.Load().(error)
 	case <-s.sess.chProtoError:

@@ -54,7 +54,14 @@ if err != nil {
 return useStream(stream) // your code; stream is a net.Conn
 ```
 
-Each `Initiate*` method sets up one layer of the protocol stack, and returns an error if the layer below is missing. `OpenStream()` returns a `net.Conn`. Unlike a TCP connection, it has no `CloseWrite`, so one direction cannot be closed alone, and its `LocalAddr()` and `RemoteAddr()` return nil. `t.Handle(conn)` forwards a local `*net.TCPConn` through a new stream, and returns when both are done. It does not close `conn`.
+Each `Initiate*` method sets up one layer of the protocol stack, and returns an error if the layer below is missing. `OpenStream()` returns a `net.Conn`. Unlike a TCP connection, it has no `CloseWrite`, so one direction cannot be closed alone. `t.Handle(conn)` forwards a local `*net.TCPConn` through a new stream, and returns when both are done. It does not close `conn`.
+
+The addresses of a stream are only names: `RemoteAddr()` is the tunnel domain with port 0, and `LocalAddr()` the session and the number of the stream, as in the log. Errors are like those of a TCP connection:
+
+- `net.ErrClosed`: the stream or the tunnel was closed, or the session is lost. `Read` returns `io.EOF` only when the server has closed the stream; `Write` returns it then, too.
+- `os.ErrDeadlineExceeded`: a deadline has passed. Close the stream if it was a `Write`: a part of the data may still be sent, and the returned number of bytes does not count it.
+
+Test for them with `errors.Is`. The text of an error contains the tunnel domain; remove it if your users share their logs.
 
 ### Managed API
 
