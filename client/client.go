@@ -770,7 +770,7 @@ func (t *Tunnel) OpenStream() (net.Conn, error) {
 		return nil, err
 	}
 	log.Debugf("stream %08x:%d ready", conv, stream.ID())
-	return stream, nil
+	return newStreamConn(stream, conv, t.TunnelServer.Addr), nil
 }
 
 // Handle forwards data between a local TCP connection and a tunnel stream.

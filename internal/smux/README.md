@@ -1,7 +1,9 @@
-This is [smux](https://github.com/xtaci/smux) v1.5.50 without its tests, with one change in `shaper.go` (`shaperQueue.Pop`).
+This is [smux](https://github.com/xtaci/smux) v1.5.50 without its tests, with a few changes, marked with "VayDNS".
 
-Without it, a stream that has a window update and data to send at the same time can wait as long as other streams are busy (https://github.com/xtaci/smux/issues/131). Then new connections through the tunnel get no answer beside a few downloads.
+`shaper.go`: without the change in `Pop`, a stream that has a window update and data to send at the same time can wait as long as other streams are busy (https://github.com/xtaci/smux/issues/131). Then new connections through the tunnel get no answer beside a few downloads. The fix is merged there (https://github.com/xtaci/smux/pull/130), but not in v1.5.63.
+
+`stream.go`: the changes are for streams whose session ends. Without them, `Read` could return `io.EOF` although the peer had not sent everything, and an error although it had, in the second case without the rest of the data. Newer versions have the first of these.
 
 Newer versions do not suit VayDNS as they are. Since v1.5.54, `Write` does not end when the peer closes the stream. So each cancelled download would stay open in the server until the session ends.
 
-Go back to the original package when it has a fix for the first problem and the second one is solved. `TestSmallRequestBesideDownloads` and `TestWriteAfterPeerClosed` check them.
+Go back to the original package when a release has the fix for the shaper, `Write` ends when the peer closes the stream, and the changes in `stream.go` are not needed any more. `TestSmallRequestBesideDownloads`, `TestWriteAfterPeerClosed` and, in the client, `TestReadAfterSession` check that.
