@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/tls"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"io"
 	log "github.com/sirupsen/logrus"
@@ -16,8 +17,8 @@ import (
 	"github.com/net2share/vaydns/turbotunnel"
 )
 
-// dialTimeout limits one attempt to connect to a DoT resolver, or to a DoH one with
-// uTLS.
+// dialTimeout limits one attempt to connect to a TCP or DoT resolver, or to a DoH one
+// with uTLS.
 const dialTimeout = 30 * time.Second
 
 // tlsHandshakeTimeout limits the TLS handshake with a DoT or DoH resolver. Some
@@ -28,7 +29,17 @@ const dialTimeout = 30 * time.Second
 // an earlier test may still run then.
 var tlsHandshakeTimeout atomic.Int64
 
-func init() { tlsHandshakeTimeout.Store(int64(10 * time.Second)) }
+// answerTimeout limits how long a TCP or DoT connection is used without any answer. Some
+// networks let a connection through but no messages, or drop it later without a word. The
+// limit is longer than the 10 seconds after which BIND gives up a query, and shorter than
+// the time after which a session ends by default, so that the session can go on. It is
+// variable like tlsHandshakeTimeout.
+var answerTimeout atomic.Int64
+
+func init() {
+	tlsHandshakeTimeout.Store(int64(10 * time.Second))
+	answerTimeout.Store(int64(11 * time.Second))
+}
 
 // handshakeTLS calls handshake with a context that ends after
 // tlsHandshakeTimeout, and adds addr to the error.
@@ -69,24 +80,28 @@ func dialTLS(ctx context.Context, dial dialFunc, network, addr string) (net.Conn
 	return tlsConn, nil
 }
 
-// TLSPacketConn is a TLS- and TCP-based transport for DNS messages, used for
-// DNS over TLS (DoT). Its WriteTo and ReadFrom methods exchange DNS messages
-// over a TLS channel, prefixing each message with a two-octet length field as
-// in DNS over TCP.
+// TLSPacketConn is a TCP-based transport for DNS messages, used for DNS over TLS
+// (DoT) and for plain DNS over TCP. Its WriteTo and ReadFrom methods exchange DNS
+// messages over a connection, prefixing each message with a two-octet length
+// field. It is the dial function that adds the TLS, or does not.
 //
 // TLSPacketConn deals only with already formatted DNS messages. It does not
 // handle encoding information into the messages. That is rather the
 // responsibility of DNSPacketConn.
 //
+// https://tools.ietf.org/html/rfc7766
 // https://tools.ietf.org/html/rfc7858
 type TLSPacketConn struct {
 	// QueuePacketConn is the direct receiver of ReadFrom and WriteTo calls.
 	// recvLoop and sendLoop take the messages out of the receive and send
 	// queues and actually put them on the network.
 	*turbotunnel.QueuePacketConn
-	connMu sync.Mutex
-	conn   net.Conn
-	cancel context.CancelFunc // ends an attempt to connect, or the pause before it
+	addr        string // of the resolver, for the log
+	connMu      sync.Mutex
+	conn        net.Conn
+	cancel      context.CancelFunc        // ends an attempt to connect, or the pause before it
+	waiting     atomic.Pointer[time.Time] // when the first message after the last answer was sent
+	lastWarning time.Time                 // about the end of a connection
 }
 
 // How long to wait before the next attempt to connect when the last one failed,
@@ -113,15 +128,15 @@ func NewTLSPacketConn(addr string, dialTLSContext func(ctx context.Context, netw
 }
 
 // newTLSPacketConn is like NewTLSPacketConn, but the first attempt to connect also ends
-// with connecting. Its values are passed on to dialTLSContext.
-func newTLSPacketConn(connecting context.Context, addr string, dialTLSContext func(ctx context.Context, network, addr string) (net.Conn, error), queueSize int, overflowMode turbotunnel.QueueOverflowMode) (*TLSPacketConn, error) {
+// with connecting. Its values are passed on to dialContext, which adds TLS for DoT.
+func newTLSPacketConn(connecting context.Context, addr string, dialContext func(ctx context.Context, network, addr string) (net.Conn, error), queueSize int, overflowMode turbotunnel.QueueOverflowMode) (*TLSPacketConn, error) {
 	ctx, cancel := context.WithCancel(context.WithoutCancel(connecting)) // until Close
 	dial := func(ctx context.Context) (net.Conn, error) {
 		ctx, cancel := context.WithTimeout(ctx, dialTimeout)
 		defer cancel()
-		return dialTLSContext(ctx, "tcp", addr)
+		return dialContext(ctx, "tcp", addr)
 	}
-	// We maintain one TLS connection at a time, and redial it after it has
+	// We maintain one connection at a time, and redial it after it has
 	// ended. We do the first dial here, outside the goroutine, so that any
 	// immediate and permanent connection errors are reported directly to the
 	// caller of NewTLSPacketConn.
@@ -132,6 +147,7 @@ func newTLSPacketConn(connecting context.Context, addr string, dialTLSContext fu
 	}
 	c := &TLSPacketConn{
 		QueuePacketConn: turbotunnel.NewQueuePacketConn(turbotunnel.DummyAddr{}, 0, queueSize, overflowMode),
+		addr:            addr,
 		cancel:          cancel,
 	}
 	c.setConn(conn)
@@ -144,7 +160,7 @@ func newTLSPacketConn(connecting context.Context, addr string, dialTLSContext fu
 			}
 			c.clearConn(conn)
 
-			// Whenever the TLS connection dies, redial a new one, but only
+			// Whenever the connection dies, redial a new one, but only
 			// when there is something to send. Many resolvers soon end a
 			// connection that is idle.
 			pause := time.After(delay)
@@ -167,7 +183,7 @@ func newTLSPacketConn(connecting context.Context, addr string, dialTLSContext fu
 					break
 				}
 				if ctx.Err() == nil {
-					log.Errorf("dial tls: %v; retrying in %v", err, delay)
+					log.Errorf("cannot connect to the resolver: %v; retrying in %v", err, delay)
 				}
 				pause = time.After(delay)
 			}
@@ -181,20 +197,32 @@ func newTLSPacketConn(connecting context.Context, addr string, dialTLSContext fu
 // closes conn. The message first, if it is not nil, is sent before those in the
 // outgoing queue. exchange reports whether any message was received.
 func (c *TLSPacketConn) exchange(conn net.Conn, first []byte) bool {
-	received := false
-	recvDone := make(chan struct{})
+	c.waiting.Store(nil)
+	received, silent := false, false
+	var recvErr error
+	recvDone, watchDone := make(chan struct{}), make(chan struct{})
 	go func() {
-		var err error
-		received, err = c.recvLoop(conn)
-		if err != nil {
-			log.Errorf("recvLoop: %v", err)
-		}
+		received, recvErr = c.recvLoop(conn)
 		close(recvDone)
 		conn.Close() // ends sendLoop, if it waits in a write
 	}()
-	err := c.sendLoop(conn, first, recvDone)
-	if err != nil {
-		log.Errorf("sendLoop: %v", err)
+	go func() {
+		defer close(watchDone)
+		limit := time.Duration(answerTimeout.Load())
+		tick := time.NewTicker(limit / 10)
+		defer tick.Stop()
+		for last := time.Now(); !silent; last = time.Now() {
+			select {
+			case <-recvDone:
+				return
+			case <-tick.C:
+				silent = c.isSilent(limit, time.Since(last)-limit/10)
+			}
+		}
+		conn.Close()
+	}()
+	sendErr := c.sendLoop(conn, first, recvDone)
+	if sendErr != nil {
 		// The resolver has probably ended the connection. Its last
 		// answers may not have been read yet.
 		timer := time.AfterFunc(time.Second, func() { conn.Close() })
@@ -203,7 +231,70 @@ func (c *TLSPacketConn) exchange(conn net.Conn, first []byte) bool {
 	}
 	conn.Close() // ends recvLoop, if it has not ended yet
 	<-recvDone
+	<-watchDone
+	var err error
+	for _, e := range []error{sendErr, recvErr} { // Only one of them may know of a reset.
+		if e != nil && !errors.Is(e, net.ErrClosed) {
+			err = e
+		}
+	}
+	c.logEnd(err, silent, received)
 	return received
+}
+
+// isSilent returns whether there has been no answer for limit. late is by how much the call
+// is too late. If it is much, the whole program was stopped for some time, for example by
+// the system of a phone, and what has arrived since then is not read yet. Then the
+// connection has resumeTime for that.
+func (c *TLSPacketConn) isSilent(limit, late time.Duration) bool {
+	since := c.waiting.Load()
+	if since == nil || time.Since(*since) < limit {
+		return false
+	}
+	if late > time.Second {
+		resumed := time.Now().Add(resumeTime - limit)
+		c.waiting.CompareAndSwap(since, &resumed)
+		return false
+	}
+	return true
+}
+
+// logEnd logs why a connection has ended. A resolver may end all of them, so there is only
+// one warning in networkErrorWarnInterval.
+func (c *TLSPacketConn) logEnd(err error, silent, received bool) {
+	var message string
+	switch {
+	case c.isClosed():
+		return
+	case silent:
+		message = fmt.Sprintf("no answer from the resolver at %s for %v, connecting again", c.addr, time.Duration(answerTimeout.Load()))
+	case errors.Is(err, errNoAnswer):
+		message = fmt.Sprintf("%v from the resolver at %s, connecting again", err, c.addr)
+	case !received && c.waiting.Load() != nil:
+		message = fmt.Sprintf("the resolver at %s has ended the connection without an answer", c.addr)
+		if err != nil {
+			message += ": " + err.Error()
+		}
+	case err != nil:
+		message = fmt.Sprintf("connection to the resolver at %s: %v", c.addr, err)
+	default:
+		return // Many resolvers end a connection after some time.
+	}
+	if time.Since(c.lastWarning) < networkErrorWarnInterval {
+		log.Debug(message)
+		return
+	}
+	log.Warn(message)
+	c.lastWarning = time.Now()
+}
+
+func (c *TLSPacketConn) isClosed() bool {
+	select {
+	case <-c.Closed():
+		return true
+	default:
+		return false
+	}
 }
 
 func (c *TLSPacketConn) setConn(conn net.Conn) {
@@ -230,7 +321,7 @@ func (c *TLSPacketConn) closeActiveConn() {
 	}
 }
 
-// Close tears down both the packet queue and any active TLS connection,
+// Close tears down both the packet queue and any active connection,
 // ensuring the reconnect goroutine exits.
 func (c *TLSPacketConn) Close() error {
 	// This comes first, because the end of the connection makes the
@@ -255,14 +346,43 @@ func (c *TLSPacketConn) recvLoop(conn net.Conn) (bool, error) {
 			}
 			return received, err
 		}
+		if err := checkAnswer(br, length); err != nil {
+			return received, err
+		}
 		p := make([]byte, int(length))
 		_, err = io.ReadFull(br, p)
 		if err != nil {
 			return received, err
 		}
+		c.waiting.Store(nil)
 		c.QueuePacketConn.QueueIncoming(p, turbotunnel.DummyAddr{})
 		received = true
 	}
+}
+
+// errNoAnswer means that something else than an answer to one of our queries has come.
+var errNoAnswer = errors.New("got something that is no answer to a query")
+
+// checkAnswer returns an error if the next message, of the given length, cannot be an
+// answer to one of ours. When a forged answer has taken the place of a part of a real one,
+// the client reads all that follows from the wrong place on. BIND 9.11 does the same with
+// our queries when it gets too many of them, and answers with FORMERR and no question. The
+// connection is of no use after that.
+func checkAnswer(br *bufio.Reader, length uint16) error {
+	const headerLen, formErr = 12, 1
+	if length < headerLen {
+		return errNoAnswer
+	}
+	header, err := br.Peek(6) // the ID, the flags and the number of questions
+	if err != nil {
+		return err
+	}
+	isResponse := header[2]&0xf8 == 0x80 // an answer to a normal query, by the flag QR and the opcode
+	questions := binary.BigEndian.Uint16(header[4:])
+	if !isResponse || questions > 1 || questions == 0 && header[3]&0xf == formErr {
+		return errNoAnswer
+	}
+	return nil
 }
 
 // sendLoop writes the message first, if it is not nil, and then those from the
@@ -290,6 +410,10 @@ func (c *TLSPacketConn) sendLoop(conn net.Conn, first []byte, recvDone <-chan st
 				return nil
 			case p = <-outgoing:
 			}
+		}
+		if c.waiting.Load() == nil {
+			now := time.Now()
+			c.waiting.Store(&now)
 		}
 		length := uint16(len(p))
 		if int(length) != len(p) {

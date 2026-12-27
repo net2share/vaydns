@@ -81,6 +81,7 @@ size="-clientid-size $RELEASE_CLIENTID_SIZE"
 for resolver in bind unbound knot; do
     udp="-udp ${!resolver}:53"
     tunnel "client current, server current, $resolver" client "$client $udp -domain default.example.com -listen"
+    tunnel "client current, server current, $resolver, TCP" client "$client -tcp ${!resolver}:53 -domain default.example.com -listen"
     tunnel "client $RELEASE, server current, $resolver" client-released "$client $udp -domain sized.example.com -listen"
     tunnel "client dnstt, server current, $resolver" client-released "dnstt-client $udp -pubkey-file /keys/server.pub compat.example.com"
     [ $resolver = knot ] && continue # after timeouts, it gives up a server without DNS over TCP

@@ -93,6 +93,14 @@ func unreachableServers(t *testing.T) []unreachableServer {
 		close(handshake)
 	}()
 
+	dialingTCP := make(chan struct{})
+	var once sync.Once
+	noConnection := newTunnel(ResolverTypeTCP, "127.0.0.1:53")
+	noConnection.Resolver.DialContext = func(ctx context.Context, _, _ string) (net.Conn, error) {
+		once.Do(func() { close(dialingTCP) })
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}
 	noTransport := newTunnel(ResolverTypeDOT, "127.0.0.1:853")
 	noTransport.Resolver.DialerControl = func(string, string, syscall.RawConn) error { return syscall.ECONNREFUSED }
 	noSession := newTunnel(ResolverTypeUDP, silentUDP.LocalAddr().String())
@@ -100,6 +108,7 @@ func unreachableServers(t *testing.T) []unreachableServer {
 	return []unreachableServer{
 		{"TLS handshake", newTunnel(ResolverTypeDOT, silentTLS.Listener.Addr().String()), dialing},
 		{"noise handshake", newTunnel(ResolverTypeUDP, silentUDP.LocalAddr().String()), handshake},
+		{"TCP connection", noConnection, dialingTCP},
 		{"pause without a transport", noTransport, logged("transport rebuild failed")},
 		{"pause without a session", noSession, logged("session creation failed")},
 	}
@@ -290,7 +299,7 @@ func TestCloseDuringStep(t *testing.T) {
 		return errors.Join(tunnel.InitiateResolverConnection(), tunnel.InitiateDNSPacketConn(tunnel.TunnelServer.Addr),
 			tunnel.InitiateKCPConn(0), tunnel.InitiateNoiseChannel())
 	}
-	for _, test := range servers[:2] {
+	for _, test := range servers[:3] {
 		t.Run(test.name, func(t *testing.T) {
 			// A log hook of the program may use the tunnel.
 			log.AddHook(hookFunc(func(string) { test.tunnel.OpenStream() }))

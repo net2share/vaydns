@@ -94,7 +94,7 @@ To stop it, call `t.Close()` from another goroutine: it closes the listener and 
 
 | Type | Description |
 |------|-------------|
-| `Resolver` | DNS transport configuration (UDP, DoT, or DoH) |
+| `Resolver` | DNS transport configuration (UDP, TCP, DoT, or DoH) |
 | `TunnelServer` | Server domain + public key + wire protocol settings |
 | `Tunnel` | Main tunnel connection with session and timeout configuration |
 | `Outbound` | High-level API that takes lists of resolvers and servers, but uses only the first of each for now |
@@ -103,9 +103,12 @@ To stop it, call `t.Close()` from another goroutine: it closes the listener and 
 
 ```go
 client.ResolverTypeUDP  // plaintext UDP DNS
+client.ResolverTypeTCP  // plaintext DNS over TCP (RFC 7766), address such as "8.8.8.8:53"
 client.ResolverTypeDOT  // DNS over TLS (RFC 7858)
 client.ResolverTypeDOH  // DNS over HTTPS (RFC 8484)
 ```
+
+`ResolverTypeTCP` is for networks where UDP to port 53 does not work and DoT and DoH are blocked. It works like DoT, but without encryption, so it is as easy to recognise and to block as UDP. See the [README](../README.md#transport-pick-one) for which one to choose.
 
 ## TLS fingerprint
 
@@ -135,7 +138,7 @@ By default, the library opens its own sockets to the resolver. An app that is a 
 | Field of `Resolver` | For | What stays the same |
 |---|---|---|
 | `DialerControl` | changing a socket before it is used: `VpnService.protect`, `SO_MARK`, `SO_BINDTODEVICE` | everything |
-| `DialContext` | opening the connections yourself: through a proxy, or the network of another core | TLS fingerprints, DoT and DoH with their pauses and up to 4 connections, UDP workers |
+| `DialContext` | opening the connections yourself: through a proxy, or the network of another core | TLS fingerprints, TCP, DoT and DoH with their pauses and up to 4 connections, UDP workers |
 | `Open` | a transport of your own, or several resolvers | the session on top of it |
 
 Only one of them can be set, and a field that would then have no effect is an error when the tunnel connects. For example, `Open` replaces the whole resolver, so use `client.Resolver{Open: ...}` and not `NewResolver`. The exception is `DialerControl` with a `RoundTripper` of your own: that opens its own sockets, and `DialerControl` is not called.
@@ -161,7 +164,7 @@ resolver := client.Resolver{
 }
 ```
 
-It is called for every socket for UDP, DoT and DoH, after it is created and before it is connected, also for each address of a resolver that has several, and for the connection to a proxy from the environment, which only DoH with `Fingerprints = "none"` uses. If it returns an error, the socket is not used, and the client tries again later. Calls can overlap, so it has to be safe for parallel use. For DoT and DoH, `address` is that of the resolver. For UDP it is the local one, `:0`, because these sockets are not connected.
+It is called for every socket for UDP, TCP, DoT and DoH, after it is created and before it is connected, also for each address of a resolver that has several, and for the connection to a proxy from the environment, which only DoH with `Fingerprints = "none"` uses. If it returns an error, the socket is not used, and the client tries again later. Calls can overlap, so it has to be safe for parallel use. For TCP, DoT and DoH, `address` is that of the resolver. For UDP it is the local one, `:0`, because these sockets are not connected.
 
 By default, it is called for every UDP query, because each has a new socket. With `UDPQueriesPerSocket`, there are fewer. With `UDPSharedSocket`, it is called when the client connects or reconnects, and when sending fails, for example after a change of the network, up to once a second.
 
@@ -169,7 +172,7 @@ By default, it is called for every UDP query, because each has a new socket. Wit
 
 ### DialContext
 
-It has the form of `net.Dialer.DialContext`, and opens every connection: for `"udp"`, or for `"tcp"` below TLS and HTTP.
+It has the form of `net.Dialer.DialContext`, and opens every connection: for `"udp"`, or for `"tcp"` with the other types, also below TLS and HTTP.
 
 ```go
 resolver := client.Resolver{
@@ -324,7 +327,7 @@ func (c *roundRobin) Close() error {
 
 `Connect` returns a connection to the resolver, not a tunnel: the tunnel server is not asked. Give it the context of `Open`, as here, also when you replace a connection later. The context carries `PacketQueueSize` and `QueueOverflowMode` of the tunnel, its domain and record type for the filter against forged answers, and what also counts after a reconnect: the time that a DoH resolver has told the client to wait, and the TLS fingerprint that has worked.
 
-`Connect` returns an error for a DoT resolver that cannot be reached, so `openAll` tries again later. UDP and DoH open their connections only when there is something to send. The connection recovers from failures by itself, so a resolver that is gone just does not answer. Only with `UDPSharedSocket` and without `DialContext`, `ReadFrom` and `WriteTo` can return an error of the network. With UDP, it ignores answers that cannot be from the tunnel server, unless `UDPAcceptErrors` is set, so ordinary DNS queries may get no answer. Use a connection for one tunnel at a time: two would take the answers of each other. Close it when you no longer need it.
+`Connect` returns an error for a TCP or DoT resolver that cannot be reached, so `openAll` tries again later. UDP and DoH open their connections only when there is something to send. The connection recovers from failures by itself, so a resolver that is gone just does not answer. Only with `UDPSharedSocket` and without `DialContext`, `ReadFrom` and `WriteTo` can return an error of the network. With UDP, it ignores answers that cannot be from the tunnel server, unless `UDPAcceptErrors` is set, so ordinary DNS queries may get no answer. Use a connection for one tunnel at a time: two would take the answers of each other. Close it when you no longer need it.
 
 ## Configuration
 

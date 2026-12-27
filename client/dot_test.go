@@ -34,6 +34,27 @@ func writeMessage(conn net.Conn, p []byte) error {
 	return err
 }
 
+var lastID atomic.Uint32
+
+// query returns text behind the header of a DNS query. Only that matters to TLSPacketConn.
+func query(text string) []byte {
+	header := []byte{0, 0, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0}
+	binary.BigEndian.PutUint16(header, uint16(lastID.Add(1)))
+	return append(header, text...)
+}
+
+// textOf returns the text of a query or its answer.
+func textOf(message []byte) string { return string(message[min(12, len(message)):]) }
+
+// writeAnswer sends query back as an answer.
+func writeAnswer(conn net.Conn, query []byte) error {
+	if len(query) < 12 {
+		return io.ErrUnexpectedEOF
+	}
+	query[2] |= 0x80 // QR
+	return writeMessage(conn, query)
+}
+
 // dotServer accepts connections and calls handle for the nth one, from 1.
 func dotServer(t *testing.T, handle func(n int, conn *net.TCPConn)) string {
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
@@ -63,7 +84,7 @@ func end(conn *net.TCPConn) error {
 	conn.CloseWrite()
 	conn.SetReadDeadline(time.Now().Add(20 * time.Second))
 	if p, err := readMessage(conn); err == nil {
-		return fmt.Errorf("%q was sent after the end of the connection", p)
+		return fmt.Errorf("%q was sent after the end of the connection", textOf(p))
 	} else if err != io.EOF {
 		return fmt.Errorf("the client has not closed the connection: %v", err)
 	}
@@ -73,7 +94,7 @@ func end(conn *net.TCPConn) error {
 func echo(conn net.Conn) {
 	for {
 		p, err := readMessage(conn)
-		if err != nil || writeMessage(conn, p) != nil {
+		if err != nil || writeAnswer(conn, p) != nil {
 			return
 		}
 	}
@@ -100,7 +121,7 @@ func newDoTConn(t *testing.T, addr string, dial func(ctx context.Context, networ
 func keepSending(conn *TLSPacketConn) {
 	go func() {
 		for {
-			if _, err := conn.WriteTo([]byte("message"), turbotunnel.DummyAddr{}); err != nil {
+			if _, err := conn.WriteTo(query("message"), turbotunnel.DummyAddr{}); err != nil {
 				return
 			}
 			time.Sleep(time.Millisecond)
@@ -124,7 +145,7 @@ func mustEcho(t *testing.T, conn *TLSPacketConn, message string) {
 // expected.
 func mustReceive(t *testing.T, conn *TLSPacketConn, message, expected string) {
 	t.Helper()
-	if _, err := conn.WriteTo([]byte(message), turbotunnel.DummyAddr{}); err != nil {
+	if _, err := conn.WriteTo(query(message), turbotunnel.DummyAddr{}); err != nil {
 		t.Fatal(err)
 	}
 	result := make(chan string, 1)
@@ -135,7 +156,7 @@ func mustReceive(t *testing.T, conn *TLSPacketConn, message, expected string) {
 			result <- err.Error()
 			return
 		}
-		result <- string(buf[:n])
+		result <- textOf(buf[:n])
 	}()
 	select {
 	case got := <-result:
@@ -165,7 +186,7 @@ func TestDoTConnectionEndedByResolver(t *testing.T) {
 	addr := dotServer(t, func(_ int, conn *net.TCPConn) {
 		connections.Add(1)
 		p, err := readMessage(conn)
-		if err != nil || writeMessage(conn, p) != nil {
+		if err != nil || writeAnswer(conn, p) != nil {
 			return
 		}
 		ended <- end(conn)
@@ -225,7 +246,7 @@ func TestDoTNoPauseAfterAnswer(t *testing.T) {
 	ended := make(chan error, n)
 	addr := dotServer(t, func(_ int, conn *net.TCPConn) {
 		p, err := readMessage(conn)
-		if err != nil || writeMessage(conn, p) != nil {
+		if err != nil || writeAnswer(conn, p) != nil {
 			return
 		}
 		ended <- end(conn)
@@ -253,11 +274,11 @@ func TestDoTNoPauseAfterIdleTime(t *testing.T) {
 			if err != nil {
 				return
 			}
-			if string(p) == "end" {
+			if textOf(p) == "end" {
 				ended <- end(conn)
 				return
 			}
-			writeMessage(conn, p)
+			writeAnswer(conn, p)
 		}
 	})
 	conn := newDoTConn(t, addr, dialTCP)
@@ -265,7 +286,7 @@ func TestDoTNoPauseAfterIdleTime(t *testing.T) {
 	for i := 0; i < 4; i++ {
 		// The second of these connections ends without any answer.
 		for j := 0; j < 2; j++ {
-			conn.WriteTo([]byte("end"), turbotunnel.DummyAddr{})
+			conn.WriteTo(query("end"), turbotunnel.DummyAddr{})
 			if err := <-ended; err != nil {
 				t.Fatal(err)
 			}
@@ -346,7 +367,7 @@ func TestDoTNoDialAfterClose(t *testing.T) {
 		})
 		mustEcho(t, conn, "message")
 		for j := 0; j < 50; j++ {
-			conn.WriteTo([]byte("message"), turbotunnel.DummyAddr{})
+			conn.WriteTo(query("message"), turbotunnel.DummyAddr{})
 		}
 		conn.Close()
 		waitUntil(t, "the end of all goroutines", noDoTGoroutines)
@@ -465,7 +486,7 @@ func TestDoTConnectionEndedDuringWrite(t *testing.T) {
 		}
 		return dialTCP(ctx, network, addr)
 	})
-	if _, err := conn.WriteTo([]byte("lost"), turbotunnel.DummyAddr{}); err != nil {
+	if _, err := conn.WriteTo(query("lost"), turbotunnel.DummyAddr{}); err != nil {
 		t.Fatal(err)
 	}
 	mustEcho(t, conn, "message")
@@ -499,7 +520,7 @@ func TestDoTAnswerAfterFailedWrite(t *testing.T) {
 	go func() {
 		<-failed
 		time.Sleep(50 * time.Millisecond)
-		writeMessage(resolver, []byte("answer"))
+		writeAnswer(resolver, query("answer"))
 	}()
 	mustReceive(t, conn, "query", "answer")
 	mustEcho(t, conn, "message")
@@ -515,7 +536,7 @@ func TestDoTNothingSentAfterEnd(t *testing.T) {
 	recvDone := make(chan struct{})
 	close(recvDone)
 	for i := 0; i < 50; i++ {
-		c.WriteTo([]byte("message"), turbotunnel.DummyAddr{})
+		c.WriteTo(query("message"), turbotunnel.DummyAddr{})
 		for _, first := range [][]byte{nil, []byte("first")} {
 			if err := c.sendLoop(failingWriteConn{conn, make(chan struct{})}, first, recvDone); err != nil {
 				t.Fatal("a message was written")

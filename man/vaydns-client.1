@@ -13,7 +13,12 @@
 .Sh SYNOPSIS
 .
 .Nm
-.Op Fl doh Ar URL | Fl dot Ar HOST : Ns Ar PORT | Fl udp Ar HOST : Ns Ar PORT
+.Oo
+.Fl doh Ar URL |
+.Fl dot Ar HOST : Ns Ar PORT |
+.Fl tcp Ar HOST : Ns Ar PORT |
+.Fl udp Ar HOST : Ns Ar PORT
+.Oc
 .Op Fl pubkey Ar HEX | Fl pubkey-file Ar FILENAME
 .Fl domain Ar DOMAIN
 .Fl listen Ar LOCALADDR : Ns Ar LOCALPORT
@@ -35,7 +40,7 @@ running as the authoritative name server for the domain given by
 The DNS messages may be carried over
 DNS over HTTPS,
 DNS over TLS,
-or plaintext DNS over UDP.
+or plaintext DNS over UDP or TCP.
 The client automatically reconnects with exponential backoff
 when a session fails.
 .
@@ -44,6 +49,7 @@ when a session fails.
 You must use exactly one of the
 .Fl doh ,
 .Fl dot ,
+.Fl tcp ,
 or
 .Fl udp
 options,
@@ -68,6 +74,23 @@ are the TCP address of the DNS over TLS resolver.
 .Ar PORT
 is normally 853.
 .
+.It Fl tcp Ar HOST : Ns Ar PORT
+Use plaintext DNS over TCP.
+.Ar HOST
+and
+.Ar PORT
+are the TCP address of the DNS resolver.
+.Ar PORT
+is normally 53.
+This is for networks where UDP to port 53 is blocked, forged or throttled,
+and DNS over HTTPS and DNS over TLS are blocked.
+It is as easy to read and to recognise as
+.Fl udp ,
+and not all resolvers offer it.
+All queries go over one connection.
+The client opens a new one when the resolver ends it,
+and when there is no answer for 11 seconds.
+.
 .It Fl udp Ar HOST : Ns Ar PORT
 Use plaintext DNS over UDP.
 .Ar HOST
@@ -87,6 +110,9 @@ to revert to a single shared socket.
 .Pp
 With
 .Fl udp ,
+and with
+.Fl tcp
+if the server is v0.3.0 or later,
 you have the option of communicating directly with an instance of
 .Xr vaydns-server 1 ,
 without going through a recursive resolver.
@@ -475,8 +501,10 @@ and
 .
 The
 .Fl udp
-option is not covert,
-and is intended for debugging and special configurations.
+and
+.Fl tcp
+options are not covert,
+and are intended for debugging and special configurations.
 Only the
 .Fl doh
 and
@@ -487,7 +515,9 @@ because they encrypt DNS messages between
 and the recursive resolver.
 The
 .Fl udp
-mode sends plaintext DNS messages,
+and
+.Fl tcp
+modes send plaintext DNS messages,
 which reveal the use of a DNS tunnel by their special format.
 .Pp
 Even with

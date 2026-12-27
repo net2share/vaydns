@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"crypto/tls"
+	"encoding/binary"
 	"fmt"
 	"io"
 	stdlog "log"
@@ -121,7 +122,7 @@ func TestSettings(t *testing.T) {
 			output, status := runUntil(t, listening, test.Args...)
 			started := strings.Contains(output, listening)
 			expected := withFlagNames(test.Err)
-			if i := slices.IndexFunc(test.Args, func(arg string) bool { return arg == "-dot" || arg == "-doh" }); i >= 0 {
+			if i := slices.IndexFunc(test.Args, func(arg string) bool { return arg == "-tcp" || arg == "-dot" || arg == "-doh" }); i >= 0 {
 				expected = strings.Replace(expected, "-udp", test.Args[i], 1)
 			}
 			if test.Err == "" && !started ||
@@ -211,6 +212,7 @@ func TestDefaults(t *testing.T) {
 		compat       bool
 	}{
 		{client.ResolverTypeUDP, []string{"-udp", settingstest.Addr}, false},
+		{client.ResolverTypeTCP, []string{"-udp=", "-tcp", settingstest.Addr}, false},
 		{client.ResolverTypeDOT, []string{"-udp=", "-dot", settingstest.Addr}, false},
 		{client.ResolverTypeUDP, []string{"-udp", settingstest.Addr, "-dnstt-compat"}, true},
 	} {
@@ -247,6 +249,9 @@ func TestDefaults(t *testing.T) {
 		<-done
 		log.SetOutput(os.Stderr)
 		library := settingsOf(t, withFlagNames(output.String()))
+		if _, shown := library["-utls"]; shown != (resolver.resolverType == client.ResolverTypeDOT) {
+			t.Errorf("%s: the log shows -utls: %v", resolver.resolverType, shown)
+		}
 
 		// The program.
 		plain, _ := runUntil(t, listening, resolver.args...)
@@ -272,7 +277,7 @@ func TestDefaults(t *testing.T) {
 		for name, value := range defaults {
 			switch overUDP := resolver.resolverType == client.ResolverTypeUDP; {
 			case name == "v", name == "log-level", // not of the library
-				strings.HasPrefix(name, "udp-") && !overUDP, name == "utls" && overUDP:
+				strings.HasPrefix(name, "udp-") && !overUDP, name == "utls" && resolver.resolverType != client.ResolverTypeDOT:
 				continue
 			case name == "kcp-window-size": // 0 means half of the queue
 				value = strconv.Itoa(turbotunnel.QueueSize / 2)
@@ -317,6 +322,58 @@ func TestDnsttCompatRecordType(t *testing.T) {
 	}
 	if got := query.Question[0].Type; got != dns.RRTypeTXT {
 		t.Errorf("the client asks for type %d", got)
+	}
+}
+
+// With -tcp, the queries go over one TCP connection, each after its length.
+func TestTCP(t *testing.T) {
+	resolver, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resolver.Close()
+	startClient(t, "", "-tcp", resolver.Addr().String())
+	resolver.(*net.TCPListener).SetDeadline(time.Now().Add(20 * time.Second))
+	conn, err := resolver.Accept()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	conn.SetDeadline(time.Now().Add(20 * time.Second))
+	for range 2 {
+		var length [2]byte
+		if _, err := io.ReadFull(conn, length[:]); err != nil {
+			t.Fatal(err)
+		}
+		message := make([]byte, binary.BigEndian.Uint16(length[:]))
+		if _, err := io.ReadFull(conn, message); err != nil {
+			t.Fatal(err)
+		}
+		query, err := dns.MessageFromWireFormat(message)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if name := query.Question[0].Name.String(); !strings.HasSuffix(name, ".t.example.com") {
+			t.Errorf("the client asks for %s", name)
+		}
+	}
+}
+
+// The client needs exactly one resolver.
+func TestOneTransport(t *testing.T) {
+	for args, expected := range map[string]string{
+		"":                                  "one of -doh, -dot, -tcp, or -udp is required",
+		"-tcp 127.0.0.1:9 -udp 127.0.0.1:9": "only one of -doh, -dot, -tcp, and -udp may be given",
+		"-tcp 127.0.0.1:9 -dot 127.0.0.1:9": "only one of -doh, -dot, -tcp, and -udp may be given",
+		"-tcp 127.0.0.1":                    "missing port in address",
+	} {
+		var output strings.Builder
+		for lines := startClient(t, "", strings.Fields(args)...); lines.Scan(); {
+			output.WriteString(lines.Text() + "\n")
+		}
+		if !strings.Contains(output.String(), expected) {
+			t.Errorf("%q: expected %q, got:\n%s", args, expected, output.String())
+		}
 	}
 }
 

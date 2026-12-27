@@ -326,6 +326,8 @@ func TestDialContextAddress(t *testing.T) {
 	}{
 		{ResolverTypeUDP, "resolver.example:53", "udp", "resolver.example:53"},
 		{ResolverTypeUDP, "[2001:db8::1]:53", "udp", "[2001:db8::1]:53"},
+		{ResolverTypeTCP, "resolver.example:53", "tcp", "resolver.example:53"},
+		{ResolverTypeTCP, "[2001:db8::1]:53", "tcp", "[2001:db8::1]:53"},
 		{ResolverTypeDOT, "resolver.example:853", "tcp", "resolver.example:853"},
 		{ResolverTypeDOT, "[2001:db8::1]:853", "tcp", "[2001:db8::1]:853"},
 		{ResolverTypeDOH, "https://resolver.example/dns-query", "tcp", "resolver.example:443"},
@@ -518,6 +520,35 @@ func TestDialerControl(t *testing.T) {
 		})
 	}
 
+	t.Run("TCP", func(t *testing.T) {
+		var opened atomic.Int32
+		addr := dotServer(t, func(_ int, conn *net.TCPConn) { // ends each connection after one answer
+			opened.Add(1)
+			if query, err := readMessage(conn); err == nil {
+				writeMessage(conn, txtAnswer(query))
+				end(conn)
+			}
+		})
+		var c controlCounter
+		r := Resolver{ResolverType: ResolverTypeTCP, ResolverAddr: addr, DialerControl: c.control}
+		conn := mustConnect(t, r)
+		for id := range uint16(3) {
+			mustWriteTo(t, conn, testQuery(t, id, dns.RRTypeTXT))
+			readID(t, conn)
+			waitForEnd(t, conn.(*resolverConn).PacketConn.(*TLSPacketConn))
+		}
+		if calls, opened := c.calls.Load(), opened.Load(); calls != 3 || opened != 3 {
+			t.Errorf("%d calls for %d connections, expected 3", calls, opened)
+		}
+		c.err = refused
+		if _, err := r.Connect(context.Background()); !errors.Is(err, refused) {
+			t.Errorf("returned %v", err)
+		}
+		if n := opened.Load(); n != 3 {
+			t.Error("connected although DialerControl returned an error")
+		}
+	})
+
 	for _, id := range []*utls.ClientHelloID{nil, &utls.HelloFirefox_120} {
 		for _, list := range []string{"", "none", "Firefox_120"} { // an empty one is the default or id
 			t.Run(fmt.Sprintf("DoT, fingerprint %v %s", id != nil, list), func(t *testing.T) {
@@ -626,6 +657,7 @@ func TestDialerControlAddresses(t *testing.T) {
 	}}
 	for _, fingerprints := range []string{"none", "Firefox_120"} {
 		for _, r := range []Resolver{
+			{ResolverType: ResolverTypeTCP, ResolverAddr: "resolver.example:" + port},
 			{ResolverType: ResolverTypeDOT, ResolverAddr: "resolver.example:" + port},
 			{ResolverType: ResolverTypeDOH, ResolverAddr: "https://resolver.example:" + port},
 		} {
@@ -802,7 +834,7 @@ func TestConnectContext(t *testing.T) {
 	defer dohConn.Close()
 	addr := dotServer(t, func(_ int, conn *net.TCPConn) { // ends each connection after one message
 		if p, err := readMessage(conn); err == nil {
-			writeMessage(conn, p)
+			writeAnswer(conn, p)
 		}
 	})
 	dot, err := newTLSPacketConn(ctx, addr, dial, 0, "")
@@ -830,6 +862,7 @@ func TestConnectContext(t *testing.T) {
 	// Connect itself ends with the context.
 	for _, r := range []Resolver{
 		{ResolverType: ResolverTypeUDP, ResolverAddr: "127.0.0.1:9", UDPSharedSocket: true},
+		{ResolverType: ResolverTypeTCP, ResolverAddr: "127.0.0.1:9"},
 		{ResolverType: ResolverTypeDOT, ResolverAddr: "127.0.0.1:9", Fingerprints: "none"},
 		{ResolverType: ResolverTypeDOT, ResolverAddr: "127.0.0.1:9", Fingerprints: "Firefox_120"},
 	} {
