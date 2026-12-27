@@ -3,6 +3,8 @@ package client
 import (
 	"errors"
 	"net"
+	"regexp"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"syscall"
@@ -65,6 +67,50 @@ func TestLogWithoutServer(t *testing.T) {
 	} {
 		if n := logLines(hook, text); n != want {
 			t.Errorf("%d messages with %q, expected %d", n, text, want)
+		}
+	}
+}
+
+// While the client waits because a DoH resolver has asked for it, the log must say so, and
+// not blame the settings. It names those to check in every other pause.
+func TestLogDuringPause(t *testing.T) {
+	tunnel := dohTunnel(t, "http://127.0.0.1:9", nil)
+	tunnel.HandshakeTimeout = 20 * time.Millisecond
+	tunnel.ReconnectMinDelay = 10 * time.Millisecond
+	tunnel.ReconnectMaxDelay = 10 * time.Millisecond
+	limit := &dohLimit{urlString: tunnel.Resolver.ResolverAddr, notBefore: time.Now().Add(time.Hour), asked: true}
+	tunnel.dohLimit = limit
+	hook := logtest.NewGlobal()
+	done := make(chan error, 1)
+	go func() { done <- tunnel.ListenAndServe("127.0.0.1:0") }()
+	const failure, hint = "session creation failed", "client ID size 4 ("
+	eventually(t, "too few messages", func() bool { return logLines(hook, failure) >= 4 })
+	reason := regexp.MustCompile(`the client waits for the DoH resolver, which has refused requests \((1h0m0|59m[0-9]+)s left\)`)
+	starts := 0
+	for _, entry := range hook.AllEntries() {
+		at := reason.FindStringIndex(entry.Message)
+		if at != nil && at[0] == 0 {
+			starts++
+		}
+		if strings.Contains(entry.Message, hint) || strings.Contains(entry.Message, failure) && at == nil {
+			t.Errorf("logged during the pause: %s", entry.Message)
+		}
+	}
+	if starts < 2 {
+		t.Errorf("%d messages when a connection starts", starts)
+	}
+	limit.lock.Lock()
+	limit.asked = false
+	limit.lock.Unlock()
+	eventually(t, "the settings to check are not named", func() bool { return logLines(hook, hint) == 1 })
+	failures := logLines(hook, failure)
+	eventually(t, "too few messages after that", func() bool { return logLines(hook, failure) >= failures+4 })
+	tunnel.Close()
+	mustEndWith(t, done, net.ErrClosed)
+	entries := hook.AllEntries()
+	for _, entry := range entries[slices.IndexFunc(entries, func(e *log.Entry) bool { return strings.Contains(e.Message, hint) }):] {
+		if strings.Contains(entry.Message, "waits for the DoH resolver") {
+			t.Errorf("logged in another pause: %s", entry.Message)
 		}
 	}
 }

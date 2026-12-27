@@ -61,6 +61,19 @@ const (
 	maxRetryAfter = 10 * time.Second
 )
 
+// maxPause limits the pause that a Retry-After header asks for. In a censored network, the
+// resolver or somebody on the way may lie about it, and a date is wrong if a clock is. So
+// the client tries again after this time.
+const maxPause = 30 * time.Second
+
+// firstAnswer is how long the first request after a pause goes alone if it gets no answer.
+const firstAnswer = 1 * time.Second
+
+// errPaused is the reason why the client sends nothing in a pause that the resolver has
+// asked for. The short ones without a Retry-After header have many other reasons, also
+// that the tunnel server does not answer.
+var errPaused = errors.New("the client waits for the DoH resolver, which has refused requests")
+
 // errorLogInterval is how often an error of a request may be logged. Often, many
 // requests get the same error at the same time.
 const errorLogInterval = 10 * time.Second
@@ -74,6 +87,19 @@ type dohLimit struct {
 	refusals backOff
 	failures backOff // after requests that failed, maybe for another reason
 	failed   int     // 10 for each of them, less 1 for each good answer
+
+	// notBefore, if not zero, is a time before which we may not send any
+	// queries; queries are buffered or dropped until that time. notBefore
+	// is set when we get a 429 Too Many Requests HTTP response or other
+	// unexpected status code that causes us to need to slow down. It is set
+	// according to the Retry-After header if available, but at most maxPause
+	// in the future, otherwise it is set to retryAfter in the future.
+	notBefore  time.Time
+	asked      bool // whether notBefore comes from a Retry-After header
+	retryAfter time.Duration
+
+	refusing bool      // since the last pause began, until the next good answer
+	tried    time.Time // when mayTry last returned true
 }
 
 // manyFailures is the value of dohLimit.failed that means that the resolver has a
@@ -121,6 +147,38 @@ func (l *dohLimit) rest() time.Duration {
 	l.lock.Lock()
 	defer l.lock.Unlock()
 	return max(time.Until(l.refusals.until), time.Until(l.failures.until))
+}
+
+// pause returns how long nothing may be sent from now on, which is not positive without
+// a pause, and whether the resolver has asked for that.
+func (l *dohLimit) pause() (left time.Duration, asked bool) {
+	l.lock.Lock()
+	defer l.lock.Unlock()
+	return time.Until(l.notBefore), l.asked
+}
+
+// mayTry returns whether a request may be sent at the time now. After a pause, the
+// resolver may still refuse everything, so the others wait until the first request has
+// an answer, but not longer than firstAnswer.
+func (l *dohLimit) mayTry(now time.Time) bool {
+	l.lock.Lock()
+	defer l.lock.Unlock()
+	if l.refusing && now.Sub(l.tried) < firstAnswer {
+		return false
+	}
+	l.tried = now
+	return true
+}
+
+// untilTry returns how long to wait at the time now until mayTry allows another request,
+// or a second if it is not the reason to wait.
+func (l *dohLimit) untilTry(now time.Time) time.Duration {
+	l.lock.Lock()
+	defer l.lock.Unlock()
+	if left := firstAnswer - now.Sub(l.tried); l.refusing && left > 0 {
+		return left
+	}
+	return 1 * time.Second
 }
 
 // backOff is a time in which only requestsPerConn may be under way.
@@ -207,16 +265,6 @@ type HTTPPacketConn struct {
 	// urlString is the URL to which HTTP requests will be sent, for example
 	// "https://doh.example/dns-query".
 	urlString string
-
-	// notBefore, if not zero, is a time before which we may not send any
-	// queries; queries are buffered or dropped until that time. notBefore
-	// is set when we get a 429 Too Many Requests HTTP response or other
-	// unexpected status code that causes us to need to slow down. It is set
-	// according to the Retry-After header if available, otherwise it is set
-	// to retryAfter in the future. notBeforeLock controls access to both.
-	notBefore     time.Time
-	retryAfter    time.Duration
-	notBeforeLock sync.RWMutex
 
 	limit *dohLimit
 
@@ -362,11 +410,12 @@ func (c *HTTPPacketConn) send(conn *dohConn, p []byte) (int, error) {
 
 	switch resp.StatusCode {
 	case http.StatusOK:
-		c.notBeforeLock.Lock()
-		if !start.Before(c.notBefore) {
-			c.retryAfter = 0
+		c.limit.lock.Lock()
+		if !start.Before(c.limit.notBefore) {
+			c.limit.retryAfter = 0
+			c.limit.refusing = false
 		}
-		c.notBeforeLock.Unlock()
+		c.limit.lock.Unlock()
 		ct := resp.Header.Get("Content-Type")
 		if mt, _, _ := mime.ParseMediaType(ct); mt != "application/dns-message" {
 			return resp.ProtoMajor, fmt.Errorf("unknown HTTP response Content-Type %+q", ct)
@@ -413,28 +462,38 @@ func (c *HTTPPacketConn) send(conn *dohConn, p []byte) (int, error) {
 			return resp.ProtoMajor, nil
 		}
 		c.limit.refused(now)
-		c.notBeforeLock.Lock()
-		defer c.notBeforeLock.Unlock()
-		if retryAfter.IsZero() {
-			if start.Before(c.notBefore) {
+		asked := !retryAfter.IsZero()
+		c.limit.lock.Lock()
+		if !asked {
+			if start.Before(c.limit.notBefore) {
 				// This request was already under way when the
 				// last pause began, so it does not count.
+				c.limit.lock.Unlock()
 				return resp.ProtoMajor, nil
 			}
 			// Supply a default.
-			c.retryAfter = min(max(minRetryAfter, 2*c.retryAfter), maxRetryAfter)
-			retryAfter = now.Add(c.retryAfter)
+			c.limit.retryAfter = min(max(minRetryAfter, 2*c.limit.retryAfter), maxRetryAfter)
+			retryAfter = now.Add(c.limit.retryAfter)
 		}
-		if retryAfter.Before(now) {
+		wait, running := retryAfter.Sub(now), c.limit.notBefore.Sub(now)
+		pause := min(wait, maxPause)
+		if pause > 0 && pause >= running {
+			c.limit.notBefore, c.limit.asked, c.limit.refusing = now.Add(pause), asked, true
+		}
+		// Not while logging: a log hook of the program may connect again.
+		c.limit.lock.Unlock()
+		switch {
+		case pause < 0:
 			log.Warnf("got %+q, but Retry-After is %v in the past",
 				resp.Status, now.Sub(retryAfter))
-		} else if retryAfter.Before(c.notBefore) {
+		case pause < running:
 			log.Warnf("got %+q, but Retry-After is %v earlier than already received Retry-After",
-				resp.Status, c.notBefore.Sub(retryAfter))
-		} else {
-			log.Warnf("got %+q; ceasing sending for %v",
-				resp.Status, retryAfter.Sub(now))
-			c.notBefore = retryAfter
+				resp.Status, running-pause)
+		case pause < wait:
+			log.Warnf("got %+q; ceasing sending for %v (the resolver asked for %v)",
+				resp.Status, pause, wait.Round(time.Second))
+		default:
+			log.Warnf("got %+q; ceasing sending for %v", resp.Status, pause)
 		}
 	}
 
@@ -442,7 +501,7 @@ func (c *HTTPPacketConn) send(conn *dohConn, p []byte) (int, error) {
 }
 
 // next returns the connection for the next request, which counts as under way from
-// then on, or nil if none is free: the one with the fewest requests, or the first
+// then on, or nil if none is free or if limit.mayTry forbids another request: the one with the fewest requests, or the first
 // one after a refusal or if that has been enough for some time. If all working connections are busy, and the resolver
 // supports HTTP/2, it returns another one with opens set. While such a request is
 // under way, that connection gets no other, so that few messages have to wait for
@@ -477,6 +536,10 @@ func (c *HTTPPacketConn) next() (next *dohConn, opens bool) {
 				break
 			}
 		}
+	}
+	// Only now, because a request that finds no connection is not the first one.
+	if next != nil && !c.limit.mayTry(now) {
+		return nil, false
 	}
 	if next != nil {
 		if next.broken && next.underWay == 0 && c.newTransport != nil {
@@ -530,15 +593,8 @@ func (c *HTTPPacketConn) exchange(conn *dohConn, opens bool, p []byte) {
 	}
 }
 
-// paused reports whether c.notBefore is in the future.
-func (c *HTTPPacketConn) paused() bool {
-	c.notBeforeLock.RLock()
-	defer c.notBeforeLock.RUnlock()
-	return time.Until(c.notBefore) > 0
-}
-
 // sendLoop loops over the contents of the outgoing queue and passes them to
-// exchange. It drops packets while c.notBefore is in the future.
+// exchange. It drops packets while c.limit.notBefore is in the future.
 func (c *HTTPPacketConn) sendLoop() {
 	defer c.running.Done()
 	outgoing := c.QueuePacketConn.OutgoingQueue(turbotunnel.DummyAddr{})
@@ -558,7 +614,7 @@ func (c *HTTPPacketConn) sendLoop() {
 			}
 			// Stop sending while we are rate-limiting ourselves (as a
 			// result of a Retry-After response header, for example).
-			if c.paused() {
+			if left, _ := c.limit.pause(); left > 0 {
 				break // drop it
 			}
 			if conn, opens := c.next(); conn != nil {
@@ -569,7 +625,7 @@ func (c *HTTPPacketConn) sendLoop() {
 			select {
 			case <-closed:
 			case <-c.freed:
-			case <-time.After(1 * time.Second): // next also depends on the time
+			case <-time.After(c.limit.untilTry(time.Now())): // next also depends on the time
 			}
 		}
 	}

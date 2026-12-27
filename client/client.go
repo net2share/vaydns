@@ -323,6 +323,10 @@ type transport struct {
 // errClosed is the error of calls that Close has ended.
 var errClosed = fmt.Errorf("tunnel closed: %w", net.ErrClosed)
 
+// errReplaced is the error of a handshake when another goroutine has called one of the
+// steps before it again. It is not net.ErrClosed, because the tunnel is still in use.
+var errReplaced = errors.New("the connection was replaced by a newer one")
+
 // NewTunnel creates a Tunnel with the given resolver and server configuration.
 // Zero-value fields use sensible defaults.
 func NewTunnel(resolver Resolver, tunnelServer TunnelServer) (*Tunnel, error) {
@@ -397,11 +401,14 @@ func (t *Tunnel) effectiveKCPWindowSize() int {
 }
 
 // InitiateResolverConnection creates the underlying transport connection
-// based on the Resolver configuration.
+// based on the Resolver configuration. When it is called again, it closes the
+// old connection and all layers above it, unless it fails.
 func (t *Tunnel) InitiateResolverConnection() error {
 	ctx := t.untilClosed()
 	var tr transport
 	err := t.openResolver(ctx, &tr)
+	closeOld := func() {}
+	defer func() { closeOld() }() // after t.mu is unlocked
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	if ctx.Err() != nil {
@@ -411,8 +418,37 @@ func (t *Tunnel) InitiateResolverConnection() error {
 	if err != nil {
 		return err
 	}
-	t.remoteAddr, t.forgedStats, t.resolverConn = tr.remoteAddr, tr.forgedStats, tr.resolverConn
+	closeOld = t.replace(tr)
 	return nil
+}
+
+// replace puts tr in the place of t.transport and removes all layers above it. It
+// returns a function that closes what is not in use any more. The caller holds t.mu,
+// but must unlock it before calling that function: closing can take some time, and a
+// log hook of the program may use t.
+func (t *Tunnel) replace(tr transport) (closeOld func()) {
+	sess, channel, conn, old := t.smuxSession, t.noiseChannel, t.kcpConn, t.transport
+	t.smuxSession, t.noiseChannel, t.kcpConn, t.transport = nil, nil, nil, tr
+	if old.resolverConn == tr.resolverConn {
+		old.resolverConn = nil
+	}
+	if old.dnsPacketConn == tr.dnsPacketConn {
+		old.dnsPacketConn = nil
+	}
+	return func() {
+		if conn != nil {
+			log.Debugf("session %08x closed", conn.GetConv())
+		}
+		switch { // each of them closes those below it
+		case sess != nil:
+			sess.Close()
+		case channel != nil:
+			channel.Close()
+		case conn != nil:
+			conn.Close()
+		}
+		old.close()
+	}
 }
 
 // lookup calls resolve, such as net.ResolveUDPAddr, but does not wait longer than until
@@ -500,6 +536,9 @@ func (t *Tunnel) openResolver(ctx context.Context, tr *transport) error {
 		}
 		limit := t.dohLimit
 		t.mu.Unlock()
+		if left, asked := limit.pause(); asked && left > 0 {
+			log.Warnf("%v (%v left)", errPaused, left.Round(time.Second))
+		}
 		conn := newHTTPPacketConn(rts, limit, numDoHConns, requestsPerConn, t.effectivePacketQueueSize(), t.effectiveQueueOverflowMode())
 		conn.newTransport = newTransport
 		tr.resolverConn = conn
@@ -536,14 +575,19 @@ func (t *Tunnel) openResolver(ctx context.Context, tr *transport) error {
 	}
 }
 
-// InitiateDNSPacketConn wraps the resolver connection with DNS encoding.
+// InitiateDNSPacketConn wraps the resolver connection with DNS encoding. When it is
+// called again, it closes the old layer and all above it.
 func (t *Tunnel) InitiateDNSPacketConn(domain dns.Name) error {
+	closeOld := func() {}
+	defer func() { closeOld() }() // after t.mu is unlocked
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	if t.resolverConn == nil {
 		return errors.New("resolver connection is not initialized")
 	}
-	t.openDNS(&t.transport, domain)
+	tr := t.transport
+	t.openDNS(&tr, domain)
+	closeOld = t.replace(tr)
 	return nil
 }
 
@@ -555,13 +599,16 @@ func (t *Tunnel) openDNS(tr *transport, domain dns.Name) {
 	maxQnameLen := t.TunnelServer.effectiveMaxQnameLen()
 	rrType := t.TunnelServer.effectiveRRType()
 	if conn, ok := tr.resolverConn.(*UDPPacketConn); ok {
-		conn.isAnswer = func(resp *dns.Message) bool { return isAnswer(resp, domain, rrType) }
+		isAnswer := func(resp *dns.Message) bool { return isAnswer(resp, domain, rrType) }
+		conn.isAnswer.Store(&isAnswer)
 	}
 	tr.dnsPacketConn = NewDNSPacketConn(tr.resolverConn, tr.remoteAddr, domain, rateLimiter, maxQnameLen, t.TunnelServer.MaxNumLabels, t.wireConfig, tr.forgedStats, rrType, t.effectivePacketQueueSize(), t.effectiveQueueOverflowMode())
 }
 
 // InitiateKCPConn opens a KCP connection over the DNS packet connection.
-// If mtu is 0, it is auto-computed from the domain and QNAME constraints.
+// If mtu is 0, it is auto-computed from the domain and QNAME constraints. When it
+// is called again, it closes the old connection and all layers above it, unless it
+// fails.
 func (t *Tunnel) InitiateKCPConn(mtu int) error {
 	mtu, err := t.initiateKCPConn(mtu)
 	if err == nil {
@@ -571,6 +618,8 @@ func (t *Tunnel) InitiateKCPConn(mtu int) error {
 }
 
 func (t *Tunnel) initiateKCPConn(mtu int) (int, error) {
+	closeOld := func() {}
+	defer func() { closeOld() }() // after t.mu is unlocked
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	if t.dnsPacketConn == nil {
@@ -590,6 +639,7 @@ func (t *Tunnel) initiateKCPConn(mtu int) (int, error) {
 	if err != nil {
 		return 0, err
 	}
+	closeOld = t.replace(t.transport)
 	t.kcpConn, t.live = conn, live
 	return mtu, nil
 }
@@ -612,24 +662,32 @@ func (t *Tunnel) openKCP(tr *transport, mtu int) (*kcp.UDPSession, *liveness, er
 }
 
 // InitiateNoiseChannel performs the Noise protocol handshake with a timeout.
-// The timeout is controlled by HandshakeTimeout (default 15s).
+// The timeout is controlled by HandshakeTimeout (default 15s). A KCP connection
+// can have only one Noise channel.
 func (t *Tunnel) InitiateNoiseChannel() error {
+	ctx := t.untilClosed()
 	t.mu.Lock()
 	t.applyDefaults()
-	conn := t.kcpConn
+	conn, resolverConn, used := t.kcpConn, t.resolverConn, t.noiseChannel != nil
 	t.mu.Unlock()
 	if conn == nil {
 		return errors.New("KCP connection is not initialized")
 	}
-	rw, err := noiseHandshake(conn, t.TunnelServer.decodedNoisePubKey, t.HandshakeTimeout)
+	if used { // another handshake would break the session
+		return errors.New("KCP connection already has a noise channel")
+	}
+	rw, err := noiseHandshake(conn, resolverConn, t.TunnelServer.decodedNoisePubKey, t.HandshakeTimeout)
 	t.mu.Lock()
-	closed := t.kcpConn != conn
-	if err == nil && !closed {
+	replaced := t.kcpConn != conn
+	if err == nil && !replaced {
 		t.noiseChannel = rw
 	}
 	t.mu.Unlock()
-	if closed {
+	if replaced && ctx.Err() != nil {
 		return errClosed
+	}
+	if replaced {
+		return errReplaced
 	}
 	if err != nil {
 		return err
@@ -640,12 +698,18 @@ func (t *Tunnel) InitiateNoiseChannel() error {
 
 // noiseHandshake performs the Noise handshake on conn with a deadline.
 // It sets a deadline before the handshake and clears it after, so the
-// deadline does not affect subsequent reads/writes on the connection.
-func noiseHandshake(conn *kcp.UDPSession, pubkey []byte, timeout time.Duration) (io.ReadWriteCloser, error) {
+// deadline does not affect subsequent reads/writes on the connection. The error
+// wraps errPaused while the client waits for a DoH resolver, resolverConn.
+func noiseHandshake(conn *kcp.UDPSession, resolverConn net.PacketConn, pubkey []byte, timeout time.Duration) (io.ReadWriteCloser, error) {
 	conn.SetDeadline(time.Now().Add(timeout))
 	rw, err := noise.NewClient(conn, pubkey)
 	conn.SetDeadline(time.Time{}) // clear deadline
 	if err != nil {
+		if c, ok := resolverConn.(*HTTPPacketConn); ok {
+			if left, asked := c.limit.pause(); asked && left > 0 {
+				return nil, fmt.Errorf("noise handshake: %v; %w (%v left)", err, errPaused, left.Round(time.Second))
+			}
+		}
 		return nil, fmt.Errorf("noise handshake: %v", err)
 	}
 	return rw, nil
@@ -670,12 +734,16 @@ func (t *Tunnel) smuxConfig() *smux.Config {
 	return config
 }
 
-// InitiateSmuxSession establishes a multiplexed session over the Noise channel.
+// InitiateSmuxSession establishes a multiplexed session over the Noise channel,
+// which can have only one.
 func (t *Tunnel) InitiateSmuxSession() error {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	if t.noiseChannel == nil {
 		return errors.New("noise channel is not initialized")
+	}
+	if t.smuxSession != nil { // two would take each other's data
+		return errors.New("noise channel already has a smux session")
 	}
 	t.applyDefaults()
 
@@ -813,8 +881,7 @@ func (t *Tunnel) Handle(lconn *net.TCPConn) error {
 // that wraps net.ErrClosed. After Close, the tunnel can be started again.
 func (t *Tunnel) Close() error {
 	t.mu.Lock()
-	sess, channel, conn, tr := t.smuxSession, t.noiseChannel, t.kcpConn, t.transport
-	t.smuxSession, t.noiseChannel, t.kcpConn, t.transport = nil, nil, nil, transport{}
+	closeLayers := t.replace(transport{})
 	if t.cancel != nil {
 		t.cancel(errClosed)
 		t.ctx, t.cancel = nil, nil
@@ -825,17 +892,7 @@ func (t *Tunnel) Close() error {
 	for _, closeListener := range listeners {
 		closeListener()
 	}
-	if sess != nil {
-		sess.Close()
-	}
-	if channel != nil {
-		channel.Close()
-	}
-	if conn != nil {
-		log.Debugf("session %08x closed", conn.GetConv())
-		conn.Close()
-	}
-	tr.close()
+	closeLayers()
 	return nil
 }
 
@@ -1108,7 +1165,7 @@ func checkFreeFiles(n int) error {
 // connect builds the transport stack and creates a session on it. It retries
 // with exponential backoff until it succeeds or ctx is done, and sooner when a
 // program is waiting at ln. If hint is set, the first failure also logs which
-// settings to check.
+// settings to check, unless a DoH resolver has asked for a pause.
 func (t *Tunnel) connect(ctx context.Context, tr *transport, mtu int, ln *localListener, hint bool) (*kcp.UDPSession, *smux.Session, error) {
 	sessionDelay := t.ReconnectMinDelay
 	for {
@@ -1130,9 +1187,7 @@ func (t *Tunnel) connect(ctx context.Context, tr *transport, mtu int, ln *localL
 		// A transport may be dead without any error, so build a new one
 		// after two failed attempts. One attempt is not enough for a slow
 		// DoH resolver: the connection to it is opened during the first.
-		// Keep the transport while a DoH resolver refuses requests, because
-		// a new one would not know when it may send again.
-		for i := 0; i < 2 || tr.resolverPaused(); i++ {
+		for range 2 {
 			conn, sess, err := t.createSession(ctx, tr, mtu)
 			if err == nil {
 				return conn, sess, nil
@@ -1141,7 +1196,7 @@ func (t *Tunnel) connect(ctx context.Context, tr *transport, mtu int, ln *localL
 				break
 			}
 			log.Warnf("session creation failed: %v; retrying in at most %v", err, sessionDelay)
-			if hint {
+			if hint && !errors.Is(err, errPaused) {
 				log.Warnf("if this continues, %s, or try another resolver", t.TunnelServer.whatToCheck())
 				hint = false
 			}
@@ -1149,12 +1204,6 @@ func (t *Tunnel) connect(ctx context.Context, tr *transport, mtu int, ln *localL
 			sessionDelay = min(2*sessionDelay, t.ReconnectMaxDelay)
 		}
 	}
-}
-
-// resolverPaused reports whether a DoH resolver has told us to stop sending.
-func (tr *transport) resolverPaused() bool {
-	c, ok := tr.resolverConn.(*HTTPPacketConn)
-	return ok && c.paused()
 }
 
 // createSession creates a KCP+Noise+smux session (used by ListenAndServe). It
@@ -1166,7 +1215,7 @@ func (t *Tunnel) createSession(ctx context.Context, tr *transport, mtu int) (*kc
 	}
 
 	stop := context.AfterFunc(ctx, func() { conn.Close() })
-	rw, err := noiseHandshake(conn, t.TunnelServer.decodedNoisePubKey, t.HandshakeTimeout)
+	rw, err := noiseHandshake(conn, tr.resolverConn, t.TunnelServer.decodedNoisePubKey, t.HandshakeTimeout)
 	stop()
 	if err != nil {
 		conn.Close()

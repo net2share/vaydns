@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"os"
+	"runtime/debug"
 	"slices"
 	"strings"
 	"sync"
@@ -836,6 +837,62 @@ func TestDoHTransportOfProgramHTTP2(t *testing.T) {
 	}
 }
 
+// With a fingerprint, the client cannot use the transport of the program, so it needs one
+// of its own. It must not rely on http.DefaultTransport for that.
+func TestDoHFingerprintWithTransportOfProgram(t *testing.T) {
+	defer func(old http.RoundTripper) { http.DefaultTransport = old }(http.DefaultTransport)
+	rt := &roundTripper{RoundTripper: http.DefaultTransport}
+	http.DefaultTransport = rt
+	for _, proto := range []string{"HTTP/1.1", "HTTP/2"} {
+		srv := newDoHServer(t, proto, slowAnswer)
+		conn := connect(t, dohTunnel(t, srv.URL, &utls.HelloFirefox_120))
+		exchange(t, conn, 100)
+		if tr, ok := conn.conns[0].client.Transport.(*utlsRoundTripper).inner.(*http.Transport); ok && (tr.MaxConnsPerHost != 16 || tr.IdleConnTimeout == 0) {
+			t.Errorf("up to %d connections, closed after %v", tr.MaxConnsPerHost, tr.IdleConnTimeout)
+		}
+		conn.Close()
+	}
+	if n := rt.requests.Load(); n != 0 {
+		t.Errorf("%d requests without the fingerprint", n)
+	}
+}
+
+// A connection with another protocol than the first one cannot be used, so it must be
+// closed.
+func TestDoHProtocolChange(t *testing.T) {
+	defer debug.SetGCPercent(debug.SetGCPercent(-1)) // the garbage collector would close it, too
+	for proto, next := range map[string]string{"HTTP/1.1": "h2", "HTTP/2": "http/1.1"} {
+		srv := newDoHServer(t, proto, slowAnswer)
+		var changed atomic.Bool
+		other := srv.TLS.Clone()
+		other.NextProtos = []string{next}
+		srv.TLS.GetConfigForClient = func(*tls.ClientHelloInfo) (*tls.Config, error) {
+			if changed.Load() {
+				return other, nil
+			}
+			return nil, nil
+		}
+		client := http.Client{Transport: NewUTLSRoundTripper(&utls.Config{InsecureSkipVerify: true}, &utls.HelloFirefox_120)}
+		post := func() error {
+			resp, err := client.Post(srv.URL, "", nil)
+			if err == nil {
+				resp.Body.Close()
+			}
+			return err
+		}
+		if err := post(); err != nil {
+			t.Fatal(err)
+		}
+		changed.Store(true)
+		eventually(t, proto+": no error", func() bool {
+			client.CloseIdleConnections() // may be too early for the last one
+			err := post()
+			return err != nil && strings.Contains(err.Error(), "unexpected switch")
+		})
+		eventually(t, proto+": a connection is still open", func() bool { return srv.closed.Load() == srv.opened.Load() })
+	}
+}
+
 // When the time with fewer requests is over, the client must send more at once, even
 // if no request ends.
 func TestDoHMoreRequestsLater(t *testing.T) {
@@ -918,9 +975,9 @@ func TestDoHFewerRequestsAfterRefusal(t *testing.T) {
 		}
 	}
 	pause := func() time.Duration {
-		conn.notBeforeLock.RLock()
-		defer conn.notBeforeLock.RUnlock()
-		return time.Until(conn.notBefore)
+		conn.limit.lock.Lock()
+		defer conn.limit.lock.Unlock()
+		return time.Until(conn.limit.notBefore)
 	}
 
 	limit.Store(100)
@@ -936,6 +993,12 @@ func TestDoHFewerRequestsAfterRefusal(t *testing.T) {
 	}
 	eventually(t, "the pause does not end", func() bool { return pause() <= 0 })
 	refused.Store(0)
+	conn.WriteTo([]byte("query"), turbotunnel.DummyAddr{})
+	eventually(t, "no good answer after the pause", func() bool {
+		conn.limit.lock.Lock()
+		defer conn.limit.lock.Unlock()
+		return !conn.limit.refusing
+	})
 	check("after a refusal", 8)
 	reconnect()
 	check("after a reconnect", 8)
@@ -957,6 +1020,148 @@ func TestDoHFewerRequestsAfterRefusal(t *testing.T) {
 	tunnel.Resolver.ResolverAddr = srv.URL + "/other"
 	reconnect()
 	check("with another resolver", 32)
+}
+
+// When the resolver says how long to wait, the client must do so after a reconnect, too.
+func TestDoHPauseAfterReconnect(t *testing.T) {
+	var refuse atomic.Bool
+	refuse.Store(true)
+	srv := newDoHServer(t, "http", func(w http.ResponseWriter, _ *http.Request) {
+		if refuse.Load() {
+			w.Header().Set("Retry-After", "3600")
+			w.WriteHeader(http.StatusTooManyRequests)
+			return
+		}
+		answer(w)
+	})
+	tunnel := dohTunnel(t, srv.URL, nil)
+	defer tunnel.Close()
+	// A program may connect again as soon as the log says that there is a pause.
+	hooks := log.StandardLogger().ReplaceHooks(log.LevelHooks{})
+	defer func() { log.StandardLogger().ReplaceHooks(hooks) }()
+	again := make(chan error, 1)
+	log.AddHook(hookFunc(func(message string) {
+		if strings.HasSuffix(message, "ceasing sending for 30s (the resolver asked for 1h0m0s)") {
+			refuse.Store(false)
+			again <- tunnel.InitiateResolverConnection()
+		}
+	}))
+	connect(t, tunnel).WriteTo([]byte("query"), turbotunnel.DummyAddr{})
+	mustEndWith(t, again, nil)
+	conn := tunnel.resolverConn.(*HTTPPacketConn)
+	for range 100 {
+		conn.WriteTo([]byte("query"), turbotunnel.DummyAddr{})
+	}
+	eventually(t, "some messages stay in the queue", func() bool { return len(conn.OutgoingQueue(turbotunnel.DummyAddr{})) == 0 })
+	if n := srv.requests.Load(); n != 1 {
+		t.Errorf("%d requests during the pause", n-1)
+	}
+	conn.limit.lock.Lock()
+	conn.limit.notBefore, conn.limit.tried = time.Now(), time.Time{}
+	conn.limit.lock.Unlock()
+	exchange(t, conn, 1)
+}
+
+// After a pause, the resolver may still refuse everything, so it must not get many
+// requests at once.
+func TestDoHFirstRequestAfterPause(t *testing.T) {
+	var refuse atomic.Bool
+	refuse.Store(true)
+	srv := newDoHServer(t, "http", func(w http.ResponseWriter, r *http.Request) {
+		if refuse.Load() {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		slowAnswer(w, r)
+	})
+	tunnel := dohTunnel(t, srv.URL, nil)
+	defer tunnel.Close()
+	conn := connect(t, tunnel)
+	paused := func() bool { left, _ := conn.limit.pause(); return left > 0 }
+	endPause := func() {
+		eventually(t, "no pause", paused)
+		noneUnderWay(t, conn)
+		conn.limit.lock.Lock()
+		defer conn.limit.lock.Unlock()
+		conn.limit.notBefore, conn.limit.tried, conn.limit.retryAfter = time.Now(), time.Time{}, maxRetryAfter
+	}
+	conn.WriteTo([]byte("query"), turbotunnel.DummyAddr{})
+	for range 3 {
+		endPause()
+		start, before := time.Now(), srv.requests.Load()
+		for range 20 {
+			conn.WriteTo([]byte("query"), turbotunnel.DummyAddr{})
+		}
+		eventually(t, "some messages stay in the queue", func() bool { return len(conn.OutgoingQueue(turbotunnel.DummyAddr{})) == 0 })
+		// On a slow machine, the first one may have no answer for a while.
+		if n, most := srv.requests.Load()-before, 1+int32(time.Since(start)/firstAnswer); n < 1 || n > most {
+			t.Errorf("%d requests after a pause, expected at most %d", n, most)
+		}
+	}
+	endPause()
+	refuse.Store(false)
+	exchange(t, conn, 1)
+	srv.expected.Store(requestsPerConn)
+	exchange(t, conn, 100)
+
+	limit := dohLimit{refusing: true}
+	start := time.Now()
+	for _, test := range []struct {
+		after time.Duration
+		may   bool
+		until time.Duration // the next one
+	}{
+		{0, true, firstAnswer},
+		{firstAnswer * 6 / 10, false, firstAnswer * 4 / 10},
+		{firstAnswer - 1, false, 1},
+		{firstAnswer, true, firstAnswer},
+		{firstAnswer + 1, false, firstAnswer - 1},
+	} {
+		now := start.Add(test.after)
+		if may, until := limit.mayTry(now), limit.untilTry(now); may != test.may || until != test.until {
+			t.Errorf("another request after %v: %v, the next one in %v", test.after, may, until)
+		}
+	}
+}
+
+// The others wait only until firstAnswer has passed since the first request, whatever
+// wakes sendLoop in the meantime.
+func TestDoHWaitAfterPause(t *testing.T) {
+	srv := newDoHServer(t, "http", func(w http.ResponseWriter, _ *http.Request) { answer(w) })
+	tunnel := dohTunnel(t, srv.URL, nil)
+	defer tunnel.Close()
+	conn := connect(t, tunnel)
+	start := time.Now()
+	const rounds = 10
+	for range rounds {
+		conn.limit.lock.Lock()
+		conn.limit.refusing, conn.limit.tried = true, time.Now().Add(20*time.Millisecond-firstAnswer)
+		conn.limit.lock.Unlock()
+		exchange(t, conn, 1)
+	}
+	if d := time.Since(start); d > rounds*firstAnswer*8/10 {
+		t.Errorf("%v for %d requests that had to wait 20 ms", d, rounds)
+	}
+}
+
+// Only a request that has a connection counts as the first one after a pause.
+func TestDoHNextAfterPause(t *testing.T) {
+	c := newHTTPPacketConn([]http.RoundTripper{nil}, &dohLimit{refusing: true}, 1, 8, 1, turbotunnel.QueueOverflowDrop)
+	defer c.Close()
+	first := c.conns[0]
+	first.underWay = 8
+	if conn, _ := c.next(); conn != nil {
+		t.Error("the connection has no room")
+	}
+	first.underWay = 7
+	if conn, _ := c.next(); conn != first || first.underWay != 8 {
+		t.Errorf("the first request has to wait, %d are under way", first.underWay)
+	}
+	first.underWay = 0
+	c.limit.tried = time.Now().Add(time.Hour) // not so long ago, also on a slow machine
+	if conn, _ := c.next(); conn != nil || first.underWay != 0 {
+		t.Errorf("another request does not wait, %d are under way", first.underWay)
+	}
 }
 
 func TestDoHLimit(t *testing.T) {
@@ -1113,7 +1318,7 @@ func TestDoHRefusals(t *testing.T) {
 			if rest := conn.limit.rest(); rest > test.rest || rest < test.rest-time.Second && test.rest > 0 {
 				t.Errorf("fewer requests for %v after this answer, expected %v", rest, test.rest)
 			}
-			if pause := !conn.notBefore.IsZero(); pause != (test.rest == long && test.status != http.StatusOK) {
+			if pause := !conn.limit.notBefore.IsZero(); pause != (test.rest == long && test.status != http.StatusOK) {
 				t.Errorf("pause after this answer: %v", pause)
 			}
 		})
@@ -1173,9 +1378,9 @@ func TestDoHPauseAfterError(t *testing.T) {
 	var header http.Header
 	srv := newDoHServer(t, "http", func(w http.ResponseWriter, r *http.Request) {
 		if pause == ended {
-			conn.notBeforeLock.Lock()
-			conn.notBefore = time.Now()
-			conn.notBeforeLock.Unlock()
+			conn.limit.lock.Lock()
+			conn.limit.notBefore = time.Now()
+			conn.limit.lock.Unlock()
 		}
 		for k, v := range header {
 			w.Header()[k] = v
@@ -1214,31 +1419,44 @@ func TestDoHPauseAfterError(t *testing.T) {
 		{429, "", none, 10 * time.Second},
 		{429, "", none, 10 * time.Second},
 		{200, "", none, same},
+		{429, "0", none, same},
 		{429, "", none, 1 * time.Second},
 		{429, "30", running, 30 * time.Second},
 		{429, "5", running, same},
 		{429, "30", none, 30 * time.Second},
 		{429, "", none, 2 * time.Second},
 		{429, "nonsense", none, 4 * time.Second},
+		{429, "29", none, 29 * time.Second},
+		{503, "3600", none, maxPause},
+		{503, "3600", none, maxPause}, // still refused after the pause
+		{503, "4294967295", none, maxPause},
+		{503, "99999999999999999999", none, 8 * time.Second}, // like nonsense
+		{503, "Fri, 31 Dec 9999 23:59:59 GMT", none, maxPause},
+		{503, "Fri, 31 Dec 1999 23:59:59 GMT", none, same},
 	} {
 		status, header, pause = step.status, http.Header{}, step.pause
 		if step.retryAfter != "" {
 			header.Set("Retry-After", step.retryAfter)
 		}
 		if step.pause != running {
-			conn.notBefore = time.Time{}
+			conn.limit.notBefore = time.Time{}
 		}
-		before, start := conn.notBefore, time.Now()
+		before, refusing, start := conn.limit.notBefore, conn.limit.refusing, time.Now()
 		if _, err := conn.send(conn.conns[0], []byte("query")); err != nil {
 			t.Fatal(err)
 		}
 		end := time.Now()
 		if step.expected == same {
-			if conn.notBefore != before && conn.notBefore.After(end) {
-				t.Errorf("step %d: new pause of %v", i, conn.notBefore.Sub(start))
+			if conn.limit.notBefore != before && conn.limit.notBefore.After(end) {
+				t.Errorf("step %d: new pause of %v", i, conn.limit.notBefore.Sub(start))
 			}
-		} else if conn.notBefore.Before(start.Add(step.expected)) || conn.notBefore.After(end.Add(step.expected)) {
-			t.Errorf("step %d: pause of %v, expected %v", i, conn.notBefore.Sub(start), step.expected)
+			if step.status != http.StatusOK && conn.limit.refusing != refusing {
+				t.Errorf("step %d: the next request goes alone, as after a pause", i)
+			}
+		} else if conn.limit.notBefore.Before(start.Add(step.expected)) || conn.limit.notBefore.After(end.Add(step.expected)) {
+			t.Errorf("step %d: pause of %v, expected %v", i, conn.limit.notBefore.Sub(start), step.expected)
+		} else if asked := step.expected > maxRetryAfter; conn.limit.asked != asked {
+			t.Errorf("step %d: the resolver has asked for this pause: %v, expected %v", i, conn.limit.asked, asked)
 		}
 	}
 }

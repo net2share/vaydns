@@ -442,6 +442,11 @@ func (c *DNSPacketConn) recvLoop(transport net.PacketConn, addr net.Addr) error 
 			}
 			continue
 		}
+		select {
+		case <-c.QueuePacketConn.Closed():
+			return nil // transport may be in use by the next DNSPacketConn
+		default:
+		}
 
 		// Got a response. Try to parse it as a DNS message.
 		resp, err := dns.MessageFromWireFormat(buf[:n])
