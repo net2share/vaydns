@@ -323,11 +323,10 @@ func TestForgedAnswers(t *testing.T) {
 		r.c.responseTimeout = time.Minute
 		r.c.ignoreErrors = !test.acceptErrors
 		r.c.perSocket = test.perSocket
-		tunnel := &Tunnel{
+		tunnel := withSettings(&Tunnel{
 			TunnelServer: TunnelServer{RecordType: test.recordType},
 			resolverConn: r.c, remoteAddr: r.LocalAddr(), forgedStats: r.c.forgedStats,
-			wireConfig: turbotunnel.WireConfig{ClientIDSize: 2},
-		}
+		})
 		if err := tunnel.InitiateDNSPacketConn(domain); err != nil {
 			t.Fatal(err)
 		}

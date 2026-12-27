@@ -26,11 +26,11 @@ const (
 	changeInterval = 5 * time.Second
 )
 
-// UTLSFingerprints is a weighted list of TLS fingerprints for connections to a DoH or
+// fingerprintList is a weighted list of TLS fingerprints for connections to a DoH or
 // DoT resolver. One of them is chosen at random. When the TLS handshake fails, another
 // one takes its place: some fingerprints do not work with some resolvers, and a
-// network may block some. Use NewUTLSFingerprints to create one for each resolver.
-type UTLSFingerprints struct {
+// network may block some. Each resolver needs a list of its own.
+type fingerprintList struct {
 	mu       sync.Mutex
 	list     []fingerprint
 	current  int
@@ -51,22 +51,22 @@ type fingerprint struct {
 
 func (p fingerprint) String() string {
 	if p.id == nil {
-		return "none"
+		return noFingerprint
 	}
 	return p.id.Client + " " + p.id.Version
 }
 
-// NewUTLSFingerprints parses a list such as "3*Chrome,2*Firefox,none", and
-// chooses one of its fingerprints. See UTLSClientHelloIDMap for the names.
-func NewUTLSFingerprints(spec string) (*UTLSFingerprints, error) {
+// newFingerprintList parses a list such as "3*Chrome,2*Firefox,none", and
+// chooses one of its fingerprints. See FingerprintNames for the names.
+func newFingerprintList(spec string) (*fingerprintList, error) {
 	weights, labels, err := parseWeightedList(spec)
 	if err != nil {
 		return nil, err
 	}
-	f := &UTLSFingerprints{proven: -1, now: time.Now}
+	f := &fingerprintList{proven: -1, now: time.Now}
 	for i, label := range labels {
 		id := UTLSLookup(label)
-		if id == nil && label != "none" {
+		if id == nil && label != noFingerprint {
 			return nil, fmt.Errorf("unknown TLS fingerprint %q", label)
 		}
 		if weights[i] == 0 {
@@ -86,15 +86,18 @@ func NewUTLSFingerprints(spec string) (*UTLSFingerprints, error) {
 	return f, nil
 }
 
+// onlyGoTLS reports whether there is nothing in the list but the TLS of Go.
+func (f *fingerprintList) onlyGoTLS() bool { return len(f.list) == 1 && f.list[0].id == nil }
+
 // String returns the name of the current fingerprint.
-func (f *UTLSFingerprints) String() string {
+func (f *fingerprintList) String() string {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return f.list[f.current].String()
 }
 
 // get returns the current fingerprint, and its number for report.
-func (f *UTLSFingerprints) get() (*utls.ClientHelloID, int) {
+func (f *fingerprintList) get() (*utls.ClientHelloID, int) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return f.list[f.current].id, f.current
@@ -102,7 +105,7 @@ func (f *UTLSFingerprints) get() (*utls.ClientHelloID, int) {
 
 // report records the result of a connection with fingerprint i. It returns whether to
 // try again at once, with another one.
-func (f *UTLSFingerprints) report(i int, err error) (again bool) {
+func (f *fingerprintList) report(i int, err error) (again bool) {
 	if err == nil {
 		f.worked(i)
 		return false
@@ -158,7 +161,7 @@ func (f *UTLSFingerprints) report(i int, err error) (again bool) {
 }
 
 // worked records a connection with fingerprint i, or an answer over one.
-func (f *UTLSFingerprints) worked(i int) {
+func (f *fingerprintList) worked(i int) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if f.proven >= 0 && i != f.current && i != f.proven {
@@ -174,7 +177,7 @@ func (f *UTLSFingerprints) worked(i int) {
 }
 
 // dial makes a TLS connection. If a fingerprint fails, it tries the others at once.
-func (f *UTLSFingerprints) dial(ctx context.Context, network, addr string) (net.Conn, error) {
+func (f *fingerprintList) dial(ctx context.Context, network, addr string) (net.Conn, error) {
 	for {
 		id, i := f.get()
 		var conn net.Conn
@@ -194,7 +197,7 @@ func (f *UTLSFingerprints) dial(ctx context.Context, network, addr string) (net.
 
 // choose chooses one of the fingerprints that have not failed. If all have, it starts
 // over, and returns true. Every second time, it chooses the one that worked before.
-func (f *UTLSFingerprints) choose() (allFailed bool) {
+func (f *fingerprintList) choose() (allFailed bool) {
 	if f.proven >= 0 && f.current != f.proven {
 		f.current = f.proven
 		return false
@@ -220,14 +223,14 @@ func (f *UTLSFingerprints) choose() (allFailed bool) {
 
 // tlsHello is the fingerprint that several utlsRoundTrippers share.
 type tlsHello struct {
-	fingerprints *UTLSFingerprints // nil if there is only id
+	fingerprints *fingerprintList // nil if there is only id
 
 	mu sync.Mutex
 	id *utls.ClientHelloID
 	i  int // its number in fingerprints
 }
 
-func newTLSHello(id *utls.ClientHelloID, fingerprints *UTLSFingerprints) *tlsHello {
+func newTLSHello(id *utls.ClientHelloID, fingerprints *fingerprintList) *tlsHello {
 	h := &tlsHello{fingerprints: fingerprints, id: id}
 	if fingerprints != nil {
 		h.id, h.i = fingerprints.get()

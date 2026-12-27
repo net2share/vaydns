@@ -80,17 +80,26 @@ type Resolver struct {
 	ResolverType ResolverType
 	ResolverAddr string // UDP: "1.1.1.1:53", DoT: "resolver:853", DoH: "https://resolver/dns-query"
 
-	// UTLSClientHelloID sets the uTLS fingerprint for DoH/DoT connections.
-	// nil means no uTLS (plain TLS).
+	// Fingerprints says what connections to a DoH or DoT resolver look like: a list
+	// of TLS fingerprints with optional weights, such as "3*Chrome,2*Firefox". One of
+	// them is chosen at random. When the TLS handshake with it fails, the client tries
+	// another one. See FingerprintNames for the names.
+	//
+	// Empty means DefaultFingerprints. "none" means the TLS of Go, which observers can
+	// tell apart from that of a browser. Only then, DoH uses a copy of
+	// http.DefaultTransport, and so the proxy from the environment and what else is
+	// set there.
+	Fingerprints string
+
+	// UTLSClientHelloID is a single TLS fingerprint for DoH and DoT. It has no effect
+	// if Fingerprints is set. nil means the default of Fingerprints, and
+	// &utls.HelloGolang the TLS of Go.
+	//
+	// Deprecated: Use Fingerprints.
 	UTLSClientHelloID *utls.ClientHelloID
 
-	// UTLSFingerprints is a list of uTLS fingerprints. If set, it is used
-	// instead of UTLSClientHelloID: when the TLS handshake with one of them
-	// fails, the client tries another one.
-	UTLSFingerprints *UTLSFingerprints
-
-	// RoundTripper overrides the HTTP transport for DoH. If set,
-	// UTLSClientHelloID and UTLSFingerprints are ignored for DoH.
+	// RoundTripper overrides the HTTP transport for DoH. If set, Fingerprints and
+	// UTLSClientHelloID have no effect for DoH.
 	RoundTripper http.RoundTripper
 
 	// DialerControl is an optional callback for setting socket options
@@ -98,9 +107,9 @@ type Resolver struct {
 	DialerControl func(network, address string, c syscall.RawConn) error
 
 	// UDP transport settings (only apply to ResolverTypeUDP).
-	UDPWorkers      int           // concurrent UDP workers (0 = DefaultUDPWorkers)
+	UDPWorkers      int           // concurrent UDP workers (0 or less = DefaultUDPWorkers)
 	UDPSharedSocket bool          // use single shared socket instead of per-query
-	UDPTimeout      time.Duration // per-query response timeout (0 = DefaultUDPResponseTimeout)
+	UDPTimeout      time.Duration // per-query response timeout (0 or less = DefaultUDPResponseTimeout)
 	UDPAcceptErrors bool          // accept the first response, also an error or an empty one (default: filter)
 
 	// UDPQueriesPerSocket is how many queries a worker sends from one socket,
@@ -129,9 +138,9 @@ func NewResolver(resolverType ResolverType, resolverAddr string) (Resolver, erro
 func (r *Resolver) checkAddr() error {
 	invalid := func(err error) error {
 		if strings.Contains(r.ResolverAddr, "@") {
-			return errors.New("invalid resolver address, hidden because it may contain a password")
+			return errors.New("invalid ResolverAddr, hidden because it may contain a password")
 		}
-		return fmt.Errorf("invalid resolver address %q: %w", r.ResolverAddr, err)
+		return fmt.Errorf("invalid ResolverAddr %q: %w", r.ResolverAddr, err)
 	}
 	network, host, port := "tcp", "", ""
 	needHost := true // for TLS; otherwise an empty host is this computer
@@ -180,38 +189,40 @@ func (r *Resolver) checkAddr() error {
 	return nil
 }
 
-// defaultMaxQnameLen leaves as much room for data as 101 did with ClientIDs of two
-// bytes, for every length of the tunnel domain.
-const defaultMaxQnameLen = 105
-
 // TunnelServer holds tunnel server configuration (domain + public key).
 type TunnelServer struct {
 	Addr               dns.Name
-	PubKey             string
-	MTU                int // auto-computed if 0 when InitiateKCPConn is called
-	decodedNoisePubKey []byte
+	PubKey             string // hex digits
+	decodedNoisePubKey []byte // by NewTunnelServer, for programs that clear PubKey after it
+
+	// MTU is the most data that KCP may put into a query, at least 25 (default: 0 or
+	// less = as much as fits). InitiateKCPConn replaces it by the number that is in
+	// use.
+	MTU int
 
 	// DnsttCompat enables the original dnstt wire format (8-byte ClientID,
 	// padding prefixes). When true, ClientIDSize is forced to 8.
 	DnsttCompat bool
 
-	// ClientIDSize is the ClientID size in bytes (default: 4). The server must
-	// use the same; before v0.3.0, the default was 2. Ignored when DnsttCompat
-	// is true.
+	// ClientIDSize is the ClientID size in bytes (default: DefaultClientIDSize).
+	// The server must use the same; before v0.3.0, the default was 2. Ignored when
+	// DnsttCompat is true.
 	ClientIDSize int
 
-	// MaxQnameLen is the maximum QNAME wire length (default: 105, or 253 with DnsttCompat).
+	// MaxQnameLen is the maximum QNAME wire length (default: DefaultMaxQnameLen, or 253
+	// with DnsttCompat). There is no difference between 253 and more.
 	MaxQnameLen int
 
-	// MaxNumLabels is the maximum number of data labels (default: 0 = unlimited).
+	// MaxNumLabels is the maximum number of data labels (default: 0 or less =
+	// unlimited).
 	MaxNumLabels int
 
-	// RPS limits outgoing DNS queries per second (default: 0 = unlimited).
+	// RPS limits outgoing DNS queries per second (default: 0 or less = unlimited).
 	RPS float64
 
 	// RecordType selects the DNS record type for downstream data.
 	// Supported values: "txt" (default), "null", "cname", "a", "aaaa", "mx", "ns",
-	// "srv", "caa".
+	// "srv", "caa". With DnsttCompat, it is always "txt".
 	RecordType string
 }
 
@@ -219,6 +230,11 @@ type TunnelServer struct {
 // public key.
 func NewTunnelServer(addr string, pubKeyString string) (TunnelServer, error) {
 	domain, err := dns.ParseName(addr)
+	if err == nil && addr == "" {
+		err = errors.New("the domain is missing")
+	} else if err == nil {
+		err = checkDomain(domain)
+	}
 	if err != nil {
 		return TunnelServer{}, fmt.Errorf("invalid domain %+q: %w", addr, err)
 	}
@@ -235,16 +251,26 @@ func NewTunnelServer(addr string, pubKeyString string) (TunnelServer, error) {
 	}, nil
 }
 
+// decodePubKey returns PubKey as bytes, or if it is empty, that of NewTunnelServer.
+func (ts *TunnelServer) decodePubKey() ([]byte, error) {
+	if ts.PubKey == "" && ts.decodedNoisePubKey != nil {
+		return ts.decodedNoisePubKey, nil
+	}
+	return noise.DecodeKey(ts.PubKey)
+}
+
+// decodedPubKey is decodePubKey after checkNoise has made sure that there is a key.
+func (ts *TunnelServer) decodedPubKey() []byte {
+	key, _ := ts.decodePubKey()
+	return key
+}
+
 // wireConfig returns the WireConfig derived from the TunnelServer settings.
 func (ts *TunnelServer) wireConfig() turbotunnel.WireConfig {
 	if ts.DnsttCompat {
 		return turbotunnel.WireConfig{ClientIDSize: 8, Compat: true}
 	}
-	size := ts.ClientIDSize
-	if size <= 0 {
-		size = turbotunnel.DefaultClientIDSize
-	}
-	return turbotunnel.WireConfig{ClientIDSize: size}
+	return turbotunnel.WireConfig{ClientIDSize: positiveOr(ts.ClientIDSize, DefaultClientIDSize)}
 }
 
 // whatToCheck returns what may be wrong if the client has never reached the server.
@@ -254,16 +280,7 @@ func (ts *TunnelServer) whatToCheck() string {
 		return same + " and dnstt compatibility"
 	}
 	return fmt.Sprintf(same+", record type and client ID size %d (the default is %d, and 2 before v0.3.0), and no dnstt compatibility",
-		ts.wireConfig().ClientIDSize, turbotunnel.DefaultClientIDSize)
-}
-
-// effectiveRRType returns the DNS RR type for downstream data.
-func (ts *TunnelServer) effectiveRRType() uint16 {
-	rt, err := dns.ParseRecordType(ts.RecordType)
-	if err != nil {
-		return dns.RRTypeTXT
-	}
-	return rt
+		ts.wireConfig().ClientIDSize, DefaultClientIDSize)
 }
 
 // effectiveMaxQnameLen returns the max QNAME length, applying dnstt defaults.
@@ -274,7 +291,7 @@ func (ts *TunnelServer) effectiveMaxQnameLen() int {
 	if ts.DnsttCompat {
 		return 253
 	}
-	return defaultMaxQnameLen
+	return DefaultMaxQnameLen
 }
 
 // Tunnel represents a DNS tunnel connection. Create with NewTunnel, then
@@ -284,21 +301,19 @@ type Tunnel struct {
 	Resolver     Resolver
 	TunnelServer TunnelServer
 
-	// Session configuration. Zero values use defaults.
+	// Session configuration. Zero values use defaults. The four fields for
+	// ListenAndServe have no effect on the Initiate* steps.
 	IdleTimeout          time.Duration                 // default: 10s (2m with DnsttCompat)
-	KeepAlive            time.Duration                 // default: 2s (10s with DnsttCompat)
+	KeepAlive            time.Duration                 // default: 2s (10s with DnsttCompat); at most IdleTimeout
 	OpenStreamTimeout    time.Duration                 // default: 10s
-	MaxStreams           int                           // default: 0 (unlimited); only for ListenAndServe
-	ReconnectMinDelay    time.Duration                 // default: 1s
-	ReconnectMaxDelay    time.Duration                 // default: 30s
-	SessionCheckInterval time.Duration                 // default: 500ms
+	MaxStreams           int                           // default: 0 or less (unlimited); for ListenAndServe
+	ReconnectMinDelay    time.Duration                 // default: 1s; for ListenAndServe
+	ReconnectMaxDelay    time.Duration                 // default: 30s, at least ReconnectMinDelay; for ListenAndServe
+	SessionCheckInterval time.Duration                 // default: 500ms; for ListenAndServe
 	HandshakeTimeout     time.Duration                 // default: 15s
 	PacketQueueSize      int                           // default: QueueSize (512)
 	KCPWindowSize        int                           // default: PacketQueueSize/2
 	QueueOverflowMode    turbotunnel.QueueOverflowMode // default: drop
-
-	// internal state
-	wireConfig turbotunnel.WireConfig
 
 	mu           sync.Mutex                  // guards the fields below
 	listeners    map[*net.TCPListener]func() // of the running calls of ListenAndServe, and how to close them
@@ -310,6 +325,11 @@ type Tunnel struct {
 	dohLimit     *dohLimit
 	ctx          context.Context // until Close, see untilClosed
 	cancel       context.CancelCauseFunc
+
+	warned          []string // the warnings about settings that have been logged
+	setMTU, usedMTU int      // TunnelServer.MTU before and after InitiateKCPConn has replaced it
+	fingerprints    *fingerprintList
+	fingerprintsKey [2]string // the ResolverAddr and Fingerprints that fingerprints is for
 }
 
 // transport is the connection to the resolver, with the DNS encoding on top.
@@ -328,44 +348,26 @@ var errClosed = fmt.Errorf("tunnel closed: %w", net.ErrClosed)
 var errReplaced = errors.New("the connection was replaced by a newer one")
 
 // NewTunnel creates a Tunnel with the given resolver and server configuration.
-// Zero-value fields use sensible defaults.
+// Zero-value fields use sensible defaults. Settings that can never work are an error
+// of the call that connects, because they can still be changed until then.
 func NewTunnel(resolver Resolver, tunnelServer TunnelServer) (*Tunnel, error) {
-	t := &Tunnel{
+	return &Tunnel{
 		Resolver:     resolver,
 		TunnelServer: tunnelServer,
-	}
-	t.wireConfig = tunnelServer.wireConfig()
-	return t, nil
+	}, nil
 }
 
+// applyDefaults writes the defaults into the fields. Those that depend on other settings are
+// not among them, because these can change before the tunnel connects again.
 func (t *Tunnel) applyDefaults() {
-	isDnstt := t.TunnelServer.DnsttCompat
-
-	if t.IdleTimeout == 0 {
-		if isDnstt {
-			t.IdleTimeout = DnsttIdleTimeout
-		} else {
-			t.IdleTimeout = DefaultIdleTimeout
-		}
-	}
-	if t.KeepAlive == 0 {
-		if isDnstt {
-			t.KeepAlive = DnsttKeepAlive
-		} else {
-			t.KeepAlive = DefaultKeepAlive
-		}
-	}
 	if t.OpenStreamTimeout == 0 {
 		t.OpenStreamTimeout = DefaultOpenStreamTimeout
 	}
 	if t.MaxStreams == 0 {
 		t.MaxStreams = DefaultMaxStreams
 	}
-	if t.ReconnectMinDelay == 0 {
+	if t.ReconnectMinDelay <= 0 {
 		t.ReconnectMinDelay = DefaultReconnectDelay
-	}
-	if t.ReconnectMaxDelay == 0 {
-		t.ReconnectMaxDelay = DefaultReconnectMaxDelay
 	}
 	if t.SessionCheckInterval == 0 {
 		t.SessionCheckInterval = DefaultSessionCheckInterval
@@ -373,6 +375,39 @@ func (t *Tunnel) applyDefaults() {
 	if t.HandshakeTimeout == 0 {
 		t.HandshakeTimeout = DefaultHandshakeTimeout
 	}
+}
+
+// effectiveIdleTimeout returns IdleTimeout or its default.
+func (t *Tunnel) effectiveIdleTimeout() time.Duration {
+	if t.IdleTimeout == 0 && t.TunnelServer.DnsttCompat {
+		return DnsttIdleTimeout
+	} else if t.IdleTimeout == 0 {
+		return DefaultIdleTimeout
+	}
+	return t.IdleTimeout
+}
+
+// effectiveKeepAlive returns KeepAlive or its default.
+func (t *Tunnel) effectiveKeepAlive() time.Duration {
+	if t.KeepAlive == 0 && t.TunnelServer.DnsttCompat {
+		return DnsttKeepAlive
+	} else if t.KeepAlive == 0 {
+		return DefaultKeepAlive
+	}
+	return t.KeepAlive
+}
+
+// maxSilence returns after how long without data the server counts as dead. Servers before
+// v0.2.7 send a keepalive only every 10 s, the default of IdleTimeout.
+func (t *Tunnel) maxSilence() time.Duration {
+	const longest = 365 * 24 * time.Hour // so that nothing that liveness computes overflows
+	return min(t.effectiveIdleTimeout(), longest) * 3 / 2
+}
+
+// effectiveReconnectMaxDelay returns ReconnectMaxDelay or its default, but at least
+// ReconnectMinDelay.
+func (t *Tunnel) effectiveReconnectMaxDelay() time.Duration {
+	return max(positiveOr(t.ReconnectMaxDelay, DefaultReconnectMaxDelay), t.ReconnectMinDelay)
 }
 
 func (t *Tunnel) effectivePacketQueueSize() int {
@@ -383,10 +418,8 @@ func (t *Tunnel) effectivePacketQueueSize() int {
 }
 
 func (t *Tunnel) effectiveQueueOverflowMode() turbotunnel.QueueOverflowMode {
-	if t.QueueOverflowMode != "" {
-		return t.QueueOverflowMode
-	}
-	return turbotunnel.DefaultQueueOverflowMode
+	mode, _ := t.parseQueueOverflowMode() // see check
+	return mode
 }
 
 func (t *Tunnel) effectiveKCPWindowSize() int {
@@ -405,6 +438,9 @@ func (t *Tunnel) effectiveKCPWindowSize() int {
 // old connection and all layers above it, unless it fails.
 func (t *Tunnel) InitiateResolverConnection() error {
 	ctx := t.untilClosed()
+	if err := t.begin(false); err != nil {
+		return err
+	}
 	var tr transport
 	err := t.openResolver(ctx, &tr)
 	closeOld := func() {}
@@ -472,7 +508,7 @@ func lookup[A any](ctx context.Context, resolve func(network, address string) (*
 // openResolver makes a new connection to the resolver and stores it in tr. An
 // attempt to connect ends with ctx.
 func (t *Tunnel) openResolver(ctx context.Context, tr *transport) error {
-	r := t.Resolver
+	r := t.Resolver.withDefaults()
 	switch r.ResolverType {
 	case ResolverTypeUDP:
 		addr, err := lookup(ctx, net.ResolveUDPAddr, "udp", r.ResolverAddr)
@@ -494,15 +530,7 @@ func (t *Tunnel) openResolver(ctx context.Context, tr *transport) error {
 			}
 			tr.resolverConn = conn
 		} else {
-			workers := r.UDPWorkers
-			if workers <= 0 {
-				workers = DefaultUDPWorkers
-			}
-			timeout := r.UDPTimeout
-			if timeout <= 0 {
-				timeout = DefaultUDPResponseTimeout
-			}
-			conn, forgedStats, err := NewUDPPacketConn(addr, r.DialerControl, workers, timeout, !r.UDPAcceptErrors, t.effectivePacketQueueSize(), t.effectiveQueueOverflowMode())
+			conn, forgedStats, err := NewUDPPacketConn(addr, r.DialerControl, r.UDPWorkers, r.UDPTimeout, !r.UDPAcceptErrors, t.effectivePacketQueueSize(), t.effectiveQueueOverflowMode())
 			if err != nil {
 				return err
 			}
@@ -518,11 +546,13 @@ func (t *Tunnel) openResolver(ctx context.Context, tr *transport) error {
 		var newTransport func() http.RoundTripper
 		if r.RoundTripper != nil {
 			rts = append(rts, r.RoundTripper)
-		} else if r.UTLSFingerprints != nil {
-			first := newUTLSRoundTripper(nil, newTLSHello(nil, r.UTLSFingerprints))
+		} else if fingerprints, id, err := t.tlsFingerprint(r); err != nil {
+			return err
+		} else if fingerprints != nil {
+			first := newUTLSRoundTripper(nil, newTLSHello(nil, fingerprints))
 			newTransport = func() http.RoundTripper { return first.another() }
-		} else if r.UTLSClientHelloID != nil {
-			first := NewUTLSRoundTripper(nil, r.UTLSClientHelloID)
+		} else if id != nil {
+			first := NewUTLSRoundTripper(nil, id)
 			newTransport = func() http.RoundTripper { return first.another() }
 		} else {
 			newTransport = func() http.RoundTripper { return newDoHTransport() }
@@ -547,10 +577,11 @@ func (t *Tunnel) openResolver(ctx context.Context, tr *transport) error {
 	case ResolverTypeDOT:
 		tr.remoteAddr = turbotunnel.DummyAddr{}
 		var dialTLSContext func(ctx context.Context, network, addr string) (net.Conn, error)
-		if r.UTLSFingerprints != nil {
-			dialTLSContext = r.UTLSFingerprints.dial
-		} else if r.UTLSClientHelloID != nil {
-			id := r.UTLSClientHelloID
+		if fingerprints, id, err := t.tlsFingerprint(r); err != nil {
+			return err
+		} else if fingerprints != nil {
+			dialTLSContext = fingerprints.dial
+		} else if id != nil {
 			dialTLSContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
 				return UTLSDialContext(ctx, network, addr, nil, id)
 			}
@@ -582,6 +613,12 @@ func (t *Tunnel) InitiateDNSPacketConn(domain dns.Name) error {
 	defer func() { closeOld() }() // after t.mu is unlocked
 	t.mu.Lock()
 	defer t.mu.Unlock()
+	if err := t.checkDNS(); err != nil {
+		return err
+	}
+	if err := checkDomain(domain); err != nil {
+		return err
+	}
 	if t.resolverConn == nil {
 		return errors.New("resolver connection is not initialized")
 	}
@@ -597,18 +634,17 @@ func (t *Tunnel) openDNS(tr *transport, domain dns.Name) {
 		rateLimiter = NewRateLimiter(t.TunnelServer.RPS)
 	}
 	maxQnameLen := t.TunnelServer.effectiveMaxQnameLen()
-	rrType := t.TunnelServer.effectiveRRType()
+	rrType, _ := t.TunnelServer.rrType() // see check
 	if conn, ok := tr.resolverConn.(*UDPPacketConn); ok {
 		isAnswer := func(resp *dns.Message) bool { return isAnswer(resp, domain, rrType) }
 		conn.isAnswer.Store(&isAnswer)
 	}
-	tr.dnsPacketConn = NewDNSPacketConn(tr.resolverConn, tr.remoteAddr, domain, rateLimiter, maxQnameLen, t.TunnelServer.MaxNumLabels, t.wireConfig, tr.forgedStats, rrType, t.effectivePacketQueueSize(), t.effectiveQueueOverflowMode())
+	tr.dnsPacketConn = NewDNSPacketConn(tr.resolverConn, tr.remoteAddr, domain, rateLimiter, maxQnameLen, t.TunnelServer.MaxNumLabels, t.TunnelServer.wireConfig(), tr.forgedStats, rrType, t.effectivePacketQueueSize(), t.effectiveQueueOverflowMode())
 }
 
 // InitiateKCPConn opens a KCP connection over the DNS packet connection.
-// If mtu is 0, it is auto-computed from the domain and QNAME constraints. When it
-// is called again, it closes the old connection and all layers above it, unless it
-// fails.
+// mtu is an upper limit like TunnelServer.MTU, or 0 for none. When it is called again,
+// it closes the old connection and all layers above it, unless it fails.
 func (t *Tunnel) InitiateKCPConn(mtu int) error {
 	mtu, err := t.initiateKCPConn(mtu)
 	if err == nil {
@@ -625,14 +661,11 @@ func (t *Tunnel) initiateKCPConn(mtu int) (int, error) {
 	if t.dnsPacketConn == nil {
 		return 0, errors.New("DNS packet connection is not initialized")
 	}
-	if mtu <= 0 {
-		maxQnameLen := t.TunnelServer.effectiveMaxQnameLen()
-		mtu = DNSNameCapacity(t.TunnelServer.Addr, maxQnameLen, t.TunnelServer.MaxNumLabels) - t.wireConfig.DataOverhead()
+	mtu, err := t.mtu(t.dnsPacketConn.domain, mtu)
+	if err != nil {
+		return 0, err
 	}
-	if mtu < 25 {
-		return 0, fmt.Errorf("MTU %d is too small (minimum 25); try increasing -max-qname-len (currently %d), increasing -max-num-labels (currently %d), using a shorter domain, or decreasing -clientid-size (currently %d)",
-			mtu, t.TunnelServer.effectiveMaxQnameLen(), t.TunnelServer.MaxNumLabels, t.wireConfig.ClientIDSize)
-	}
+	t.setMTU, t.usedMTU = t.mtuLimit(), mtu
 	t.TunnelServer.MTU = mtu
 
 	conn, live, err := t.openKCP(&t.transport, mtu)
@@ -668,15 +701,19 @@ func (t *Tunnel) InitiateNoiseChannel() error {
 	ctx := t.untilClosed()
 	t.mu.Lock()
 	t.applyDefaults()
+	err := t.checkNoise()
 	conn, resolverConn, used := t.kcpConn, t.resolverConn, t.noiseChannel != nil
 	t.mu.Unlock()
+	if err != nil {
+		return err
+	}
 	if conn == nil {
 		return errors.New("KCP connection is not initialized")
 	}
 	if used { // another handshake would break the session
 		return errors.New("KCP connection already has a noise channel")
 	}
-	rw, err := noiseHandshake(conn, resolverConn, t.TunnelServer.decodedNoisePubKey, t.HandshakeTimeout)
+	rw, err := noiseHandshake(conn, resolverConn, t.TunnelServer.decodedPubKey(), t.HandshakeTimeout)
 	t.mu.Lock()
 	replaced := t.kcpConn != conn
 	if err == nil && !replaced {
@@ -719,7 +756,7 @@ func noiseHandshake(conn *kcp.UDPSession, resolverConn net.PacketConn, pubkey []
 func (t *Tunnel) smuxConfig() *smux.Config {
 	config := smux.DefaultConfig()
 	config.Version = 2
-	config.KeepAliveInterval = t.KeepAlive
+	config.KeepAliveInterval = t.effectiveKeepAlive()
 	config.KeepAliveTimeout = math.MaxInt64 // liveness.watch ends it instead
 	config.MaxStreamBuffer = 1 * 1024 * 1024
 	// Data for a program that has stopped reading, such as a paused download,
@@ -739,13 +776,15 @@ func (t *Tunnel) smuxConfig() *smux.Config {
 func (t *Tunnel) InitiateSmuxSession() error {
 	t.mu.Lock()
 	defer t.mu.Unlock()
+	if err := t.checkSmux(); err != nil {
+		return err
+	}
 	if t.noiseChannel == nil {
 		return errors.New("noise channel is not initialized")
 	}
 	if t.smuxSession != nil { // two would take each other's data
 		return errors.New("noise channel already has a smux session")
 	}
-	t.applyDefaults()
 
 	sess, err := t.openSmux(t.noiseChannel, t.live)
 	if err != nil {
@@ -756,16 +795,11 @@ func (t *Tunnel) InitiateSmuxSession() error {
 }
 
 func (t *Tunnel) openSmux(rw io.ReadWriteCloser, live *liveness) (*smux.Session, error) {
-	if t.KeepAlive > t.IdleTimeout {
-		return nil, fmt.Errorf("KeepAlive (%v) must not be longer than IdleTimeout (%v)", t.KeepAlive, t.IdleTimeout)
-	}
 	sess, err := smux.Client(liveChannel{rw, live}, t.smuxConfig())
 	if err != nil {
 		return nil, fmt.Errorf("opening smux session: %v", err)
 	}
-	// Servers before v0.2.7 send a keepalive only every 10 s, the default of
-	// IdleTimeout.
-	go live.watch(sess, t.IdleTimeout*3/2)
+	go live.watch(sess, t.maxSilence())
 	return sess, nil
 }
 
@@ -933,7 +967,8 @@ func (t *Tunnel) resetTransport(ctx context.Context, tr *transport) error {
 
 // ListenAndServe starts a TCP listener and forwards connections through the
 // tunnel with automatic session reconnection. This is the main entry point
-// for the CLI. Close ends it.
+// for the CLI. listenAddr must not be empty; ":7000" listens on all networks. Close
+// ends it.
 func (t *Tunnel) ListenAndServe(listenAddr string) error {
 	return t.ListenAndServeContext(context.Background(), listenAddr)
 }
@@ -946,9 +981,15 @@ func (t *Tunnel) ListenAndServeContext(ctx context.Context, listenAddr string) e
 	closed := t.untilClosed()
 	defer context.AfterFunc(closed, func() { cancel(errClosed) })()
 
+	if err := t.begin(true); err != nil {
+		return err
+	}
+	if listenAddr == "" { // net.Listen would take a random port on all networks
+		return errors.New("the listen address is empty")
+	}
 	t.mu.Lock()
-	t.applyDefaults()
 	maxStreams := t.MaxStreams
+	mtu, _ := t.mtu(t.TunnelServer.Addr, 0) // see check
 	t.mu.Unlock()
 
 	localAddr, err := lookup(ctx, net.ResolveTCPAddr, "tcp", listenAddr)
@@ -958,16 +999,7 @@ func (t *Tunnel) ListenAndServeContext(ctx context.Context, listenAddr string) e
 	if err != nil {
 		return fmt.Errorf("invalid listen address: %v", err)
 	}
-	if err := t.Resolver.checkAddr(); err != nil {
-		return err
-	}
-
-	maxQnameLen := t.TunnelServer.effectiveMaxQnameLen()
-	mtu := DNSNameCapacity(t.TunnelServer.Addr, maxQnameLen, t.TunnelServer.MaxNumLabels) - t.wireConfig.DataOverhead()
-	if mtu < 25 {
-		return fmt.Errorf("MTU %d is too small (minimum 25); try increasing -max-qname-len (currently %d), increasing -max-num-labels (currently %d), using a shorter domain, or decreasing -clientid-size (currently %d)",
-			mtu, maxQnameLen, t.TunnelServer.MaxNumLabels, t.wireConfig.ClientIDSize)
-	}
+	t.logSettings()
 	log.Infof("effective MTU %d", mtu)
 
 	t.mu.Lock()
@@ -1167,10 +1199,10 @@ func checkFreeFiles(n int) error {
 // program is waiting at ln. If hint is set, the first failure also logs which
 // settings to check, unless a DoH resolver has asked for a pause.
 func (t *Tunnel) connect(ctx context.Context, tr *transport, mtu int, ln *localListener, hint bool) (*kcp.UDPSession, *smux.Session, error) {
-	sessionDelay := t.ReconnectMinDelay
+	sessionDelay, maxDelay := t.ReconnectMinDelay, t.effectiveReconnectMaxDelay()
 	for {
 		// Rebuild the transport stack from the resolver upward.
-		for delay := t.ReconnectMinDelay; ; delay = min(2*delay, t.ReconnectMaxDelay) {
+		for delay := t.ReconnectMinDelay; ; delay = min(2*delay, maxDelay) {
 			if ctx.Err() != nil {
 				return nil, nil, context.Cause(ctx)
 			}
@@ -1201,7 +1233,7 @@ func (t *Tunnel) connect(ctx context.Context, tr *transport, mtu int, ln *localL
 				hint = false
 			}
 			ln.pause(ctx, sessionDelay)
-			sessionDelay = min(2*sessionDelay, t.ReconnectMaxDelay)
+			sessionDelay = min(2*sessionDelay, maxDelay)
 		}
 	}
 }
@@ -1215,7 +1247,7 @@ func (t *Tunnel) createSession(ctx context.Context, tr *transport, mtu int) (*kc
 	}
 
 	stop := context.AfterFunc(ctx, func() { conn.Close() })
-	rw, err := noiseHandshake(conn, tr.resolverConn, t.TunnelServer.decodedNoisePubKey, t.HandshakeTimeout)
+	rw, err := noiseHandshake(conn, tr.resolverConn, t.TunnelServer.decodedPubKey(), t.HandshakeTimeout)
 	stop()
 	if err != nil {
 		conn.Close()
@@ -1303,7 +1335,10 @@ func DNSNameCapacity(domain dns.Name, maxQnameLen int, maxNumLabels int) int {
 }
 
 // SampleUTLSDistribution parses a weighted distribution string (e.g.,
-// "3*Chrome,2*Firefox") and randomly selects a ClientHelloID.
+// "3*Chrome,2*Firefox") and randomly selects a ClientHelloID. For "none", that is
+// &utls.HelloGolang, the TLS of Go.
+//
+// Deprecated: Use Resolver.Fingerprints, which takes the same text.
 func SampleUTLSDistribution(spec string) (*utls.ClientHelloID, error) {
 	weights, labels, err := parseWeightedList(spec)
 	if err != nil {
@@ -1311,14 +1346,12 @@ func SampleUTLSDistribution(spec string) (*utls.ClientHelloID, error) {
 	}
 	ids := make([]*utls.ClientHelloID, 0, len(labels))
 	for _, label := range labels {
-		var id *utls.ClientHelloID
-		if label == "none" {
-			id = nil
-		} else {
-			id = UTLSLookup(label)
-			if id == nil {
-				return nil, fmt.Errorf("unknown TLS fingerprint %q", label)
-			}
+		id := UTLSLookup(label)
+		if label == noFingerprint {
+			id = &utls.HelloGolang
+		}
+		if id == nil {
+			return nil, fmt.Errorf("unknown TLS fingerprint %q", label)
 		}
 		ids = append(ids, id)
 	}
@@ -1329,11 +1362,13 @@ func SampleUTLSDistribution(spec string) (*utls.ClientHelloID, error) {
 }
 
 // UTLSClientHelloIDMap returns the list of supported uTLS fingerprint labels.
+//
+// Deprecated: Use FingerprintNames.
 func UTLSClientHelloIDMap() []struct {
 	Label string
 	ID    *utls.ClientHelloID
 } {
-	return utlsClientHelloIDMap
+	return slices.Clone(utlsClientHelloIDMap)
 }
 
 // Outbound provides a high-level API that takes lists of resolvers and tunnel

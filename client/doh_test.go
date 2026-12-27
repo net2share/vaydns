@@ -95,7 +95,8 @@ var connections = []struct {
 	{"HTTP/2", &utls.HelloFirefox_120},
 }
 
-// dohTunnel returns a Tunnel that uses the resolver at url, without a session.
+// dohTunnel returns a Tunnel that uses the resolver at url, without a session. If
+// fingerprint is nil, it uses the TLS of Go.
 func dohTunnel(t *testing.T, url string, fingerprint *utls.ClientHelloID) *Tunnel {
 	t.Helper()
 	resolver, err := NewResolver(ResolverTypeDOH, url)
@@ -103,6 +104,9 @@ func dohTunnel(t *testing.T, url string, fingerprint *utls.ClientHelloID) *Tunne
 		t.Fatal(err)
 	}
 	resolver.UTLSClientHelloID = fingerprint
+	if fingerprint == nil {
+		resolver.Fingerprints = "none"
+	}
 	server, err := NewTunnelServer("t.example.com", strings.Repeat("01", 32))
 	if err != nil {
 		t.Fatal(err)

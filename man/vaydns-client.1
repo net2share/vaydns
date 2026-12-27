@@ -1,5 +1,5 @@
 .\" https://man.openbsd.org/mdoc.7
-.Dd 2026-12-26
+.Dd 2026-12-27
 .Dt VAYDNS-CLIENT 1
 .Os
 .
@@ -151,8 +151,13 @@ with
 Keepalive ping interval.
 Must be less than
 .Fl idle-timeout .
+0 means the default.
 Must match the server's
 .Fl keepalive .
+.Cm 5s
+on both sides halves the traffic of an idle tunnel,
+but the first request after a pause takes up to 0.4 seconds longer,
+and messages from the server arrive later.
 Default:
 .Cm 2s
 (or
@@ -216,6 +221,13 @@ Default:
 .
 .It Fl udp-workers Ar N
 Number of concurrent UDP worker goroutines.
+Each waits for an answer before it sends the next query,
+so this limits the speed.
+.Cm 200
+is about 70 % faster with a resolver of Google.
+Others limit the number of queries,
+gain nothing,
+and may stop answering for a while.
 Only applies when using
 .Fl udp
 without

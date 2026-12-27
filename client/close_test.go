@@ -67,6 +67,7 @@ func unreachableServers(t *testing.T) []unreachableServer {
 		}
 		tunnel.HandshakeTimeout = time.Hour
 		tunnel.ReconnectMinDelay = time.Hour
+		tunnel.ReconnectMaxDelay = time.Hour
 		return tunnel
 	}
 	setTLSHandshakeTimeout(t, time.Hour)

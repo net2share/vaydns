@@ -6,10 +6,12 @@
 package main
 
 import (
+	"cmp"
 	"encoding/hex"
 	"flag"
 	"fmt"
 	"os"
+	"regexp"
 	"strings"
 	"time"
 
@@ -30,6 +32,50 @@ func readKeyFromFile(filename string) ([]byte, error) {
 	}
 	defer f.Close()
 	return noise.ReadKey(f)
+}
+
+// flagNames has the flags for the settings of the library, which calls them by its fields.
+// The domain and the key are not among them: NewTunnelServer has other messages for these.
+var flagNames = map[string]string{
+	"ResolverAddr":         "-udp", // or another one, see main
+	"Fingerprints":         "-utls",
+	"RecordType":           "-record-type",
+	"DnsttCompat":          "-dnstt-compat",
+	"ClientIDSize":         "-clientid-size",
+	"MaxQnameLen":          "-max-qname-len",
+	"MaxNumLabels":         "-max-num-labels",
+	"RPS":                  "-rps",
+	"IdleTimeout":          "-idle-timeout",
+	"KeepAlive":            "-keepalive",
+	"OpenStreamTimeout":    "-open-stream-timeout",
+	"MaxStreams":           "-max-streams",
+	"ReconnectMinDelay":    "-reconnect-min",
+	"ReconnectMaxDelay":    "-reconnect-max",
+	"SessionCheckInterval": "-session-check-interval",
+	"HandshakeTimeout":     "handshake-timeout", // there is no flag
+	"PacketQueueSize":      "-queue-size",
+	"KCPWindowSize":        "-kcp-window-size",
+	"QueueOverflowMode":    "-queue-overflow",
+	"UDPWorkers":           "-udp-workers",
+	"UDPTimeout":           "-udp-timeout",
+	"UDPSharedSocket":      "-udp-shared-socket",
+	"UDPQueriesPerSocket":  "-udp-queries-per-socket",
+	"UDPAcceptErrors":      "-udp-accept-errors",
+}
+
+var word = regexp.MustCompile(`[^\s():=,;]+`)
+
+// withFlagNames replaces the names of settings in a message of the library.
+func withFlagNames(message string) string {
+	return word.ReplaceAllStringFunc(message, func(w string) string { return cmp.Or(flagNames[w], w) })
+}
+
+// formatter is for the log, where warnings and errors about the settings end up too.
+type formatter struct{ log.TextFormatter }
+
+func (f *formatter) Format(entry *log.Entry) ([]byte, error) {
+	entry.Message = withFlagNames(entry.Message)
+	return f.TextFormatter.Format(entry)
 }
 
 func main() {
@@ -90,11 +136,7 @@ Examples:
 			}
 			fmt.Fprint(flag.CommandLine.Output(), "\n")
 		})
-		labels := make([]string, 0)
-		labels = append(labels, "none")
-		for _, entry := range client.UTLSClientHelloIDMap() {
-			labels = append(labels, entry.Label)
-		}
+		labels := client.FingerprintNames()
 		fmt.Fprintf(flag.CommandLine.Output(), `
 Known TLS fingerprints for -utls are:
 `)
@@ -118,11 +160,11 @@ Known TLS fingerprints for -utls are:
 	flag.StringVar(&pubkeyFilename, "pubkey-file", "", "read server public key from file")
 	flag.StringVar(&udpAddr, "udp", "", "address of UDP DNS resolver")
 	flag.StringVar(&utlsDistribution, "utls",
-		"4*random,4*Chrome_133,2*Chrome_131,3*Firefox_120",
+		client.DefaultFingerprints,
 		"choose TLS fingerprint from weighted distribution")
 	flag.StringVar(&domainArg, "domain", "", "tunnel domain (e.g., t.example.com)")
 	flag.StringVar(&listenAddr, "listen", "", "TCP address to listen on for local connections (e.g., 127.0.0.1:7000)")
-	flag.IntVar(&maxQnameLen, "max-qname-len", 105, "maximum total QNAME length in wire format (0 = default, 253 with -dnstt-compat)")
+	flag.IntVar(&maxQnameLen, "max-qname-len", client.DefaultMaxQnameLen, "maximum total QNAME length in wire format (0 = default, 253 with -dnstt-compat)")
 	flag.IntVar(&maxNumLabels, "max-num-labels", 0, "maximum number of data labels in query name (0 = unlimited)")
 	flag.Float64Var(&rpsLimit, "rps", 0, "limit outgoing DNS queries per second (0 = unlimited)")
 	flag.StringVar(&idleTimeoutStr, "idle-timeout", client.DefaultIdleTimeout.String(), "session idle timeout (e.g. 10s, 1m); reconnects after 1.5 times this without data from the server")
@@ -138,7 +180,7 @@ Known TLS fingerprints for -utls are:
 	flag.IntVar(&udpQueriesPerSocket, "udp-queries-per-socket", 1, "queries that a UDP worker sends from one socket before it opens a new one (-1 = keep the socket)")
 	flag.BoolVar(&udpAcceptErrors, "udp-accept-errors", false, "accept the first DNS response, also an error or an empty one, instead of filtering them (disables censorship evasion)")
 	flag.BoolVar(&compatDnstt, "dnstt-compat", false, "use original dnstt wire format (8-byte ClientID, padding prefixes)")
-	flag.IntVar(&clientIDSize, "clientid-size", turbotunnel.DefaultClientIDSize, "client ID size in bytes, the same as on the server (ignored when -dnstt-compat is set)")
+	flag.IntVar(&clientIDSize, "clientid-size", client.DefaultClientIDSize, "client ID size in bytes, the same as on the server (ignored when -dnstt-compat is set)")
 	flag.StringVar(&recordTypeStr, "record-type", "txt", "DNS record type for downstream data (txt, null, cname, a, aaaa, mx, ns, srv, caa)")
 	flag.IntVar(&queueSize, "queue-size", turbotunnel.QueueSize, "packet queue size for transport and DNS layers")
 	flag.IntVar(&kcpWindowSize, "kcp-window-size", 0, "KCP send/receive window size in packets (0 = queue-size/2)")
@@ -160,7 +202,7 @@ Known TLS fingerprints for -utls are:
 		os.Exit(1)
 	}
 	log.SetLevel(level)
-	log.SetFormatter(&log.TextFormatter{FullTimestamp: true, TimestampFormat: "2006-01-02 15:04:05"})
+	log.SetFormatter(&formatter{log.TextFormatter{FullTimestamp: true, TimestampFormat: "2006-01-02 15:04:05"}})
 
 	if flag.NArg() != 0 {
 		fmt.Fprintf(os.Stderr, "unexpected positional arguments\n")
@@ -176,13 +218,6 @@ Known TLS fingerprints for -utls are:
 		os.Exit(1)
 	}
 	log.Infof("using domain: %s", domainArg)
-
-	if _, err := dns.ParseRecordType(recordTypeStr); err != nil {
-		fmt.Fprintf(os.Stderr, "%v\n", err)
-		os.Exit(1)
-	}
-	recordTypeStr = strings.ToLower(recordTypeStr)
-	log.Infof("record type: %s", recordTypeStr)
 
 	// Resolve public key.
 	var pubkeyHex string
@@ -204,16 +239,6 @@ Known TLS fingerprints for -utls are:
 		os.Exit(1)
 	}
 
-	// Select uTLS fingerprint.
-	utlsFingerprints, err := client.NewUTLSFingerprints(utlsDistribution)
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "parsing -utls: %v\n", err)
-		os.Exit(1)
-	}
-	if name := utlsFingerprints.String(); name != "none" {
-		log.Infof("uTLS fingerprint %s", name)
-	}
-
 	// Select resolver transport.
 	var resolverType client.ResolverType
 	var resolverAddr string
@@ -221,11 +246,13 @@ Known TLS fingerprints for -utls are:
 	if dohURL != "" {
 		resolverType = client.ResolverTypeDOH
 		resolverAddr = dohURL
+		flagNames["ResolverAddr"] = "-doh"
 		transportCount++
 	}
 	if dotAddr != "" {
 		resolverType = client.ResolverTypeDOT
 		resolverAddr = dotAddr
+		flagNames["ResolverAddr"] = "-dot"
 		transportCount++
 	}
 	if udpAddr != "" {
@@ -279,79 +306,45 @@ Known TLS fingerprints for -utls are:
 		os.Exit(1)
 	}
 
-	// Apply -dnstt-compat overrides.
+	// Some defaults are different with -dnstt-compat.
 	if compatDnstt {
-		if recordTypeStr != "txt" {
-			log.Warnf("-dnstt-compat forces record-type to txt; ignoring -record-type %s", recordTypeStr)
-			recordTypeStr = "txt"
+		given := make(map[string]bool)
+		flag.Visit(func(f *flag.Flag) { given[f.Name] = true })
+		if !given["max-qname-len"] {
+			maxQnameLen = 0 // the default of the library
 		}
-		explicitFlags := make(map[string]bool)
-		flag.Visit(func(f *flag.Flag) {
-			explicitFlags[f.Name] = true
-		})
-		if !explicitFlags["max-qname-len"] {
-			maxQnameLen = 253
-		}
-		if !explicitFlags["idle-timeout"] {
+		if !given["idle-timeout"] {
 			idleTimeout = client.DnsttIdleTimeout
 		}
-		if !explicitFlags["keepalive"] {
+		if !given["keepalive"] {
 			keepAlive = client.DnsttKeepAlive
 		}
 	}
 
-	// Validate.
-	if keepAlive < 0 {
-		fmt.Fprintf(os.Stderr, "-keepalive (%s) must not be negative\n", keepAlive)
-		os.Exit(1)
-	}
-	if keepAlive >= idleTimeout {
-		fmt.Fprintf(os.Stderr, "-keepalive (%s) must be less than -idle-timeout (%s)\n", keepAlive, idleTimeout)
-		os.Exit(1)
-	}
-	if reconnectMinDelay <= 0 {
-		fmt.Fprintf(os.Stderr, "-reconnect-min (%s) must be greater than 0\n", reconnectMinDelay)
-		os.Exit(1)
-	}
-	if reconnectMaxDelay < reconnectMinDelay {
-		fmt.Fprintf(os.Stderr, "-reconnect-max (%s) must be greater than or equal to -reconnect-min (%s)\n", reconnectMaxDelay, reconnectMinDelay)
-		os.Exit(1)
-	}
-	if sessionCheckInterval <= 0 {
-		fmt.Fprintf(os.Stderr, "-session-check-interval (%s) must be greater than 0\n", sessionCheckInterval)
-		os.Exit(1)
-	}
-	if openStreamTimeout <= 0 {
-		fmt.Fprintf(os.Stderr, "-open-stream-timeout (%s) must be greater than 0\n", openStreamTimeout)
-		os.Exit(1)
-	}
-	if queueSize <= 0 {
-		fmt.Fprintf(os.Stderr, "-queue-size (%d) must be greater than 0\n", queueSize)
-		os.Exit(1)
-	}
-	if kcpWindowSize < 0 {
-		fmt.Fprintf(os.Stderr, "-kcp-window-size (%d) must be >= 0\n", kcpWindowSize)
-		os.Exit(1)
-	}
-	if kcpWindowSize == 0 {
-		kcpWindowSize = queueSize / 2
-		if kcpWindowSize < 1 {
-			kcpWindowSize = 1
+	// The library checks the settings. It goes on with some values that this program has
+	// never accepted: for programs that use it, 0 means the default, for example.
+	_, recordTypeErr := dns.ParseRecordType(recordTypeStr)
+	_, queueOverflowErr := turbotunnel.ParseQueueOverflowMode(queueOverflowStr)
+	for _, check := range []struct {
+		ok      bool
+		message string
+	}{
+		{utlsDistribution != "", "-utls must not be empty"},
+		{recordTypeErr == nil, fmt.Sprintf("-record-type: %v", recordTypeErr)},
+		{keepAlive < idleTimeout, fmt.Sprintf("-keepalive (%v) must be less than -idle-timeout (%v)", keepAlive, idleTimeout)},
+		{reconnectMinDelay > 0, fmt.Sprintf("-reconnect-min (%v) must be greater than 0", reconnectMinDelay)},
+		{reconnectMaxDelay >= reconnectMinDelay, fmt.Sprintf("-reconnect-max (%v) must not be less than -reconnect-min (%v)", reconnectMaxDelay, reconnectMinDelay)},
+		{sessionCheckInterval > 0, fmt.Sprintf("-session-check-interval (%v) must be greater than 0", sessionCheckInterval)},
+		{openStreamTimeout > 0, fmt.Sprintf("-open-stream-timeout (%v) must be greater than 0", openStreamTimeout)},
+		{queueSize > 0, fmt.Sprintf("-queue-size (%d) must be greater than 0", queueSize)},
+		{kcpWindowSize >= 0 && kcpWindowSize <= queueSize, fmt.Sprintf("-kcp-window-size (%d) must be between 0 and -queue-size (%d)", kcpWindowSize, queueSize)},
+		{queueOverflowErr == nil, fmt.Sprintf("-queue-overflow: %v", queueOverflowErr)},
+		{udpQueriesPerSocket != 0, "-udp-queries-per-socket must not be 0"},
+	} {
+		if !check.ok {
+			fmt.Fprintln(os.Stderr, check.message)
+			os.Exit(1)
 		}
-	}
-	if kcpWindowSize > queueSize {
-		fmt.Fprintf(os.Stderr, "-kcp-window-size (%d) must be <= -queue-size (%d)\n", kcpWindowSize, queueSize)
-		os.Exit(1)
-	}
-	queueOverflowMode, err := turbotunnel.ParseQueueOverflowMode(queueOverflowStr)
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "invalid -queue-overflow: %v\n", err)
-		os.Exit(1)
-	}
-
-	if udpQueriesPerSocket == 0 || udpQueriesPerSocket < -1 {
-		fmt.Fprintf(os.Stderr, "-udp-queries-per-socket (%d) must be at least 1, or -1 to keep the socket\n", udpQueriesPerSocket)
-		os.Exit(1)
 	}
 	process.ExitOnSignal()
 	process.RaiseNetBindService()
@@ -362,22 +355,12 @@ Known TLS fingerprints for -utls are:
 		fmt.Fprintf(os.Stderr, "resolver: %v\n", err)
 		os.Exit(1)
 	}
-	resolver.UTLSFingerprints = utlsFingerprints
+	resolver.Fingerprints = utlsDistribution
 	resolver.UDPWorkers = udpWorkers
 	resolver.UDPSharedSocket = udpSharedSocket
 	resolver.UDPTimeout = udpTimeout
 	resolver.UDPAcceptErrors = udpAcceptErrors
 	resolver.UDPQueriesPerSocket = udpQueriesPerSocket
-	if udpSharedSocket && udpQueriesPerSocket != 1 {
-		log.Warnf("-udp-queries-per-socket has no effect when -udp-shared-socket is set")
-	}
-	if udpAcceptErrors {
-		if udpSharedSocket {
-			log.Warnf("-udp-accept-errors has no effect when -udp-shared-socket is set")
-		} else {
-			log.Warnf("-udp-accept-errors disables forged response filtering; per-query workers will accept the first response, whatever it is, which may cause connection failures under DNS injection")
-		}
-	}
 
 	// Build tunnel server config.
 	ts, err := client.NewTunnelServer(domainArg, pubkeyHex)
@@ -407,22 +390,9 @@ Known TLS fingerprints for -utls are:
 	tunnel.SessionCheckInterval = sessionCheckInterval
 	tunnel.PacketQueueSize = queueSize
 	tunnel.KCPWindowSize = kcpWindowSize
-	tunnel.QueueOverflowMode = queueOverflowMode
-	log.Infof("transport config: queue-size=%d kcp-window-size=%d queue-overflow=%s", queueSize, kcpWindowSize, queueOverflowMode)
+	tunnel.QueueOverflowMode = turbotunnel.QueueOverflowMode(queueOverflowStr)
 
-	if compatDnstt {
-		log.Infof("wire config: clientid-size=8 compat=true")
-	} else {
-		log.Infof("wire config: clientid-size=%d compat=false", clientIDSize)
-	}
-
-	if rpsLimit > 0 {
-		log.Infof("rate limiting DNS queries to %g requests per second", rpsLimit)
-		if rpsLimit < 5 {
-			log.Warnf("-rps %g is very low: even small requests can take many seconds or fail", rpsLimit)
-		}
-	}
-
+	// This checks all settings before it opens the port, and logs them.
 	err = tunnel.ListenAndServe(listenAddr)
 	if err != nil {
 		log.Fatalf("%v", err)

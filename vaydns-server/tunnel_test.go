@@ -206,6 +206,45 @@ func goroutines(function string) (n int) {
 	return n
 }
 
+// The settings count that the tunnel has when it connects, also a limit for the MTU.
+func TestSettingsWhenConnecting(t *testing.T) {
+	resolverAddr, pubkey := newEchoServer(t)
+	other := newClient(t, resolverAddr, strings.Repeat("01", 32))
+	other.TunnelServer.PubKey = pubkey
+	testSettings(t, other)
+	// A program may clear the key after NewTunnelServer has read it.
+	cleared := newClient(t, resolverAddr, pubkey)
+	cleared.TunnelServer.PubKey = ""
+	testSettings(t, cleared)
+}
+
+func testSettings(t *testing.T, tunnel *client.Tunnel) {
+	t.Helper()
+	defer tunnel.Close()
+	tunnel.TunnelServer.MTU = 30
+	for _, step := range []func() error{
+		tunnel.InitiateResolverConnection,
+		func() error { return tunnel.InitiateDNSPacketConn(tunnel.TunnelServer.Addr) },
+		func() error { return tunnel.InitiateKCPConn(0) },
+		tunnel.InitiateNoiseChannel,
+		tunnel.InitiateSmuxSession,
+	} {
+		if err := step(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if mtu := tunnel.TunnelServer.MTU; mtu != 30 {
+		t.Errorf("MTU %d", mtu)
+	}
+	stream, err := tunnel.OpenStream()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := echo(stream); err != nil {
+		t.Error(err)
+	}
+}
+
 // A program can connect again by calling the steps again, from any of the first three
 // on. Each step closes the layer that it replaces, and those above.
 func TestStepsAgain(t *testing.T) {

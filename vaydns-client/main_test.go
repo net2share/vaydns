@@ -2,14 +2,31 @@ package main
 
 import (
 	"bufio"
+	"bytes"
+	"crypto/tls"
+	"fmt"
+	"io"
+	stdlog "log"
+	"maps"
 	"net"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
+	"reflect"
+	"regexp"
+	"slices"
+	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
+	"github.com/net2share/vaydns/client"
 	"github.com/net2share/vaydns/dns"
+	"github.com/net2share/vaydns/internal/settingstest"
+	"github.com/net2share/vaydns/turbotunnel"
+	log "github.com/sirupsen/logrus"
 )
 
 // With this environment variable, the test program is the client.
@@ -45,46 +62,238 @@ func startClient(t *testing.T, resolver string, args ...string) *bufio.Scanner {
 	return bufio.NewScanner(stderr)
 }
 
+// fieldName finds the settings by the names that they have in the library. The MTU has no
+// other name.
+var fieldName = func() *regexp.Regexp {
+	var names []string
+	for _, t := range []reflect.Type{reflect.TypeFor[client.Tunnel](), reflect.TypeFor[client.Resolver](), reflect.TypeFor[client.TunnelServer]()} {
+		for _, field := range reflect.VisibleFields(t) {
+			if field.IsExported() && field.Name != "MTU" {
+				names = append(names, field.Name)
+			}
+		}
+	}
+	return regexp.MustCompile(`\b(` + strings.Join(names, "|") + `)\b`)
+}()
+
+// runUntil starts the client with a UDP resolver and args, and returns its output up to the
+// line with text, or all of it and the exit status if there is no such line. The output must
+// not name the fields of the library.
+func runUntil(t *testing.T, text string, args ...string) (output string, status int) {
+	t.Helper()
+	cmd := exec.Command(os.Args[0], append([]string{"-udp", settingstest.Addr, "-domain", settingstest.Domain,
+		"-pubkey", settingstest.PubKey, "-listen", "127.0.0.1:0"}, args...)...)
+	cmd.Env = append(os.Environ(), runClient+"=1")
+	stderr, err := cmd.StderrPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	timer := time.AfterFunc(20*time.Second, func() { cmd.Process.Kill() })
+	defer timer.Stop()
+	for lines := bufio.NewScanner(stderr); lines.Scan(); {
+		// logrus quotes messages.
+		output += strings.NewReplacer(`\\`, `\`, `\"`, `"`).Replace(lines.Text()) + "\n"
+		if strings.Contains(lines.Text(), text) {
+			cmd.Process.Kill()
+			break
+		}
+	}
+	cmd.Wait()
+	if name := fieldName.FindString(output); name != "" {
+		t.Errorf("%v: the output calls a setting %s:\n%s", args, name, output)
+	}
+	return output, cmd.ProcessState.ExitCode()
+}
+
+const listening = "listening on" // logged after all checks
+
+// The program refuses all that the library refuses, and what it has never accepted itself,
+// with status 1 and before it opens a port.
+func TestSettings(t *testing.T) {
+	for _, test := range settingstest.Settings {
+		if test.Args == nil {
+			continue
+		}
+		t.Run(strings.Join(test.Args, " "), func(t *testing.T) {
+			output, status := runUntil(t, listening, test.Args...)
+			started := strings.Contains(output, listening)
+			expected := withFlagNames(test.Err)
+			if i := slices.IndexFunc(test.Args, func(arg string) bool { return arg == "-dot" || arg == "-doh" }); i >= 0 {
+				expected = strings.Replace(expected, "-udp", test.Args[i], 1)
+			}
+			if test.Err == "" && !started ||
+				test.Err != "" && (started || status != 1 || !strings.Contains(strings.ToLower(output), strings.ToLower(expected))) {
+				t.Errorf("expected error %q, got status %d and:\n%s", expected, status, output)
+			}
+		})
+	}
+}
+
+// Some flags do not take 0 or an empty text, which would be the default in the library.
+func TestEmptyFlags(t *testing.T) {
+	for _, arg := range []string{"-utls=", "-record-type=", "-idle-timeout=0", "-reconnect-min=0", "-reconnect-max=0", "-session-check-interval=0",
+		"-open-stream-timeout=0", "-queue-size=0", "-udp-queries-per-socket=0", "-idle-timeout=", "-keepalive=", "-listen=", "-domain=", "-pubkey=", "-udp="} {
+		output, status := runUntil(t, listening, arg)
+		name, _, _ := strings.Cut(arg, "=")
+		if strings.Contains(output, listening) || status != 1 || !strings.Contains(output, name) {
+			t.Errorf("%s: status %d and:\n%s", arg, status, output)
+		}
+	}
+	for _, arg := range []string{"-keepalive=0", "-kcp-window-size=0", "-max-qname-len=0", "-clientid-size=0", "-udp-workers=0", "-udp-timeout=0", "-queue-overflow="} {
+		if output, status := runUntil(t, listening, arg); !strings.Contains(output, listening) {
+			t.Errorf("%s: status %d and:\n%s", arg, status, output)
+		}
+	}
+}
+
 func TestStart(t *testing.T) {
-	const starts = "effective MTU" // logged after all checks
 	for _, test := range []struct {
 		args     string
 		expected string // part of the output
 	}{
 		{"", "effective MTU 50"},
+		{"", "-clientid-size=4 "},
 		{"-clientid-size 2", "effective MTU 52"},
-		{"", "clientid-size=4 compat=false"},
-		{"-keepalive 10s", "-keepalive (10s) must be less than -idle-timeout (10s)"},
-		{"-keepalive -1s", "-keepalive (-1s) must not be negative"},
-		{"-keepalive 0", starts}, // the default
 		{"-dnstt-compat", "effective MTU 133"},
+		{"-dnstt-compat", "-idle-timeout=2m0s -keepalive=10s"},
+		{"-dnstt-compat -keepalive 2s", "-idle-timeout=2m0s -keepalive=2s"},
+		{"-dnstt-compat -idle-timeout 11s", "-idle-timeout=11s -keepalive=10s"},
 		{"-dnstt-compat -max-qname-len 101", "effective MTU 40"},
-		{"-dnstt-compat -record-type a", "-dnstt-compat forces record-type to txt"},
-		// The defaults with -dnstt-compat are 10s and 2m.
-		{"-dnstt-compat -keepalive 10s", starts},
-		{"-dnstt-compat -keepalive 2m", "-keepalive (2m0s) must be less than -idle-timeout (2m0s)"},
-		{"-dnstt-compat -idle-timeout 10s", "-keepalive (10s) must be less than -idle-timeout (10s)"},
-		{"-utls 0*Firefox", "parsing -utls: all weights are zero"},
-		{"-udp-queries-per-socket 0", "-udp-queries-per-socket (0) must be at least 1, or -1"},
-		{"-udp-queries-per-socket -2", "-udp-queries-per-socket (-2) must be at least 1, or -1"},
-		{"-udp-queries-per-socket -1", starts},
-		{"-udp-queries-per-socket 10", starts},
-		{"-udp-shared-socket -udp-queries-per-socket 10", "-udp-queries-per-socket has no effect"},
-		{"-udp-shared-socket -udp-queries-per-socket -1", "-udp-queries-per-socket has no effect"},
+		{"-dnstt-compat -max-qname-len 0", "effective MTU 133"},
+		{"-dnstt-compat -record-type a", "ignoring -record-type a"},
+		{"-rps 4", "-rps (4) is very low"},
+		{"-udp-accept-errors", "-udp-accept-errors turns the filter"},
+		{"-udp-shared-socket -udp-queries-per-socket 10", "-udp-queries-per-socket has no effect with -udp-shared-socket"},
+		{"-udp-shared-socket -udp-queries-per-socket -1", "-udp-queries-per-socket has no effect with -udp-shared-socket"},
 	} {
-		t.Run(test.args, func(t *testing.T) {
-			var output strings.Builder
-			for lines := startClient(t, "127.0.0.1:9", strings.Fields(test.args)...); lines.Scan(); {
-				output.WriteString(lines.Text() + "\n")
-				if strings.Contains(lines.Text(), test.expected) {
-					return
-				}
-				if strings.Contains(lines.Text(), starts) {
-					break
-				}
+		if output, _ := runUntil(t, listening, strings.Fields(test.args)...); !strings.Contains(output, test.expected) {
+			t.Errorf("%s: expected %q, got:\n%s", test.args, test.expected, output)
+		}
+	}
+}
+
+// settingsOf returns the settings from a log of the program, by their flags.
+func settingsOf(t *testing.T, log string) map[string]string {
+	t.Helper()
+	_, line, found := strings.Cut(log, "settings: ")
+	if !found {
+		t.Fatalf("no settings in:\n%s", log)
+	}
+	settings := make(map[string]string)
+	for _, s := range strings.Fields(strings.SplitN(line, "\n", 2)[0]) {
+		name, value, _ := strings.Cut(strings.Trim(s, `"`), "=")
+		settings[name] = value
+	}
+	return settings
+}
+
+// Without flags, with the defaults that -help shows, and with a tunnel of the library where
+// nothing is set, all settings are the same. With -dnstt-compat, some defaults are others,
+// but the same as in the library.
+func TestDefaults(t *testing.T) {
+	help, _ := runUntil(t, "Known TLS fingerprints", "-help")
+	defaults := map[string]string{"session-check-interval": "500ms"} // hidden
+	for _, m := range regexp.MustCompile(`(?m)^  -(\S+).* \(default (.*)\)$`).FindAllStringSubmatch(help, -1) {
+		if !strings.HasPrefix(m[1], "test.") { // of the test program
+			defaults[m[1]] = m[2]
+		}
+	}
+	if len(defaults) < 24 {
+		t.Errorf("only %d flags with a default:\n%s", len(defaults), help)
+	}
+
+	for _, resolver := range []struct {
+		resolverType client.ResolverType
+		args         []string
+		compat       bool
+	}{
+		{client.ResolverTypeUDP, []string{"-udp", settingstest.Addr}, false},
+		{client.ResolverTypeDOT, []string{"-udp=", "-dot", settingstest.Addr}, false},
+		{client.ResolverTypeUDP, []string{"-udp", settingstest.Addr, "-dnstt-compat"}, true},
+	} {
+		// The library.
+		var output bytes.Buffer
+		started := make(chan struct{})
+		var once sync.Once
+		log.SetOutput(writerFunc(func(p []byte) (int, error) {
+			output.Write(p)
+			if bytes.Contains(p, []byte(listening)) {
+				once.Do(func() { close(started) })
 			}
-			t.Errorf("expected %q, got:\n%s", test.expected, output.String())
-		})
+			return len(p), nil
+		}))
+		server, err := client.NewTunnelServer(settingstest.Domain, settingstest.PubKey)
+		if err != nil {
+			t.Fatal(err)
+		}
+		server.DnsttCompat = resolver.compat
+		tunnel, err := client.NewTunnel(client.Resolver{ResolverType: resolver.resolverType, ResolverAddr: settingstest.Addr}, server)
+		if err != nil {
+			t.Fatal(err)
+		}
+		done := make(chan error, 1)
+		go func() { done <- tunnel.ListenAndServe("127.0.0.1:0") }()
+		select {
+		case <-started:
+		case err := <-done:
+			t.Fatal(err)
+		case <-time.After(20 * time.Second):
+			t.Fatal("not listening")
+		}
+		tunnel.Close()
+		<-done
+		log.SetOutput(os.Stderr)
+		library := settingsOf(t, withFlagNames(output.String()))
+
+		// The program.
+		plain, _ := runUntil(t, listening, resolver.args...)
+		if resolver.compat {
+			if got := settingsOf(t, plain); !maps.Equal(got, library) {
+				t.Errorf("with -dnstt-compat:\n%v\nthe library:\n%v", got, library)
+			}
+			continue
+		}
+		explicit := slices.Clone(resolver.args)
+		for name, value := range defaults {
+			if name == "v" {
+				continue
+			}
+			explicit = append(explicit, "-"+name+"="+value)
+		}
+		flags, _ := runUntil(t, listening, explicit...)
+		for what, output := range map[string]string{"without flags": plain, "with the defaults as flags": flags} {
+			if got := settingsOf(t, output); !maps.Equal(got, library) {
+				t.Errorf("%s %s:\n%v\nthe library:\n%v", resolver.resolverType, what, got, library)
+			}
+		}
+		for name, value := range defaults {
+			switch overUDP := resolver.resolverType == client.ResolverTypeUDP; {
+			case name == "v", name == "log-level", // not of the library
+				strings.HasPrefix(name, "udp-") && !overUDP, name == "utls" && overUDP:
+				continue
+			case name == "kcp-window-size": // 0 means half of the queue
+				value = strconv.Itoa(turbotunnel.QueueSize / 2)
+			}
+			if got := library["-"+name]; got != value {
+				t.Errorf("%s: -%s has the default %q, the library %q", resolver.resolverType, name, value, got)
+			}
+		}
+	}
+}
+
+type writerFunc func(p []byte) (int, error)
+
+func (f writerFunc) Write(p []byte) (int, error) { return f(p) }
+
+// The names after -help are those that -utls takes.
+func TestHelpFingerprints(t *testing.T) {
+	help, _ := runUntil(t, "no such line", "-help")
+	_, names, _ := strings.Cut(help, "Known TLS fingerprints for -utls are:\n")
+	if got := strings.Fields(names); !slices.Equal(got, client.FingerprintNames()) {
+		t.Errorf("got %v", got)
 	}
 }
 
@@ -112,7 +321,7 @@ func TestDnsttCompatRecordType(t *testing.T) {
 }
 
 // Without a TLS fingerprint, DoH uses the proxy from the environment. The log says so,
-// but does not show the password.
+// but does not show the password. With one, the client connects directly.
 func TestDoHProxy(t *testing.T) {
 	proxy, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -122,17 +331,54 @@ func TestDoHProxy(t *testing.T) {
 	t.Setenv("HTTPS_PROXY", "http://user:secret@"+proxy.Addr().String())
 	t.Setenv("NO_PROXY", "")
 	t.Setenv("no_proxy", "")
-	expected := "DoH goes through the proxy http://" + proxy.Addr().String()
-	lines := startClient(t, "", "-doh", "https://resolver.example/dns-query", "-utls", "none", "-log-level", "debug")
-	for lines.Scan() {
-		if strings.Contains(lines.Text(), "secret") {
-			t.Errorf("the log shows the password: %s", lines.Text())
+	through := "DoH goes through the proxy http://" + proxy.Addr().String()
+	for _, test := range []struct{ args, expected string }{
+		{"-utls none", through},
+		{"-utls Firefox", "sendLoop: "}, // there is no such host
+		{"", "sendLoop: "},
+	} {
+		args := append([]string{"-udp=", "-doh", "https://resolver.example/dns-query", "-log-level", "debug"}, strings.Fields(test.args)...)
+		output, _ := runUntil(t, test.expected, args...)
+		if strings.Contains(output, "secret") {
+			t.Errorf("%s: the log shows the password:\n%s", test.args, output)
 		}
-		if strings.Contains(lines.Text(), expected) {
-			return
+		if !strings.Contains(output, test.expected) || strings.Contains(output, through) != (test.expected == through) {
+			t.Errorf("%s: expected %q, got:\n%s", test.args, test.expected, output)
 		}
 	}
-	t.Errorf("the log does not say %q", expected)
+}
+
+// What a DoT resolver sees with -utls, and without it.
+func TestFingerprint(t *testing.T) {
+	hellos := make(chan string, 100)
+	srv := httptest.NewUnstartedServer(http.NotFoundHandler())
+	srv.Config.ErrorLog = stdlog.New(io.Discard, "", 0)
+	srv.TLS = &tls.Config{GetConfigForClient: func(hello *tls.ClientHelloInfo) (*tls.Config, error) {
+		hellos <- fmt.Sprint(hello.CipherSuites, hello.Extensions)
+		return nil, nil
+	}}
+	srv.StartTLS()
+	defer srv.Close()
+	addr := srv.Listener.Addr().String()
+	if _, err := tls.Dial("tcp", addr, nil); err == nil {
+		t.Fatal("the certificate is trusted")
+	}
+	ofGo := <-hellos
+	for args, isGo := range map[string]bool{"": false, "-utls Firefox_120": false, "-utls none": true, "-utls 2*none,0*Chrome": true} {
+		// The connection fails after the hello, because of the certificate.
+		output, _ := runUntil(t, "transport rebuild failed", append([]string{"-udp=", "-dot", addr}, strings.Fields(args)...)...)
+		select {
+		case hello := <-hellos:
+			if (hello == ofGo) != isGo {
+				t.Errorf("%q: got %s, the one of Go is %s", args, hello, ofGo)
+			}
+		case <-time.After(20 * time.Second):
+			t.Fatalf("%q: no TLS hello:\n%s", args, output)
+		}
+		for len(hellos) > 0 {
+			<-hellos
+		}
+	}
 }
 
 // When no TLS handshake succeeds, the client tries another fingerprint from the list.
