@@ -8,6 +8,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/net2share/vaydns/internal/kcpcheck"
 	"github.com/net2share/vaydns/internal/smux"
 	log "github.com/sirupsen/logrus"
 	"github.com/xtaci/kcp-go/v5"
@@ -103,7 +104,8 @@ func (l *liveness) watch(sess *smux.Session, maxSilence time.Duration) {
 	}
 }
 
-// livePacketConn is what KCP reads from.
+// livePacketConn is what KCP reads from. It passes on only the packets that KCP
+// can take.
 type livePacketConn struct {
 	net.PacketConn
 	*liveness
@@ -111,6 +113,9 @@ type livePacketConn struct {
 
 func (c livePacketConn) ReadFrom(p []byte) (int, net.Addr, error) {
 	n, addr, err := c.PacketConn.ReadFrom(p)
+	for err == nil && !kcpcheck.Valid(p[:n]) {
+		n, addr, err = c.PacketConn.ReadFrom(p)
+	}
 	if err == nil && hasData(p[:n], c.conv.Load()) {
 		c.data.Store(c.now())
 	}

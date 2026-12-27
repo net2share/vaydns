@@ -43,6 +43,13 @@ jobs:
           go test -count=1 -v -exec sudo -run Traceback ./internal/process | tee -a "$RUNNER_TEMP/caps.log"
           ! grep -e '--- SKIP' "$RUNNER_TEMP/caps.log"
 
+      # Some releases are for 32-bit systems.
+      - name: Test on 32 bits
+        env:
+          CGO_ENABLED: '0'
+          GOARCH: '386'
+        run: go test ./client ./dns ./noise ./turbotunnel ./internal/kcpcheck ./internal/smux ./vaydns-server
+
       - name: Vet
         run: go vet ./...
 

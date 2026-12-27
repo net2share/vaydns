@@ -11,6 +11,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/net2share/vaydns/internal/kcpcheck"
 	"github.com/net2share/vaydns/turbotunnel"
 	"github.com/xtaci/kcp-go/v5"
 )
@@ -69,9 +70,8 @@ func (a sessionAddr) String() string {
 
 // queueKCP queues a KCP packet from clientID for the session it belongs to.
 func queueKCP(ttConn *turbotunnel.QueuePacketConn, p []byte, clientID turbotunnel.ClientID) {
-	// The fifth byte is the command. Others are kcp-go's own packet types,
-	// which no client sends and which have the number elsewhere.
-	if len(p) < kcp.IKCP_OVERHEAD || p[4] < kcp.IKCP_CMD_PUSH || p[4] > kcp.IKCP_CMD_WINS {
+	// The other packet types of kcp-go have the number elsewhere.
+	if !kcpcheck.Valid(p) {
 		return
 	}
 	ttConn.QueueIncoming(p, sessionAddr{clientID, binary.LittleEndian.Uint32(p)})

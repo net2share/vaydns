@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"io"
+	"math"
 	"net"
 	"sync/atomic"
 	"testing"
@@ -710,6 +711,7 @@ func TestQueueKCP(t *testing.T) {
 	other[4], other[5] = 0xf1, 0x00 // kcp-go's error correction
 	ack := firstPacket(8)[:kcp.IKCP_OVERHEAD]
 	ack[4] = kcp.IKCP_CMD_ACK
+	binary.LittleEndian.PutUint32(ack[20:], 0) // no data
 	for _, p := range [][]byte{short, other, firstPacket(7), ack} {
 		queueKCP(ttConn, p, "ab")
 	}
@@ -884,5 +886,42 @@ func TestEndedSessionIsNotOpen(t *testing.T) {
 	}
 	if table.seen(addr) {
 		t.Error("open after it made room for accepted sessions")
+	}
+}
+
+// A segment that says it is longer than its packet does not get to KCP, neither
+// for a new session nor for an open one.
+func TestSegmentLengths(t *testing.T) {
+	srv := newTestServer(t, 10*time.Second)
+	c := newClientConn(t, srv, "ab")
+	kcpConn, err := kcp.NewConn2(turbotunnel.DummyAddr{}, nil, 0, 0, c)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer kcpConn.Close()
+	kcpConn.SetStreamMode(true)
+	kcpConn.SetMtu(testMTU)
+	kcpConn.SetDeadline(time.Now().Add(20 * time.Second))
+	rw, err := noise.NewClient(kcpConn, srv.pubkey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stream := mustEcho(t, session(t, rw))
+
+	for _, conv := range []uint32{kcpConn.GetConv(), kcpConn.GetConv() + 1} {
+		for _, length := range []uint32{2, math.MaxInt32, math.MaxInt32 + 1, math.MaxUint32} {
+			p := firstPacket(conv)
+			binary.LittleEndian.PutUint32(p[20:], length)
+			queueKCP(srv.ttConn, p, c.id)
+			queueKCP(srv.ttConn, append(firstPacket(conv), p...), c.id)
+		}
+	}
+	if err := echoes(stream, 20*time.Second); err != nil {
+		t.Errorf("the session does not work: %v", err)
+	}
+	srv.sessions.mu.Lock()
+	defer srv.sessions.mu.Unlock()
+	if n := len(srv.sessions.open); n != 1 {
+		t.Errorf("%d sessions, expected 1", n)
 	}
 }
