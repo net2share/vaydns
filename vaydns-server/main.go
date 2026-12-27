@@ -430,7 +430,7 @@ func handleStream(ctx context.Context, sessions *sessionTable, stream *smux.Stre
 
 // acceptStreams wraps a KCP session in a Noise channel and an smux.Session,
 // then awaits smux streams. It passes each stream to handleStream.
-func acceptStreams(conn *kcp.UDPSession, sessions *sessionTable, privkey []byte, upstream string, keepAlive time.Duration) error {
+func acceptStreams(conn *kcp.UDPSession, sessions *sessionTable, privkey []byte, upstream string, keepAlive time.Duration, kcpWindowSize int) error {
 	// Put a Noise channel on top of the KCP conn.
 	defer sessions.remove(conn)
 	rw, err := serverNoiseHandshake(conn, sessions, privkey, defaultHandshakeTimeout)
@@ -446,8 +446,14 @@ func acceptStreams(conn *kcp.UDPSession, sessions *sessionTable, privkey []byte,
 	smuxConfig := smux.DefaultConfig()
 	smuxConfig.Version = 2
 	smuxConfig.KeepAliveInterval = keepAlive
-	smuxConfig.KeepAliveTimeout = math.MaxInt64  // the session table ends it instead
-	smuxConfig.MaxStreamBuffer = 1 * 1024 * 1024 // default is 65536
+	smuxConfig.KeepAliveTimeout = math.MaxInt64 // the session table ends it instead
+	// Data that an upstream does not take waits in the receive buffer, up to
+	// MaxStreamBuffer for each stream. When the 4 MB of MaxReceiveBuffer are used
+	// up, all streams of the session are blocked, so a few must not be enough for
+	// that. A larger buffer would let every client use more memory. A single upload
+	// needs twice what KCP can have under way, at most 150 bytes in each packet,
+	// because smux tells the client only after half of the buffer that there is room.
+	smuxConfig.MaxStreamBuffer = min(max(256*1024, 2*150*kcpWindowSize), 1024*1024)
 	// Clients end a session when no frame begins for some time, and on a slow
 	// path, one of 32 KB (the default) takes too long. With its header of 8
 	// bytes, a full frame fits into one Noise message of 4096.
@@ -534,7 +540,7 @@ func acceptSessions(ln *kcp.Listener, sessions *sessionTable, privkey []byte, mt
 				log.Debugf("session %08x closed", conn.GetConv())
 				conn.Close()
 			}()
-			err := acceptStreams(conn, sessions, privkey, upstream, keepAlive)
+			err := acceptStreams(conn, sessions, privkey, upstream, keepAlive, kcpWindowSize)
 			if errors.Is(err, errTooManyPending) {
 				log.Debugf("session %08x: %v", conn.GetConv(), err)
 			} else if errors.Is(err, errHandshake) {

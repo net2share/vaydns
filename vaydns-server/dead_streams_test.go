@@ -130,7 +130,7 @@ func TestUpstreamClosedWithSession(t *testing.T) {
 // With used-up receive buffers, smux does not read. The session stays as long
 // as its client sends packets, and ends when it stops.
 func TestSessionWithStalledUploads(t *testing.T) {
-	const streams = 8
+	const streams = 40
 	sessions := newSessionTable(time.Second)
 	sessions.maxStalledSilence = 3 * time.Second
 	sessions.sessionEndTimeout = 100 * time.Millisecond
@@ -151,15 +151,25 @@ func TestSessionWithStalledUploads(t *testing.T) {
 			}
 		}()
 	}
+	reading := func() bool { // whether smux waits for data
+		sessions.mu.Lock()
+		defer sessions.mu.Unlock()
+		for _, timer := range sessions.timers {
+			if timer.waiting {
+				return true
+			}
+		}
+		return false
+	}
 	// Wait until the uploads stand still.
-	deadline := time.After(30 * time.Second)
+	deadline := time.After(3 * time.Minute) // for a very busy machine
 	for total, still := 0, false; !still || total < 4<<20; {
 		select {
 		case n := <-sent:
 			total += n
 			still = false
 		case <-time.After(time.Second):
-			still = true
+			still = !reading()
 		case <-deadline:
 			t.Fatalf("%d bytes sent, too few or not standing still", total)
 		}
@@ -173,6 +183,36 @@ func TestSessionWithStalledUploads(t *testing.T) {
 	c.gone.Store(true)
 	waitFor(t, "the handlers to end", func() bool { return handlers() == 0 })
 	waitFor(t, "the session to be forgotten", func() bool { return forgotten(sessions) })
+}
+
+// Uploads that their upstreams do not take must not block new connections.
+func TestStalledUploads(t *testing.T) {
+	const stalled = 15
+	const upload = 6 << 20 // more than the system and smux keep for a stalled one
+	srv := startServer(t, 10*time.Second, newSessionTable(10*time.Second), func(c *net.TCPConn) {
+		kind := make([]byte, 1)
+		if io.ReadFull(c, kind); kind[0] == 'n' {
+			io.CopyN(io.Discard, c, upload)
+			c.Write(kind)
+		}
+	})
+	sess := fastSession(t, newClientConn(t, srv, "up"))
+	send := func(kind string) *smux.Stream {
+		stream, err := sess.OpenStream()
+		if err != nil {
+			t.Fatal(err)
+		}
+		stream.SetDeadline(time.Now().Add(2 * time.Minute)) // for a very busy machine
+		go stream.Write([]byte(kind + strings.Repeat("x", upload)))
+		return stream
+	}
+	for range stalled {
+		send("stalled")
+	}
+	// The streams take turns, so the others are stalled before this one is done.
+	if _, err := send("n").Read(make([]byte, 1)); err != nil {
+		t.Fatalf("no answer to a new connection beside %d stalled uploads: %v", stalled, err)
+	}
 }
 
 // closeRecorder reports that it was closed.
