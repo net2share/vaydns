@@ -1,0 +1,331 @@
+package client
+
+import (
+	"bytes"
+	"cmp"
+	"errors"
+	"fmt"
+	"slices"
+	"strings"
+	"time"
+	"unicode"
+
+	"github.com/net2share/vaydns/dns"
+	"github.com/net2share/vaydns/turbotunnel"
+	utls "github.com/refraction-networking/utls"
+	log "github.com/sirupsen/logrus"
+)
+
+// Defaults of a Resolver and a TunnelServer. A program does not need them to connect: 0
+// or an empty text means the default.
+const (
+	// DefaultFingerprints is the default of Resolver.Fingerprints.
+	DefaultFingerprints = "4*random,4*Chrome_133,2*Chrome_131,3*Firefox_120"
+
+	// DefaultMaxQnameLen is the default of TunnelServer.MaxQnameLen, but 253 with
+	// DnsttCompat. It leaves as much room for data as 101 did with ClientIDs of two
+	// bytes, for every length of the tunnel domain.
+	DefaultMaxQnameLen = 105
+
+	// DefaultClientIDSize is the default of TunnelServer.ClientIDSize. Before v0.3.0,
+	// it was 2.
+	DefaultClientIDSize = turbotunnel.DefaultClientIDSize
+)
+
+// minMTU is the least room for data in a query with which the tunnel works.
+const minMTU = 25
+
+// noFingerprint is the name of the TLS of Go in a list of fingerprints.
+const noFingerprint = "none"
+
+// FingerprintNames returns the names that Resolver.Fingerprints can contain.
+func FingerprintNames() []string {
+	names := []string{noFingerprint}
+	for _, entry := range utlsClientHelloIDMap {
+		names = append(names, entry.Label)
+	}
+	return names
+}
+
+// begin checks the settings, and logs which of them have no effect or a bad one. It is
+// the first thing that every way to connect does. serve is true for ListenAndServe, and
+// false for the first of the Initiate* steps, which each check what they use.
+func (t *Tunnel) begin(serve bool) error {
+	t.mu.Lock()
+	t.applyDefaults()
+	check := t.checkResolver
+	if serve {
+		check = t.check
+	}
+	err := check()
+	var warnings []string
+	if err == nil {
+		warnings = t.warnings(serve)
+	}
+	logged := t.warned
+	t.warned = warnings
+	t.mu.Unlock() // a log hook of the program may use t
+	for _, w := range warnings {
+		if !slices.Contains(logged, w) {
+			log.Warn(w)
+		}
+	}
+	return err
+}
+
+// check returns an error for a setting that can never work, or that would do something else
+// than it says. A negative number that has always been taken as the default or as no limit
+// is not an error. The caller of this and the next methods holds t.mu.
+func (t *Tunnel) check() error {
+	if err := checkDomain(t.TunnelServer.Addr); err != nil {
+		return fmt.Errorf("invalid Addr: %w", err)
+	}
+	if _, err := t.mtu(t.TunnelServer.Addr, 0); err != nil {
+		return err
+	}
+	for _, check := range []func() error{t.checkResolver, t.checkDNS, t.checkNoise, t.checkSmux} {
+		if err := check(); err != nil {
+			return err
+		}
+	}
+	return cmp.Or(notNegative("OpenStreamTimeout", t.OpenStreamTimeout), notNegative("SessionCheckInterval", t.SessionCheckInterval))
+}
+
+// checkResolver is check for InitiateResolverConnection. It does not look at the
+// TunnelServer: programs use this step alone to test a resolver.
+func (t *Tunnel) checkResolver() error {
+	r := &t.Resolver
+	if _, err := NewResolver(r.ResolverType, r.ResolverAddr); err != nil {
+		return fmt.Errorf("invalid ResolverType: %w", err)
+	}
+	if err := r.checkAddr(); err != nil {
+		return err
+	}
+	if r.Fingerprints != "" {
+		if _, err := newFingerprintList(r.Fingerprints); err != nil {
+			return fmt.Errorf("invalid Fingerprints: %w", err)
+		}
+	}
+	if r.UDPQueriesPerSocket < keepSocket {
+		return fmt.Errorf("UDPQueriesPerSocket (%d) must be at least 1, or %d to keep the socket", r.UDPQueriesPerSocket, keepSocket)
+	}
+	return t.checkQueues()
+}
+
+// checkDNS is check for InitiateDNSPacketConn.
+func (t *Tunnel) checkDNS() error {
+	if _, err := t.TunnelServer.rrType(); err != nil {
+		return fmt.Errorf("invalid RecordType: %w", err)
+	}
+	return t.checkQueues()
+}
+
+func (t *Tunnel) checkQueues() error {
+	if _, err := t.parseQueueOverflowMode(); err != nil {
+		return fmt.Errorf("invalid QueueOverflowMode: %w", err)
+	}
+	return nil
+}
+
+// checkNoise is check for InitiateNoiseChannel.
+func (t *Tunnel) checkNoise() error {
+	if _, err := t.TunnelServer.decodePubKey(); err != nil {
+		return fmt.Errorf("invalid PubKey: %w", err)
+	}
+	return notNegative("HandshakeTimeout", t.HandshakeTimeout)
+}
+
+// checkSmux is check for InitiateSmuxSession.
+func (t *Tunnel) checkSmux() error {
+	if keepAlive, idleTimeout := t.effectiveKeepAlive(), t.effectiveIdleTimeout(); keepAlive > idleTimeout {
+		return fmt.Errorf("KeepAlive (%v) must not be longer than IdleTimeout (%v)", keepAlive, idleTimeout)
+	}
+	return notNegative("KeepAlive", t.KeepAlive)
+}
+
+func notNegative(name string, value time.Duration) error {
+	if value < 0 {
+		return fmt.Errorf("%s (%v) must not be negative", name, value)
+	}
+	return nil
+}
+
+// checkDomain returns an error if there is no domain, or for a mistake in the input, such as
+// a line break at the end. All other names can work, also unusual ones and the root ".",
+// which has no labels.
+func checkDomain(domain dns.Name) error {
+	name := string(bytes.Join(domain, []byte(".")))
+	switch {
+	case domain == nil:
+		return errors.New("the domain is missing")
+	case strings.TrimSpace(name) != name, strings.ContainsFunc(name, unicode.IsControl):
+		return errors.New("the domain has a space at one end, or a control character")
+	case strings.Contains(name, "://"):
+		return errors.New("a URL is not a domain")
+	}
+	return nil
+}
+
+// rrType returns the DNS RR type for downstream data. dnstt knows only TXT.
+func (ts *TunnelServer) rrType() (uint16, error) {
+	name := strings.TrimSpace(ts.RecordType)
+	if ts.DnsttCompat || name == "" {
+		return dns.RRTypeTXT, nil
+	}
+	return dns.ParseRecordType(name)
+}
+
+func (t *Tunnel) parseQueueOverflowMode() (turbotunnel.QueueOverflowMode, error) {
+	return turbotunnel.ParseQueueOverflowMode(strings.TrimSpace(string(t.QueueOverflowMode)))
+}
+
+// warnings returns what the user should know about settings that are allowed. serve is for
+// ListenAndServe. The caller holds t.mu.
+func (t *Tunnel) warnings(serve bool) []string {
+	var list []string
+	r, ts := &t.Resolver, &t.TunnelServer
+	if name := strings.TrimSpace(ts.RecordType); ts.DnsttCompat && name != "" && !strings.EqualFold(name, "txt") {
+		list = append(list, fmt.Sprintf("DnsttCompat works only with the record type txt; ignoring RecordType %s", ts.RecordType))
+	}
+	if ts.RPS > 0 && ts.RPS < 5 {
+		list = append(list, fmt.Sprintf("RPS (%g) is very low: even small requests can take many seconds or fail", ts.RPS))
+	}
+	if serve && t.ReconnectMaxDelay > 0 && t.ReconnectMaxDelay < t.ReconnectMinDelay {
+		list = append(list, fmt.Sprintf("ReconnectMaxDelay (%v) is less than ReconnectMinDelay (%v); using %[2]v for both", t.ReconnectMaxDelay, t.ReconnectMinDelay))
+	}
+	if window, queue := t.effectiveKCPWindowSize(), t.effectivePacketQueueSize(); window > queue && t.effectiveQueueOverflowMode() == turbotunnel.QueueOverflowDrop {
+		list = append(list, fmt.Sprintf("KCPWindowSize (%d) is more than PacketQueueSize (%d): packets that do not fit into the queue are lost, and sent again", window, queue))
+	}
+	if r.ResolverType != ResolverTypeUDP {
+		return list
+	}
+	if r.UDPSharedSocket && r.UDPQueriesPerSocket != 0 && r.UDPQueriesPerSocket != 1 {
+		list = append(list, "UDPQueriesPerSocket has no effect with UDPSharedSocket")
+	}
+	if r.UDPAcceptErrors && r.UDPSharedSocket {
+		list = append(list, "UDPAcceptErrors has no effect with UDPSharedSocket")
+	} else if r.UDPAcceptErrors {
+		list = append(list, "UDPAcceptErrors turns the filter for forged responses off: the first response counts, whatever it is, so the tunnel may fail where a network injects responses")
+	}
+	return list
+}
+
+// logSettings logs the settings that are in use, with the defaults filled in. The address
+// of the resolver may contain a password, so it is not among them.
+func (t *Tunnel) logSettings() {
+	t.mu.Lock() // another call may fill in the defaults
+	r, ts := t.Resolver.withDefaults(), &t.TunnelServer
+	recordType := strings.ToLower(strings.TrimSpace(ts.RecordType))
+	if ts.DnsttCompat || recordType == "" {
+		recordType = "txt"
+	}
+	rps := ts.RPS
+	if !(rps > 0) { // also NaN
+		rps = 0
+	}
+	line := fmt.Sprintf("settings: RecordType=%s DnsttCompat=%t ClientIDSize=%d MaxQnameLen=%d MaxNumLabels=%d RPS=%g",
+		recordType, ts.DnsttCompat, ts.wireConfig().ClientIDSize, ts.effectiveMaxQnameLen(), max(ts.MaxNumLabels, 0), rps)
+	line += fmt.Sprintf(" IdleTimeout=%v KeepAlive=%v OpenStreamTimeout=%v MaxStreams=%d ReconnectMinDelay=%v ReconnectMaxDelay=%v SessionCheckInterval=%v HandshakeTimeout=%v",
+		t.effectiveIdleTimeout(), t.effectiveKeepAlive(), t.OpenStreamTimeout, max(t.MaxStreams, 0), t.ReconnectMinDelay, t.effectiveReconnectMaxDelay(), t.SessionCheckInterval, t.HandshakeTimeout)
+	line += fmt.Sprintf(" PacketQueueSize=%d KCPWindowSize=%d QueueOverflowMode=%s",
+		t.effectivePacketQueueSize(), t.effectiveKCPWindowSize(), t.effectiveQueueOverflowMode())
+	if r.ResolverType == ResolverTypeUDP {
+		line += fmt.Sprintf(" UDPWorkers=%d UDPTimeout=%v UDPSharedSocket=%t UDPQueriesPerSocket=%d UDPAcceptErrors=%t",
+			r.UDPWorkers, r.UDPTimeout, r.UDPSharedSocket, r.UDPQueriesPerSocket, r.UDPAcceptErrors)
+	} else if r.Fingerprints != "" && (r.RoundTripper == nil || r.ResolverType != ResolverTypeDOH) {
+		line += " Fingerprints=" + r.Fingerprints
+	}
+	t.mu.Unlock() // a log hook of the program may use t
+	log.Info(line)
+}
+
+// withDefaults returns r with the defaults filled in. Fingerprints is empty in it only if
+// UTLSClientHelloID is to be used.
+func (r Resolver) withDefaults() Resolver {
+	if r.Fingerprints == "" {
+		if r.UTLSClientHelloID == nil {
+			r.Fingerprints = DefaultFingerprints
+		} else if isGoTLS(r.UTLSClientHelloID) {
+			r.Fingerprints = noFingerprint
+		}
+	}
+	r.UDPWorkers = positiveOr(r.UDPWorkers, DefaultUDPWorkers)
+	r.UDPTimeout = positiveOr(r.UDPTimeout, DefaultUDPResponseTimeout)
+	if r.UDPQueriesPerSocket == 0 {
+		r.UDPQueriesPerSocket = 1
+	}
+	return r
+}
+
+// positiveOr returns v, or the default if v is 0 or negative.
+func positiveOr[T int | time.Duration](v, def T) T {
+	if v > 0 {
+		return v
+	}
+	return def
+}
+
+// mtu returns how many bytes KCP can put into a query for a name below domain: as many as
+// fit, but not more than TunnelServer.MTU and most, if they are above 0. The caller holds
+// t.mu.
+func (t *Tunnel) mtu(domain dns.Name, most int) (int, error) {
+	ts := &t.TunnelServer
+	maxQnameLen, wireConfig := ts.effectiveMaxQnameLen(), ts.wireConfig()
+	mtu := DNSNameCapacity(domain, maxQnameLen, ts.MaxNumLabels) - wireConfig.DataOverhead()
+	if mtu < minMTU {
+		return 0, fmt.Errorf("MTU %d is too small (minimum %d); try increasing MaxQnameLen (currently %d), increasing MaxNumLabels (currently %d), using a shorter domain, or decreasing ClientIDSize (currently %d)",
+			mtu, minMTU, maxQnameLen, ts.MaxNumLabels, wireConfig.ClientIDSize)
+	}
+	for _, limit := range []int{most, t.mtuLimit()} {
+		if limit <= 0 {
+			continue
+		}
+		if limit < minMTU {
+			return 0, fmt.Errorf("MTU (%d) must be at least %d, or 0 for as much as fits", limit, minMTU)
+		}
+		mtu = min(mtu, limit)
+	}
+	return mtu, nil
+}
+
+// mtuLimit returns TunnelServer.MTU as the program has set it. InitiateKCPConn replaces it
+// by the MTU in use, which must not be the limit when other settings have changed.
+func (t *Tunnel) mtuLimit() int {
+	if t.TunnelServer.MTU == t.usedMTU {
+		return t.setMTU
+	}
+	return t.TunnelServer.MTU
+}
+
+// tlsFingerprint returns the fingerprints for connections to the DoT or DoH resolver r, which
+// has its defaults filled in: a list, or a single one. If both are nil, it is the TLS of Go.
+func (t *Tunnel) tlsFingerprint(r Resolver) (*fingerprintList, *utls.ClientHelloID, error) {
+	if r.Fingerprints == "" {
+		return nil, r.UTLSClientHelloID, nil
+	}
+	// A new connection to the same resolver keeps the name of the fingerprint that has worked.
+	key := [2]string{r.ResolverAddr, r.Fingerprints}
+	t.mu.Lock()
+	list := t.fingerprints
+	isNew := list == nil || t.fingerprintsKey != key
+	var err error
+	if isNew {
+		list, err = newFingerprintList(r.Fingerprints)
+		t.fingerprints, t.fingerprintsKey = list, key
+	}
+	t.mu.Unlock()
+	if err != nil {
+		return nil, nil, fmt.Errorf("invalid Fingerprints: %w", err)
+	}
+	if list.onlyGoTLS() {
+		return nil, nil, nil
+	}
+	if isNew {
+		log.Infof("TLS fingerprint %s", list)
+	}
+	return list, nil, nil
+}
+
+// isGoTLS reports whether id stands for the TLS of Go, as SampleUTLSDistribution returns it
+// for "none".
+func isGoTLS(id *utls.ClientHelloID) bool { return id.Client == utls.HelloGolang.Client }

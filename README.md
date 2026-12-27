@@ -225,6 +225,8 @@ If another program on the machine uses TCP port 53, add `-tcp none`, and leave `
 > **Note:** `idle-timeout` and `keepalive` must be set to the same values on both client and server — mismatched values will cause one side to close the session before the other detects it. Keep `keepalive` well below `idle-timeout` (the default 5x ratio allows ~5 ping attempts before timeout).
 >
 > **How they relate:** `keepalive` controls how often smux sends ping frames to prove the session is alive. `idle-timeout` is for how long no data (pings included) may arrive before the session counts as dead: the client reconnects after 1.5 times this, and the server ends the session after twice this. While the streams of a session do not take their data, the server ends it after 5 minutes without any packet, or after twice the idle timeout if that is longer.
+>
+> **Less traffic:** `-keepalive 5s` on both sides halves the traffic of an idle tunnel, from about 95 to 45 MB a day over UDP. In return, the first request after a pause takes 0.2 to 0.4 s longer, and messages from the server arrive later.
 
 #### UDP transport tuning
 
@@ -248,6 +250,8 @@ The client can use its sockets, and so its source ports, in four ways:
 | A single one for everything | `-udp-shared-socket` | one source port for the whole client |
 
 A new socket for each query makes every query an entry in the connection table of a router, and costs CPU. With `10`, keep the number that small: on some networks a UDP flow to a resolver goes silent after about 15 queries, while a new source port is answered at once. Use `-1` only for a resolver on this computer, where changing ports buys nothing and only costs CPU. A worker then does not pause after a query without answer, so when a public resolver stops answering, the client goes on with about 200 queries per second (100 workers, 500 ms).
+
+With a resolver of Google (`8.8.8.8`), `-udp-workers 200` is about 70 % faster than the default. Others limit the number of queries and gain nothing: Quad9 stopped answering for a while.
 
 The fewer source ports the client uses, the easier it is to forge answers to it, and the easier its traffic is to recognise and to block. With a number above 1, a worker takes a new socket early if 6 queries in a row get no answer, because the port may be blocked. With a number above 1 or `-1`, it takes a new one after a socket error.
 

@@ -109,7 +109,7 @@ func TestStalledStreams(t *testing.T) {
 		}
 	}()
 
-	tunnel := &Tunnel{noiseChannel: clientConn, live: newLiveness()}
+	tunnel := withSettings(&Tunnel{noiseChannel: clientConn, live: newLiveness()})
 	defer tunnel.Close()
 	if err := tunnel.InitiateSmuxSession(); err != nil {
 		t.Fatal(err)
@@ -165,8 +165,8 @@ func newTunnelInMemory(t *testing.T) (*Tunnel, *kcp.Listener, []byte) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	tunnel := &Tunnel{transport: transport{remoteAddr: addr, dnsPacketConn: &DNSPacketConn{QueuePacketConn: client}}}
-	tunnel.TunnelServer.decodedNoisePubKey = noise.PubkeyFromPrivkey(privkey)
+	tunnel := withSettings(&Tunnel{transport: transport{remoteAddr: addr, dnsPacketConn: &DNSPacketConn{QueuePacketConn: client}}})
+	tunnel.TunnelServer.PubKey = noise.EncodeKey(noise.PubkeyFromPrivkey(privkey))
 	t.Cleanup(func() { tunnel.Close(); ln.Close(); server.Close() })
 	return tunnel, ln, privkey
 }

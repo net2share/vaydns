@@ -26,7 +26,7 @@ func TestStop(t *testing.T) {
 		}
 		timer := time.AfterFunc(20*time.Second, func() { cmd.Process.Kill() })
 		lines := bufio.NewScanner(stderr)
-		for lines.Scan() && !strings.Contains(lines.Text(), "transport config") {
+		for lines.Scan() && !strings.Contains(lines.Text(), listening) {
 		}
 		if err := cmd.Process.Signal(s); err != nil {
 			t.Fatal(err)

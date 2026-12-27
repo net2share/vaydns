@@ -23,7 +23,7 @@ import (
 func TestFingerprintsWeights(t *testing.T) {
 	count := make(map[string]int)
 	for range 1000 {
-		f, err := NewUTLSFingerprints("8*Chrome_120,2*Firefox_120,0*iOS_14,none")
+		f, err := newFingerprintList("8*Chrome_120,2*Firefox_120,0*iOS_14,none")
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -33,18 +33,18 @@ func TestFingerprintsWeights(t *testing.T) {
 		t.Errorf("chosen: %v", count)
 	}
 	for _, spec := range []string{"", "0*Chrome", "Nothing", "Chrome,,Firefox", "x*Chrome"} {
-		if f, err := NewUTLSFingerprints(spec); err == nil {
+		if f, err := newFingerprintList(spec); err == nil {
 			t.Errorf("%q: %v without an error", spec, f)
 		}
 	}
 }
 
 // newTestFingerprints returns fingerprints with a clock that the caller sets.
-func newTestFingerprints(t *testing.T, spec string) (*UTLSFingerprints, *time.Time) {
+func newTestFingerprints(t *testing.T, spec string) (*fingerprintList, *time.Time) {
 	t.Helper()
 	log.SetLevel(log.ErrorLevel)
 	t.Cleanup(func() { log.SetLevel(log.InfoLevel) })
-	f, err := NewUTLSFingerprints(spec)
+	f, err := newFingerprintList(spec)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -56,7 +56,7 @@ func newTestFingerprints(t *testing.T, spec string) (*UTLSFingerprints, *time.Ti
 var errHandshake = &handshakeError{"addr", errors.New("reset")}
 
 // fail reports an error for the current fingerprint.
-func (f *UTLSFingerprints) fail(err error) (again bool) {
+func (f *fingerprintList) fail(err error) (again bool) {
 	_, i := f.get()
 	return f.report(i, err)
 }
@@ -273,6 +273,18 @@ func refuseHellos(config *tls.Config, ok func(hello *tls.ClientHelloInfo) bool) 
 	}
 }
 
+// useFingerprints sets Resolver.Fingerprints and returns the list that tunnel will use.
+func useFingerprints(t *testing.T, tunnel *Tunnel, spec string) *fingerprintList {
+	t.Helper()
+	f, err := newFingerprintList(spec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tunnel.Resolver.Fingerprints = spec
+	tunnel.fingerprints, tunnel.fingerprintsKey = f, [2]string{tunnel.Resolver.ResolverAddr, spec}
+	return f
+}
+
 // Only Firefox supports this group.
 func isFirefox(hello *tls.ClientHelloInfo) bool {
 	return slices.Contains(hello.SupportedCurves, tls.CurveID(256)) // ffdhe2048
@@ -293,12 +305,8 @@ func TestDoHAnotherFingerprint(t *testing.T) {
 			srv := newDoHServer(t, "HTTP/2", slowAnswer)
 			hellos := refuseHellos(srv.TLS, accepted)
 			tunnel := dohTunnel(t, srv.URL, nil)
-			f, err := NewUTLSFingerprints("Chrome_120,iOS_14,Firefox_120,none")
-			if err != nil {
-				t.Fatal(err)
-			}
+			f := useFingerprints(t, tunnel, "Chrome_120,iOS_14,Firefox_120,none")
 			f.current = first
-			tunnel.Resolver.UTLSFingerprints = f
 			conn := connect(t, tunnel)
 			defer func() { tunnel.Close() }()
 			eventually(t, "no answer", func() bool {
@@ -345,17 +353,13 @@ func TestDoHSameFingerprintAfterFailures(t *testing.T) {
 		srv := newDoHServer(t, "HTTP/2", slowAnswer)
 		hellos := refuseHellos(srv.TLS, func(*tls.ClientHelloInfo) bool { return !refused.Load() })
 		tunnel := dohTunnel(t, srv.URL, nil)
-		f, err := NewUTLSFingerprints(spec)
-		if err != nil {
-			t.Fatal(err)
-		}
+		f := useFingerprints(t, tunnel, spec)
 		for !strings.HasPrefix(spec, strings.ToLower(f.String()[:4])) { // "none" or "Randomized"
 			f.choose()
 		}
 		name := f.String()
 		var seconds atomic.Int64
 		f.now = func() time.Time { return time.Unix(1e9+seconds.Load(), 0) }
-		tunnel.Resolver.UTLSFingerprints = f
 		conn := connect(t, tunnel)
 		exchange(t, conn, 1)
 		refused.Store(true)
@@ -390,7 +394,7 @@ func TestDoHSameFingerprintAfterFailures(t *testing.T) {
 func TestDoHOpenConnectionAfterChange(t *testing.T) {
 	srv := newDoHServer(t, "HTTP/2", slowAnswer)
 	hellos := refuseHellos(srv.TLS, func(*tls.ClientHelloInfo) bool { return true })
-	f, err := NewUTLSFingerprints("Firefox_120,none")
+	f, err := newFingerprintList("Firefox_120,none")
 	if err != nil {
 		t.Fatal(err)
 	}

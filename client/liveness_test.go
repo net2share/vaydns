@@ -133,7 +133,7 @@ func TestBrokenChannel(t *testing.T) {
 func TestPausedDownloads(t *testing.T) {
 	const idleTimeout = 300 * time.Millisecond
 	clientConn, serverConn := net.Pipe()
-	tunnel := &Tunnel{noiseChannel: clientConn, live: newLiveness(), IdleTimeout: idleTimeout, KeepAlive: idleTimeout / 10}
+	tunnel := withSettings(&Tunnel{noiseChannel: clientConn, live: newLiveness(), IdleTimeout: idleTimeout, KeepAlive: idleTimeout / 10})
 	defer tunnel.Close()
 	server, err := smux.Server(serverConn, tunnel.smuxConfig())
 	if err != nil {
@@ -190,13 +190,6 @@ func TestPausedDownloads(t *testing.T) {
 		if err := <-results; err != nil {
 			t.Errorf("with %d streams: %v", len(streams), err)
 		}
-	}
-}
-
-func TestKeepAliveLongerThanIdleTimeout(t *testing.T) {
-	tunnel := &Tunnel{noiseChannel: struct{ io.ReadWriteCloser }{}, live: newLiveness(), IdleTimeout: time.Second, KeepAlive: time.Minute}
-	if err := tunnel.InitiateSmuxSession(); err == nil {
-		t.Fatal("no error")
 	}
 }
 

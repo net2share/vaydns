@@ -5,6 +5,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	utls "github.com/refraction-networking/utls"
 )
 
 func TestResolverCheckAddr(t *testing.T) {
@@ -120,7 +122,7 @@ func TestSampleUTLSDistribution(t *testing.T) {
 			t.Errorf("%+q: got %v", spec, id)
 		}
 	}
-	if id, err := SampleUTLSDistribution("none,0*Firefox"); id != nil || err != nil {
-		t.Errorf("got %v, %v", id, err)
+	if id, err := SampleUTLSDistribution("none,0*Firefox"); id == nil || *id != utls.HelloGolang || err != nil {
+		t.Errorf("none: got %v, %v", id, err)
 	}
 }

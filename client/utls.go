@@ -60,7 +60,9 @@ var utlsClientHelloIDMap = []struct {
 }
 
 // UTLSLookup returns a *utls.ClientHelloID by case-insensitive label match,
-// or nil if there is no match.
+// or nil if there is no match, also for "none".
+//
+// Deprecated: Use Resolver.Fingerprints, which takes the label.
 func UTLSLookup(label string) *utls.ClientHelloID {
 	for _, entry := range utlsClientHelloIDMap {
 		if strings.EqualFold(label, entry.Label) {
@@ -213,8 +215,12 @@ type utlsRoundTripper struct {
 // NewUTLSRoundTripper creates a utlsRoundTripper with the given TLS
 // configuration and ClientHelloID. Over HTTP/1.1, it opens at most 16
 // connections per host, or as many as http.DefaultTransport sets in
-// MaxConnsPerHost.
+// MaxConnsPerHost. If config is nil and id is &utls.HelloGolang or nil, it uses the TLS
+// of Go and the proxy from the environment, like http.DefaultTransport.
 func NewUTLSRoundTripper(config *utls.Config, id *utls.ClientHelloID) *utlsRoundTripper {
+	if config == nil && id != nil && isGoTLS(id) {
+		id = nil
+	}
 	return newUTLSRoundTripper(config, newTLSHello(id, nil))
 }
 
