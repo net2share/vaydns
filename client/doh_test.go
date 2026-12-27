@@ -747,7 +747,7 @@ func TestDoHTransportLimits(t *testing.T) {
 	defer func(old http.RoundTripper) { http.DefaultTransport = old }(http.DefaultTransport)
 	for own, expected := range map[int]int{0: 16, 5: 5, 50: 50} {
 		http.DefaultTransport = &http.Transport{MaxConnsPerHost: own}
-		tr := newDoHTransport().(*http.Transport)
+		tr := newDoHTransport(nil).(*http.Transport)
 		if tr == http.DefaultTransport {
 			t.Error("http.DefaultTransport is not copied")
 		}
@@ -1009,9 +1009,10 @@ func TestDoHFewerRequestsAfterRefusal(t *testing.T) {
 
 	// setRest changes how long only few senders work from now on.
 	setRest := func(rest time.Duration) {
-		tunnel.dohLimit.lock.Lock()
-		defer tunnel.dohLimit.lock.Unlock()
-		tunnel.dohLimit.refusals.until = time.Now().Add(rest)
+		limit := tunnel.dohLimit(srv.URL)
+		limit.lock.Lock()
+		defer limit.lock.Unlock()
+		limit.refusals.until = time.Now().Add(rest)
 	}
 	limit.Store(100)
 	reconnect()
@@ -1520,7 +1521,7 @@ func TestDoHProxy(t *testing.T) {
 	}
 
 	for range 3 {
-		post(newDoHTransport(), "http://resolver.example/dns-query")
+		post(newDoHTransport(nil), "http://resolver.example/dns-query")
 	}
 	if n := requests.Load(); n != 3 {
 		t.Errorf("%d of 3 requests went through the proxy", n)

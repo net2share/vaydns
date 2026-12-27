@@ -1,6 +1,7 @@
 package client
 
 import (
+	"context"
 	"crypto/tls"
 	"errors"
 	"fmt"
@@ -614,7 +615,9 @@ func TestFingerprintSettings(t *testing.T) {
 	}
 	goHello := map[ResolverType]string{}
 	for resolverType, tr := range map[ResolverType]*http.Transport{
-		ResolverTypeDOT: {DialTLSContext: dialTLS}, // no ALPN
+		ResolverTypeDOT: {DialTLSContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			return dialTLS(ctx, directDial, network, addr) // no ALPN
+		}},
 		ResolverTypeDOH: {ForceAttemptHTTP2: true},
 	} {
 		addr, hellos := helloServer(t)
@@ -696,7 +699,7 @@ func TestFingerprintSettings(t *testing.T) {
 				if test.expected == own && tunnel.fingerprints != nil {
 					t.Error("a fingerprint is chosen, but not used")
 				}
-				if f := tunnel.fingerprints; test.expected == browser {
+				if f := tunnel.fingerprints[[2]string{tunnel.Resolver.ResolverAddr, DefaultFingerprints}]; test.expected == browser {
 					list, err := newFingerprintList(DefaultFingerprints)
 					if err != nil {
 						t.Fatal(err)
@@ -735,21 +738,26 @@ func must[T any](v T, err error) T {
 // Another connection to the same resolver has the same fingerprint. Two tunnels, or another
 // resolver, do not share the choice.
 func TestFingerprintKept(t *testing.T) {
-	tunnel := withSettings(new(Tunnel))
+	options := connectOptions{fingerprints: new(Tunnel).fingerprintList}
 	resolver := Resolver{ResolverType: ResolverTypeDOH, ResolverAddr: "https://a.example/", Fingerprints: "Chrome,Firefox"}
-	first, _, err := tunnel.tlsFingerprint(resolver.withDefaults())
+	first, _, err := resolver.tlsFingerprint(options)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if again, _, _ := tunnel.tlsFingerprint(resolver.withDefaults()); again != first {
+	if again, _, _ := resolver.tlsFingerprint(options); again != first {
 		t.Error("chosen again")
 	}
-	if other, _, _ := withSettings(new(Tunnel)).tlsFingerprint(resolver.withDefaults()); other == first {
+	if other, _, _ := resolver.tlsFingerprint(connectOptions{fingerprints: new(Tunnel).fingerprintList}); other == first {
 		t.Error("two tunnels share it")
 	}
 	resolver.ResolverAddr = "https://b.example/"
-	if other, _, _ := tunnel.tlsFingerprint(resolver.withDefaults()); other == first {
+	if other, _, _ := resolver.tlsFingerprint(options); other == first {
 		t.Error("the same for another resolver")
+	}
+	// With several resolvers in one tunnel, each keeps its own.
+	resolver.ResolverAddr = "https://a.example/"
+	if again, _, _ := resolver.tlsFingerprint(options); again != first {
+		t.Error("chosen again after another resolver")
 	}
 }
 

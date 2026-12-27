@@ -35,21 +35,28 @@ import (
 // answer carries data as well. The server alone may take a second to answer.
 type UDPPacketConn struct {
 	remoteAddr      net.Addr
-	dialerControl   func(network, address string, c syscall.RawConn) error
+	open            func(ctx context.Context) (net.PacketConn, error) // a socket
+	dials           bool                                              // whether open calls Resolver.DialContext
+	ctx             context.Context                                   // for open, ends with Close
+	cancel          context.CancelFunc
 	responseTimeout time.Duration
 	ignoreErrors    bool
 	forgedStats     *ForgedStats
 	numWorkers      int
-	isAnswer        atomic.Pointer[func(*dns.Message) bool] // for responses without an error, nil means all
-	perSocket       int                                     // queries from one socket, set before the first WriteTo
-	sockets         atomic.Int32                            // that the workers have open
-	late            chan net.PacketConn                     // left to recvLate, the oldest first
-	closing         sync.Mutex                              // held by closeLate, and protects idle
-	idle            map[*keptSocket]bool                    // of workers that have nothing to send
-	warning         sync.Mutex                              // protects lastWarning
-	lastWarning     time.Time                               // about a network error
+	isAnswer        *answerFilter
+	perSocket       int                  // queries from one socket, set before the first WriteTo
+	sockets         atomic.Int32         // that the workers have open
+	late            chan net.PacketConn  // left to recvLate, the oldest first
+	closing         sync.Mutex           // held by closeLate, and protects idle
+	idle            map[*keptSocket]bool // of workers that have nothing to send
+	warning         sync.Mutex           // protects lastWarning
+	lastWarning     time.Time            // about a network error
 	*turbotunnel.QueuePacketConn
 }
+
+// answerFilter tells which responses without an error are answers. nil means all. All
+// connections that a Tunnel has with Resolver.Connect share the one of the Tunnel.
+type answerFilter = atomic.Pointer[func(*dns.Message) bool]
 
 // lateAnswerTime is how long after a query its answer is still accepted.
 const lateAnswerTime = 5 * time.Second
@@ -60,21 +67,39 @@ const lateAnswerTime = 5 * time.Second
 // include per-query forged counts in its reporting.
 func NewUDPPacketConn(remoteAddr net.Addr, dialerControl func(network, address string, c syscall.RawConn) error, numWorkers int, responseTimeout time.Duration, ignoreErrors bool, queueSize int, overflowMode turbotunnel.QueueOverflowMode) (*UDPPacketConn, *ForgedStats, error) {
 	stats := &ForgedStats{}
+	return newUDPPacketConn(context.Background(), remoteAddr, packetListener(dialerControl), false, numWorkers, responseTimeout, ignoreErrors,
+		connectOptions{queueSize: queueSize, overflowMode: overflowMode, forgedStats: stats}), stats, nil
+}
+
+// newUDPPacketConn is like NewUDPPacketConn, with sockets from open. dials tells whether
+// that calls Resolver.DialContext. The values of ctx are passed on to it.
+func newUDPPacketConn(ctx context.Context, remoteAddr net.Addr, open func(context.Context) (net.PacketConn, error), dials bool, numWorkers int, responseTimeout time.Duration, ignoreErrors bool, o connectOptions) *UDPPacketConn {
+	if o.forgedStats == nil {
+		o.forgedStats = &ForgedStats{}
+	}
+	if o.isAnswer == nil {
+		o.isAnswer = new(answerFilter)
+	}
+	ctx, cancel := context.WithCancel(context.WithoutCancel(ctx))
 	pconn := &UDPPacketConn{
 		remoteAddr:      remoteAddr,
-		dialerControl:   dialerControl,
+		open:            open,
+		dials:           dials,
+		ctx:             ctx,
+		cancel:          cancel,
 		responseTimeout: responseTimeout,
 		ignoreErrors:    ignoreErrors,
-		forgedStats:     stats,
+		forgedStats:     o.forgedStats,
+		isAnswer:        o.isAnswer,
 		numWorkers:      numWorkers,
 		idle:            make(map[*keptSocket]bool),
 		late:            make(chan net.PacketConn, 2*max(numWorkers, 0)),
-		QueuePacketConn: turbotunnel.NewQueuePacketConn(remoteAddr, 0, queueSize, overflowMode),
+		QueuePacketConn: turbotunnel.NewQueuePacketConn(remoteAddr, 0, o.queueSize, o.overflowMode),
 	}
 	for i := 0; i < numWorkers; i++ {
 		go pconn.sendLoop()
 	}
-	return pconn, stats, nil
+	return pconn
 }
 
 // sendLoop is the per-worker loop. It dequeues one packet at a time from the
@@ -93,7 +118,7 @@ func (c *UDPPacketConn) sendLoop() {
 	closed := c.Closed()
 	answered := new(atomic.Bool) // whether the latest query was, maybe late
 	inTime := false              // whether it was within the timeout
-	var kept *keptSocket         // unless perSocket is 1
+	var kept *keptSocket         // for sendKept
 	defer func() {
 		if kept != nil && c.takeKept(kept) {
 			c.closeKept(kept)
@@ -110,7 +135,9 @@ func (c *UDPPacketConn) sendLoop() {
 		previous, previousInTime := answered, inTime
 		answered = new(atomic.Bool)
 		var err error
-		if c.perSocket > 1 || c.perSocket == keepSocket {
+		if c.perSocket > 1 || c.perSocket == keepSocket || c.dials {
+			// sendRecv needs deadlines, which a connection from DialContext may
+			// not support.
 			err = c.sendKept(&kept, p, answered)
 		} else {
 			err = c.sendRecv(p, answered)
@@ -177,15 +204,14 @@ func (c *UDPPacketConn) sendRecv(p []byte, answered *atomic.Bool) error {
 
 // listen opens a socket for queries.
 func (c *UDPPacketConn) listen() (net.PacketConn, error) {
-	lc := net.ListenConfig{
-		Control: c.dialerControl,
-	}
-	conn, err := lc.ListenPacket(context.Background(), "udp", "")
-	if err != nil { // there may be too many open files
+	conn, err := c.open(c.ctx)
+	// There may be too many open files. A dial can fail for many other reasons, and
+	// take long.
+	if err != nil && (!c.dials || errors.Is(err, syscall.EMFILE) || errors.Is(err, syscall.ENFILE)) {
 		c.closeLate()
-		conn, err = lc.ListenPacket(context.Background(), "udp", "")
+		conn, err = c.open(c.ctx)
 	}
-	if err != nil {
+	if err != nil && c.ctx.Err() == nil {
 		c.warn(err)
 	}
 	return conn, err
@@ -241,10 +267,11 @@ func (c *UDPPacketConn) closeLate() {
 	}
 }
 
-// Close stops the workers and closes the sockets that wait for a late answer, and
-// those of idle workers.
+// Close stops the workers, also those that are opening a socket, and closes the sockets
+// that wait for a late answer, and those of idle workers.
 func (c *UDPPacketConn) Close() error {
 	err := c.QueuePacketConn.Close()
+	c.cancel()
 	c.closeLate()
 	return err
 }
@@ -296,11 +323,11 @@ func (c *UDPPacketConn) recv(conn net.PacketConn, timeout time.Duration, answere
 // bound the socket to a device that is gone by now, and may choose another one
 // for the new socket.
 type reopeningConn struct {
-	open   func() (net.PacketConn, error)
-	opened time.Time // only used by WriteTo, which has a single caller
+	open func(ctx context.Context) (net.PacketConn, error)
 
 	lock           sync.Mutex
-	net.PacketConn // the current socket
+	opened         time.Time // when open was called last
+	net.PacketConn           // the current socket
 	closed         bool
 }
 
@@ -323,16 +350,25 @@ func (c *reopeningConn) ReadFrom(p []byte) (int, net.Addr, error) {
 
 func (c *reopeningConn) WriteTo(p []byte, addr net.Addr) (int, error) {
 	n, err := c.current().WriteTo(p, addr)
-	if err != nil && time.Since(c.opened) >= time.Second && c.reopen() {
+	if err != nil && c.reopen() {
 		return c.current().WriteTo(p, addr)
 	}
 	return n, err
 }
 
-// reopen replaces the socket and reports whether that worked.
+// reopen replaces the socket, unless that was tried less than a second ago, and
+// reports whether it did.
 func (c *reopeningConn) reopen() bool {
-	c.opened = time.Now()
-	conn, err := c.open()
+	c.lock.Lock()
+	tooEarly := time.Since(c.opened) < time.Second
+	if !tooEarly {
+		c.opened = time.Now()
+	}
+	c.lock.Unlock()
+	if tooEarly {
+		return false
+	}
+	conn, err := c.open(context.Background())
 	if err != nil {
 		return false
 	}

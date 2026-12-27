@@ -50,14 +50,14 @@ type handshakeError struct {
 func (e *handshakeError) Error() string { return fmt.Sprintf("TLS handshake with %s: %v", e.addr, e.err) }
 func (e *handshakeError) Unwrap() error { return e.err }
 
-// dialTLS connects to the given network address and completes a TLS handshake
-// with crypto/tls. UTLSDialContext is the equivalent for uTLS.
-func dialTLS(ctx context.Context, network, addr string) (net.Conn, error) {
+// dialTLS connects to the given network address with dial, and completes a TLS
+// handshake with crypto/tls. dialUTLS is the equivalent for uTLS.
+func dialTLS(ctx context.Context, dial dialFunc, network, addr string) (net.Conn, error) {
 	host, _, err := net.SplitHostPort(addr)
 	if err != nil {
 		return nil, err
 	}
-	conn, err := (&net.Dialer{}).DialContext(ctx, network, addr)
+	conn, err := dial(ctx, network, addr)
 	if err != nil {
 		return nil, err
 	}
@@ -109,8 +109,14 @@ func nextRedialDelay(delay time.Duration) time.Duration {
 // the resolver, reconnecting as necessary until it is closed. An error of the
 // first attempt to connect is returned.
 func NewTLSPacketConn(addr string, dialTLSContext func(ctx context.Context, network, addr string) (net.Conn, error), queueSize int, overflowMode turbotunnel.QueueOverflowMode) (*TLSPacketConn, error) {
-	ctx, cancel := context.WithCancel(context.Background()) // until Close
-	dial := func() (net.Conn, error) {
+	return newTLSPacketConn(context.Background(), addr, dialTLSContext, queueSize, overflowMode)
+}
+
+// newTLSPacketConn is like NewTLSPacketConn, but the first attempt to connect also ends
+// with connecting. Its values are passed on to dialTLSContext.
+func newTLSPacketConn(connecting context.Context, addr string, dialTLSContext func(ctx context.Context, network, addr string) (net.Conn, error), queueSize int, overflowMode turbotunnel.QueueOverflowMode) (*TLSPacketConn, error) {
+	ctx, cancel := context.WithCancel(context.WithoutCancel(connecting)) // until Close
+	dial := func(ctx context.Context) (net.Conn, error) {
 		ctx, cancel := context.WithTimeout(ctx, dialTimeout)
 		defer cancel()
 		return dialTLSContext(ctx, "tcp", addr)
@@ -119,7 +125,7 @@ func NewTLSPacketConn(addr string, dialTLSContext func(ctx context.Context, netw
 	// ended. We do the first dial here, outside the goroutine, so that any
 	// immediate and permanent connection errors are reported directly to the
 	// caller of NewTLSPacketConn.
-	conn, err := dial()
+	conn, err := dial(connecting)
 	if err != nil {
 		cancel()
 		return nil, err
@@ -155,7 +161,7 @@ func NewTLSPacketConn(addr string, dialTLSContext func(ctx context.Context, netw
 					return
 				}
 				delay = nextRedialDelay(delay)
-				conn, err = dial()
+				conn, err = dial(ctx)
 				if err == nil {
 					delay = min(delay, maxReconnectDelay)
 					break

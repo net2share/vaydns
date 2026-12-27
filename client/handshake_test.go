@@ -230,7 +230,7 @@ func TestDoHDialsInParallel(t *testing.T) {
 func TestDoHLimitsConnections(t *testing.T) {
 	setTLSHandshakeTimeout(t, time.Minute)
 	const good = 4 // connections that work
-	plain := newDoHTransport().(*http.Transport)
+	plain := newDoHTransport(nil).(*http.Transport)
 	plain.TLSClientConfig = &tls.Config{InsecureSkipVerify: true}
 	plain.TLSHandshakeTimeout = time.Minute
 	for name, rt := range map[string]http.RoundTripper{
@@ -273,7 +273,7 @@ func TestDoHLimitsConnections(t *testing.T) {
 func TestDialTLSVerifiesCertificate(t *testing.T) {
 	srv, _ := newSilentServer(t, false, func(int) bool { return false },
 		func(w http.ResponseWriter, r *http.Request) {})
-	conn, err := dialTLS(context.Background(), "tcp", srv.Listener.Addr().String())
+	conn, err := dialTLS(context.Background(), directDial, "tcp", srv.Listener.Addr().String())
 	if err == nil {
 		conn.Close()
 	}
@@ -291,14 +291,14 @@ func TestDialTLSEndsWithContext(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
 	defer cancel()
 	start := time.Now()
-	if _, err := dialTLS(ctx, "tcp", ln.Addr().String()); !errors.Is(err, context.DeadlineExceeded) {
+	if _, err := dialTLS(ctx, directDial, "tcp", ln.Addr().String()); !errors.Is(err, context.DeadlineExceeded) {
 		t.Errorf("got error %v, expected a timeout", err)
 	}
 	if d := time.Since(start); d > long {
 		t.Errorf("the dial ended after %v", d)
 	}
 	// ctx has ended now, so there must not even be a TCP connection.
-	if _, err := dialTLS(ctx, "tcp", ln.Addr().String()); err == nil || strings.Contains(err.Error(), "handshake") {
+	if _, err := dialTLS(ctx, directDial, "tcp", ln.Addr().String()); err == nil || strings.Contains(err.Error(), "handshake") {
 		t.Errorf("got error %v, expected none about the handshake", err)
 	}
 }
@@ -306,7 +306,7 @@ func TestDialTLSEndsWithContext(t *testing.T) {
 func TestFailedHandshakeClosesConnection(t *testing.T) {
 	for name, dial := range map[string]func(addr string) error{
 		"crypto/tls": func(addr string) error {
-			_, err := dialTLS(context.Background(), "tcp", addr)
+			_, err := dialTLS(context.Background(), directDial, "tcp", addr)
 			return err
 		},
 		"uTLS": func(addr string) error {

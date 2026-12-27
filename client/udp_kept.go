@@ -150,7 +150,11 @@ func (c *UDPPacketConn) leave(s *keptSocket, deadline time.Time) {
 		s.conn.Close()
 		return
 	}
-	s.conn.SetReadDeadline(deadline)
+	if conn, ok := s.conn.(*dialedConn); ok {
+		conn.closeAt(deadline)
+	} else {
+		s.conn.SetReadDeadline(deadline)
+	}
 	c.addLate(s.conn)
 }
 

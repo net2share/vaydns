@@ -102,9 +102,36 @@ type Resolver struct {
 	// UTLSClientHelloID have no effect for DoH.
 	RoundTripper http.RoundTripper
 
-	// DialerControl is an optional callback for setting socket options
-	// (SO_MARK, SO_BINDTODEVICE, etc.) on UDP sockets.
+	// DialerControl, if set, is called for every socket to the resolver before it is
+	// used or connected, for example to set SO_MARK or to protect it from a VPN. If it
+	// returns an error, the socket is not used. Calls can overlap. It is not called for
+	// the connections of RoundTripper, nor when the system looks up a host name.
 	DialerControl func(network, address string, c syscall.RawConn) error
+
+	// DialContext, if set, opens every connection to the resolver: for the network
+	// "udp", or "tcp" below TLS and HTTP. The address is that of ResolverAddr, and may
+	// have a host name. For "udp", every Write must send one message without waiting for
+	// long, and every Read return one. The proxy of the environment is not used.
+	//
+	// ctx is only for opening the connection. It ends after 30 seconds, or 10 for
+	// "udp", or when the tunnel is closed, and also as soon as DialContext has
+	// returned. Calls can overlap. DialContext cannot be combined with DialerControl
+	// or, for DoH, with RoundTripper.
+	DialContext func(ctx context.Context, network, address string) (net.Conn, error)
+
+	// Open, if set, opens a transport of the program that is used instead of ours. It
+	// replaces the whole resolver, so all other fields must be empty: use
+	// Resolver{Open: ...}, not NewResolver.
+	//
+	// The connection carries whole DNS messages: WriteTo sends a query to any resolver,
+	// without waiting for the answer, and ReadFrom returns the next answer. The
+	// addresses mean nothing. See Connect for how to use our transports in it.
+	//
+	// ctx ends when the tunnel is closed, not when Open returns. The tunnel closes the
+	// connection, which must end a ReadFrom that waits. When it reconnects, it calls
+	// Open again. An error of ReadFrom or WriteTo ends the session, except for a
+	// timeout or a syscall.Errno such as ENETUNREACH: these can pass.
+	Open func(ctx context.Context) (net.PacketConn, error)
 
 	// UDP transport settings (only apply to ResolverTypeUDP).
 	UDPWorkers      int           // concurrent UDP workers (0 or less = DefaultUDPWorkers)
@@ -322,20 +349,20 @@ type Tunnel struct {
 	live         *liveness // of kcpConn
 	noiseChannel io.ReadWriteCloser
 	smuxSession  *smux.Session
-	dohLimit     *dohLimit
-	ctx          context.Context // until Close, see untilClosed
+	dohLimits    map[string]*dohLimit // by the URL of the resolver
+	ctx          context.Context      // until Close, see untilClosed
 	cancel       context.CancelCauseFunc
 
-	warned          []string // the warnings about settings that have been logged
-	setMTU, usedMTU int      // TunnelServer.MTU before and after InitiateKCPConn has replaced it
-	fingerprints    *fingerprintList
-	fingerprintsKey [2]string // the ResolverAddr and Fingerprints that fingerprints is for
+	warned          []string                       // the warnings about settings that have been logged
+	setMTU, usedMTU int                            // TunnelServer.MTU before and after InitiateKCPConn has replaced it
+	fingerprints    map[[2]string]*fingerprintList // by the ResolverAddr and Fingerprints of the resolver
 }
 
 // transport is the connection to the resolver, with the DNS encoding on top.
 type transport struct {
 	remoteAddr    net.Addr
 	forgedStats   *ForgedStats
+	isAnswer      *answerFilter // for resolverConn, set by openDNS
 	resolverConn  net.PacketConn
 	dnsPacketConn *DNSPacketConn
 }
@@ -508,101 +535,163 @@ func lookup[A any](ctx context.Context, resolve func(network, address string) (*
 // openResolver makes a new connection to the resolver and stores it in tr. An
 // attempt to connect ends with ctx.
 func (t *Tunnel) openResolver(ctx context.Context, tr *transport) error {
-	r := t.Resolver.withDefaults()
+	r, stats, isAnswer := t.Resolver, &ForgedStats{}, new(answerFilter)
+	conn, addr, err := r.connect(ctx, connectOptions{
+		queueSize:    t.effectivePacketQueueSize(),
+		overflowMode: t.effectiveQueueOverflowMode(),
+		forgedStats:  stats,
+		isAnswer:     isAnswer,
+		dohLimit:     t.dohLimit,
+		fingerprints: t.fingerprintList,
+	})
+	if err != nil {
+		return err
+	}
+	if conn, ok := conn.(*UDPPacketConn); ok {
+		isAnswer = conn.isAnswer // another one if it is from NewUDPPacketConn
+	}
+	tr.resolverConn, tr.remoteAddr, tr.forgedStats, tr.isAnswer = conn, addr, stats, isAnswer
+	return nil
+}
+
+// dohLimit returns what the tunnel remembers about the DoH resolver.
+func (t *Tunnel) dohLimit(urlString string) *dohLimit {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	limit := t.dohLimits[urlString]
+	if limit == nil {
+		limit = &dohLimit{urlString: urlString}
+		if t.dohLimits == nil {
+			t.dohLimits = make(map[string]*dohLimit)
+		}
+		t.dohLimits[urlString] = limit
+	}
+	return limit
+}
+
+// connect opens the connection to the resolver, and returns it with the address for its
+// WriteTo. ctx is only for connecting. The caller has called checkConnection.
+func (r Resolver) connect(ctx context.Context, o connectOptions) (net.PacketConn, net.Addr, error) {
+	if r.Open != nil {
+		o.opened = new(openedResolvers)
+		conn, err := r.Open(context.WithValue(ctx, connectOptionsKey{}, o))
+		if err == nil && conn == nil {
+			err = errors.New("Open returned neither a connection nor an error")
+		}
+		if err != nil {
+			return nil, nil, err
+		}
+		if conn, ok := conn.(*UDPPacketConn); ok {
+			return conn, conn.remoteAddr, nil // it sends nothing to other addresses
+		}
+		// Not conn itself, because replace compares connections, and the types of
+		// some programs cannot be compared.
+		return &resolverConn{conn, turbotunnel.DummyAddr{}, o.opened}, turbotunnel.DummyAddr{}, nil
+	}
+
+	r = r.withDefaults() // not before, because Open is set alone
 	switch r.ResolverType {
 	case ResolverTypeUDP:
-		addr, err := lookup(ctx, net.ResolveUDPAddr, "udp", r.ResolverAddr)
-		if err != nil {
-			return err
-		}
-		tr.remoteAddr = addr
-		if r.UDPSharedSocket {
-			lc := net.ListenConfig{Control: r.DialerControl}
-			open := func() (net.PacketConn, error) {
-				return lc.ListenPacket(context.Background(), "udp", ":0")
-			}
-			conn, err := open()
+		var addr net.Addr = turbotunnel.DummyAddr{}
+		if r.DialContext == nil { // otherwise, that has to look up the name
+			udpAddr, err := lookup(ctx, net.ResolveUDPAddr, "udp", r.ResolverAddr)
 			if err != nil {
-				return err
+				return nil, nil, err
 			}
-			if r.DialerControl != nil {
+			addr = udpAddr
+		}
+		open := r.packetDialer()
+		if r.UDPSharedSocket {
+			conn, err := open(ctx)
+			if err != nil {
+				return nil, nil, err
+			}
+			if r.DialContext != nil {
+				conn = newRedialingConn(ctx, conn, open)
+			} else if r.DialerControl != nil {
 				conn = &reopeningConn{PacketConn: conn, open: open, opened: time.Now()}
 			}
-			tr.resolverConn = conn
-		} else {
-			conn, forgedStats, err := NewUDPPacketConn(addr, r.DialerControl, r.UDPWorkers, r.UDPTimeout, !r.UDPAcceptErrors, t.effectivePacketQueueSize(), t.effectiveQueueOverflowMode())
-			if err != nil {
-				return err
-			}
-			conn.perSocket = r.UDPQueriesPerSocket
-			tr.forgedStats = forgedStats
-			tr.resolverConn = conn
+			return conn, addr, nil
 		}
-		return nil
+		conn := newUDPPacketConn(ctx, addr, open, r.DialContext != nil, r.UDPWorkers, r.UDPTimeout, !r.UDPAcceptErrors, o)
+		conn.perSocket = r.UDPQueriesPerSocket
+		return conn, addr, nil
 
 	case ResolverTypeDOH:
-		tr.remoteAddr = turbotunnel.DummyAddr{}
+		var fingerprints *fingerprintList
+		var id *utls.ClientHelloID
+		if r.RoundTripper == nil {
+			var err error
+			if fingerprints, id, err = r.tlsFingerprint(o); err != nil {
+				return nil, nil, err
+			}
+		}
+		life, cancel := context.WithCancel(context.WithoutCancel(ctx))
+		dial := r.dialer().within(life)
+		newPlain := func() http.RoundTripper { return newDoHTransport(nil) }
+		if r.DialContext != nil || r.DialerControl != nil {
+			newPlain = func() http.RoundTripper {
+				tr := newDoHTransport(dial)
+				if r.DialContext != nil {
+					tr.(*http.Transport).Proxy = nil // it is the way to the resolver
+				}
+				return tr
+			}
+		}
 		var rts []http.RoundTripper
 		var newTransport func() http.RoundTripper
 		if r.RoundTripper != nil {
 			rts = append(rts, r.RoundTripper)
-		} else if fingerprints, id, err := t.tlsFingerprint(r); err != nil {
-			return err
 		} else if fingerprints != nil {
-			first := newUTLSRoundTripper(nil, newTLSHello(nil, fingerprints))
+			first := newUTLSRoundTripper(nil, newTLSHello(nil, fingerprints), dial, newPlain)
 			newTransport = func() http.RoundTripper { return first.another() }
 		} else if id != nil {
-			first := NewUTLSRoundTripper(nil, id)
+			first := newUTLSRoundTripper(nil, newTLSHello(id, nil), dial, newPlain)
 			newTransport = func() http.RoundTripper { return first.another() }
 		} else {
-			newTransport = func() http.RoundTripper { return newDoHTransport() }
+			newTransport = newPlain
 		}
 		for newTransport != nil && len(rts) < numDoHConns {
 			rts = append(rts, newTransport())
 		}
-		t.mu.Lock()
-		if t.dohLimit == nil || t.dohLimit.urlString != r.ResolverAddr {
-			t.dohLimit = &dohLimit{urlString: r.ResolverAddr}
+		limit := &dohLimit{urlString: r.ResolverAddr}
+		if o.dohLimit != nil {
+			limit = o.dohLimit(r.ResolverAddr)
 		}
-		limit := t.dohLimit
-		t.mu.Unlock()
 		if left, asked := limit.pause(); asked && left > 0 {
 			log.Warnf("%v (%v left)", errPaused, left.Round(time.Second))
 		}
-		conn := newHTTPPacketConn(rts, limit, numDoHConns, requestsPerConn, t.effectivePacketQueueSize(), t.effectiveQueueOverflowMode())
+		conn := newHTTPPacketConn(rts, limit, numDoHConns, requestsPerConn, o.queueSize, o.overflowMode)
 		conn.newTransport = newTransport
-		tr.resolverConn = conn
-		return nil
+		conn.cancelDials = cancel
+		return conn, turbotunnel.DummyAddr{}, nil
 
 	case ResolverTypeDOT:
-		tr.remoteAddr = turbotunnel.DummyAddr{}
+		dial := r.dialer()
 		var dialTLSContext func(ctx context.Context, network, addr string) (net.Conn, error)
-		if fingerprints, id, err := t.tlsFingerprint(r); err != nil {
-			return err
+		if fingerprints, id, err := r.tlsFingerprint(o); err != nil {
+			return nil, nil, err
 		} else if fingerprints != nil {
-			dialTLSContext = fingerprints.dial
+			dialTLSContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+				return fingerprints.dial(ctx, dial, network, addr)
+			}
 		} else if id != nil {
 			dialTLSContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
-				return UTLSDialContext(ctx, network, addr, nil, id)
+				return dialUTLS(ctx, dial, network, addr, nil, id)
 			}
 		} else {
-			dialTLSContext = dialTLS
+			dialTLSContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+				return dialTLS(ctx, dial, network, addr)
+			}
 		}
-		dial := func(dialCtx context.Context, network, addr string) (net.Conn, error) {
-			dialCtx, cancel := context.WithCancel(dialCtx)
-			defer cancel()
-			defer context.AfterFunc(ctx, cancel)()
-			return dialTLSContext(dialCtx, network, addr)
-		}
-		conn, err := NewTLSPacketConn(r.ResolverAddr, dial, t.effectivePacketQueueSize(), t.effectiveQueueOverflowMode())
+		conn, err := newTLSPacketConn(ctx, r.ResolverAddr, dialTLSContext, o.queueSize, o.overflowMode)
 		if err != nil {
-			return err
+			return nil, nil, err
 		}
-		tr.resolverConn = conn
-		return nil
+		return conn, turbotunnel.DummyAddr{}, nil
 
 	default:
-		return fmt.Errorf("unsupported resolver type: %s", r.ResolverType)
+		return nil, nil, fmt.Errorf("unsupported resolver type: %s", r.ResolverType)
 	}
 }
 
@@ -635,10 +724,8 @@ func (t *Tunnel) openDNS(tr *transport, domain dns.Name) {
 	}
 	maxQnameLen := t.TunnelServer.effectiveMaxQnameLen()
 	rrType, _ := t.TunnelServer.rrType() // see check
-	if conn, ok := tr.resolverConn.(*UDPPacketConn); ok {
-		isAnswer := func(resp *dns.Message) bool { return isAnswer(resp, domain, rrType) }
-		conn.isAnswer.Store(&isAnswer)
-	}
+	isAnswer := func(resp *dns.Message) bool { return isAnswer(resp, domain, rrType) }
+	tr.isAnswer.Store(&isAnswer)
 	tr.dnsPacketConn = NewDNSPacketConn(tr.resolverConn, tr.remoteAddr, domain, rateLimiter, maxQnameLen, t.TunnelServer.MaxNumLabels, t.TunnelServer.wireConfig(), tr.forgedStats, rrType, t.effectivePacketQueueSize(), t.effectiveQueueOverflowMode())
 }
 
@@ -736,14 +823,14 @@ func (t *Tunnel) InitiateNoiseChannel() error {
 // noiseHandshake performs the Noise handshake on conn with a deadline.
 // It sets a deadline before the handshake and clears it after, so the
 // deadline does not affect subsequent reads/writes on the connection. The error
-// wraps errPaused while the client waits for a DoH resolver, resolverConn.
+// wraps errPaused while the client waits for a DoH resolver, that of resolverConn.
 func noiseHandshake(conn *kcp.UDPSession, resolverConn net.PacketConn, pubkey []byte, timeout time.Duration) (io.ReadWriteCloser, error) {
 	conn.SetDeadline(time.Now().Add(timeout))
 	rw, err := noise.NewClient(conn, pubkey)
 	conn.SetDeadline(time.Time{}) // clear deadline
 	if err != nil {
-		if c, ok := resolverConn.(*HTTPPacketConn); ok {
-			if left, asked := c.limit.pause(); asked && left > 0 {
+		if c, ok := resolverConn.(interface{ pause() (time.Duration, bool) }); ok {
+			if left, asked := c.pause(); asked && left > 0 {
 				return nil, fmt.Errorf("noise handshake: %v; %w (%v left)", err, errPaused, left.Round(time.Second))
 			}
 		}

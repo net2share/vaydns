@@ -281,7 +281,7 @@ func useFingerprints(t *testing.T, tunnel *Tunnel, spec string) *fingerprintList
 		t.Fatal(err)
 	}
 	tunnel.Resolver.Fingerprints = spec
-	tunnel.fingerprints, tunnel.fingerprintsKey = f, [2]string{tunnel.Resolver.ResolverAddr, spec}
+	tunnel.fingerprints = map[[2]string]*fingerprintList{{tunnel.Resolver.ResolverAddr, spec}: f}
 	return f
 }
 
@@ -399,7 +399,7 @@ func TestDoHOpenConnectionAfterChange(t *testing.T) {
 		t.Fatal(err)
 	}
 	f.current = 0
-	rt := newUTLSRoundTripper(&utls.Config{InsecureSkipVerify: true}, newTLSHello(nil, f))
+	rt := newUTLSRoundTripper(&utls.Config{InsecureSkipVerify: true}, newTLSHello(nil, f), directDial, func() http.RoundTripper { return newDoHTransport(nil) })
 	post := func() error {
 		req, err := http.NewRequest("POST", srv.URL, strings.NewReader("query"))
 		if err != nil {
@@ -455,7 +455,7 @@ func TestDoTAnotherFingerprint(t *testing.T) {
 	f, now := newTestFingerprints(t, "Chrome_120,iOS_14,none,Firefox_120")
 	f.current = 0
 	dial := func() error {
-		conn, err := f.dial(context.Background(), "tcp", ln.Addr().String())
+		conn, err := f.dial(context.Background(), directDial, "tcp", ln.Addr().String())
 		if err == nil {
 			conn.Close()
 		}

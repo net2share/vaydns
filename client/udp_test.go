@@ -325,7 +325,7 @@ func TestForgedAnswers(t *testing.T) {
 		r.c.perSocket = test.perSocket
 		tunnel := withSettings(&Tunnel{
 			TunnelServer: TunnelServer{RecordType: test.recordType},
-			resolverConn: r.c, remoteAddr: r.LocalAddr(), forgedStats: r.c.forgedStats,
+			resolverConn: r.c, remoteAddr: r.LocalAddr(), forgedStats: r.c.forgedStats, isAnswer: r.c.isAnswer,
 		})
 		if err := tunnel.InitiateDNSPacketConn(domain); err != nil {
 			t.Fatal(err)

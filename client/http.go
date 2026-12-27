@@ -2,6 +2,7 @@ package client
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -205,15 +206,28 @@ var logProxy sync.Once
 
 // newDoHTransport returns a copy of http.DefaultTransport for one DoH resolver
 // connection. With connections of its own, a reconnect cannot end up on an old
-// connection that died without a reset.
-func newDoHTransport() http.RoundTripper {
+// connection that died without a reset. If dial is not nil, it opens the connections,
+// also those to a proxy, and the result is an *http.Transport.
+func newDoHTransport(dial dialFunc) http.RoundTripper {
 	tr, ok := http.DefaultTransport.(*http.Transport)
-	if !ok {
+	switch {
+	case ok:
+		tr = tr.Clone()
+	case dial == nil:
 		// The program has replaced http.DefaultTransport and may use it
 		// elsewhere, so hide its method CloseIdleConnections.
 		return struct{ http.RoundTripper }{http.DefaultTransport}
+	default:
+		// The one of the program cannot use dial, so this is like Go's default.
+		tr = &http.Transport{
+			Proxy:               http.ProxyFromEnvironment,
+			ForceAttemptHTTP2:   true,
+			TLSHandshakeTimeout: time.Duration(tlsHandshakeTimeout.Load()),
+		}
 	}
-	tr = tr.Clone()
+	if dial != nil {
+		tr.DialContext, tr.Dial, tr.DialTLSContext, tr.DialTLS = dial, nil, nil, nil
+	}
 	if tr.TLSClientConfig != nil && slices.Contains(tr.TLSClientConfig.NextProtos, "h2") {
 		// net/http has made this TLSClientConfig because the original
 		// supports HTTP/2. The copy needs this setting for that.
@@ -285,6 +299,8 @@ type HTTPPacketConn struct {
 	// which running counts.
 	newTransport func() http.RoundTripper
 	running      sync.WaitGroup
+
+	cancelDials context.CancelFunc // ends attempts to connect, or nil
 
 	// oldConnTime is how long after its last request a connection is closed at
 	// the latest. net/http takes some time to notice that it is idle.
@@ -366,10 +382,14 @@ func newHTTPPacketConn(rts []http.RoundTripper, limit *dohLimit, numConns, perCo
 	return c
 }
 
-// Close closes the queues. The connections are closed when the requests that are
-// under way have ended.
+// Close closes the queues, and ends attempts to connect, except for those of a copy of
+// http.DefaultTransport that uses its own dialer. The connections are closed when the
+// requests that are under way have ended.
 func (c *HTTPPacketConn) Close() error {
 	err := c.QueuePacketConn.Close()
+	if c.cancelDials != nil {
+		c.cancelDials()
+	}
 	if c.newTransport != nil {
 		go func() {
 			c.running.Wait()
@@ -385,6 +405,9 @@ func (c *HTTPPacketConn) Close() error {
 	}
 	return err
 }
+
+// pause is like dohLimit.pause.
+func (c *HTTPPacketConn) pause() (left time.Duration, asked bool) { return c.limit.pause() }
 
 // send sends a message in an HTTP request on conn, and queues the body HTTP
 // response to be returned from a future call to ReadFrom. It returns the major
@@ -563,8 +586,12 @@ func (c *HTTPPacketConn) exchange(conn *dohConn, opens bool, p []byte) {
 	proto, err := c.send(conn, p)
 	if err != nil {
 		now, last := time.Now().UnixNano(), c.lastError.Load()
-		if now-last >= int64(errorLogInterval) && c.lastError.CompareAndSwap(last, now) {
-			log.Errorf("sendLoop: %v", err)
+		select {
+		case <-c.Closed(): // that may be the reason
+		default:
+			if now-last >= int64(errorLogInterval) && c.lastError.CompareAndSwap(last, now) {
+				log.Errorf("sendLoop: %v", err)
+			}
 		}
 	}
 

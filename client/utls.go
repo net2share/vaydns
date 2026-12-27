@@ -77,6 +77,11 @@ func UTLSLookup(label string) *utls.ClientHelloID {
 // connection. The TCP connection may take at most 30 seconds and the handshake 10,
 // or less if ctx ends earlier.
 func UTLSDialContext(ctx context.Context, network, addr string, config *utls.Config, id *utls.ClientHelloID) (*utls.UConn, error) {
+	return dialUTLS(ctx, directDial, network, addr, config, id)
+}
+
+// dialUTLS is like UTLSDialContext, but dial makes the TCP connection.
+func dialUTLS(ctx context.Context, dial dialFunc, network, addr string, config *utls.Config, id *utls.ClientHelloID) (*utls.UConn, error) {
 	// Set the SNI from addr, if not already set.
 	if config == nil {
 		config = &utls.Config{}
@@ -90,9 +95,7 @@ func UTLSDialContext(ctx context.Context, network, addr string, config *utls.Con
 		}
 		config.ServerName = host
 	}
-	// net/http lets a dial go on when the request that started it has ended.
-	dialer := &net.Dialer{Timeout: dialTimeout}
-	conn, err := dialer.DialContext(ctx, network, addr)
+	conn, err := dial(ctx, network, addr)
 	if err != nil {
 		return nil, err
 	}
@@ -210,6 +213,9 @@ type utlsRoundTripper struct {
 	innerLock sync.Mutex
 	inner     http.RoundTripper
 	plain     http.RoundTripper // for URLs without TLS, and without a fingerprint
+
+	dialContext dialFunc                 // makes the TCP connections for inner
+	newPlain    func() http.RoundTripper // makes plain
 }
 
 // NewUTLSRoundTripper creates a utlsRoundTripper with the given TLS
@@ -221,14 +227,16 @@ func NewUTLSRoundTripper(config *utls.Config, id *utls.ClientHelloID) *utlsRound
 	if config == nil && id != nil && isGoTLS(id) {
 		id = nil
 	}
-	return newUTLSRoundTripper(config, newTLSHello(id, nil))
+	return newUTLSRoundTripper(config, newTLSHello(id, nil), directDial, func() http.RoundTripper { return newDoHTransport(nil) })
 }
 
-func newUTLSRoundTripper(config *utls.Config, hello *tlsHello) *utlsRoundTripper {
+func newUTLSRoundTripper(config *utls.Config, hello *tlsHello, dial dialFunc, newPlain func() http.RoundTripper) *utlsRoundTripper {
 	return &utlsRoundTripper{
-		hello:  hello,
-		config: config,
-		plain:  newDoHTransport(),
+		hello:       hello,
+		config:      config,
+		plain:       newPlain(),
+		dialContext: dial,
+		newPlain:    newPlain,
 		// inner will be set in the first call to RoundTrip.
 	}
 }
@@ -236,7 +244,7 @@ func newUTLSRoundTripper(config *utls.Config, hello *tlsHello) *utlsRoundTripper
 // another returns a utlsRoundTripper with connections of its own, but with the same
 // fingerprint, also if that is a randomized one.
 func (rt *utlsRoundTripper) another() *utlsRoundTripper {
-	return newUTLSRoundTripper(rt.config, rt.hello)
+	return newUTLSRoundTripper(rt.config, rt.hello, rt.dialContext, rt.newPlain)
 }
 
 // dial makes a TLS connection.
@@ -245,7 +253,7 @@ func (rt *utlsRoundTripper) dial(ctx context.Context, addr string) (*utls.UConn,
 	if id == nil {
 		return nil, errors.New("the connection had another TLS fingerprint")
 	}
-	uconn, err := UTLSDialContext(ctx, "tcp", addr, rt.config, id)
+	uconn, err := dialUTLS(ctx, rt.dialContext, "tcp", addr, rt.config, id)
 	if err != nil {
 		return nil, rt.hello.report(i, nil, err)
 	}
@@ -378,7 +386,7 @@ func (rt *utlsRoundTripper) makeRoundTripper(req *http.Request) (http.RoundTripp
 		// With http.Transport, copy important default fields from
 		// http.DefaultTransport, such as TLSHandshakeTimeout and
 		// IdleConnTimeout, before overriding DialTLSContext.
-		tr, ok := newDoHTransport().(*http.Transport)
+		tr, ok := newDoHTransport(nil).(*http.Transport)
 		if !ok {
 			// The program has replaced http.DefaultTransport by something
 			// that cannot use our connections. These are the limits that
