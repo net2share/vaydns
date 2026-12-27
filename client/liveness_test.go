@@ -6,7 +6,9 @@ import (
 	"io"
 	"math"
 	"net"
+	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/net2share/vaydns/internal/smux"
@@ -225,7 +227,7 @@ func TestLivenessLeft(t *testing.T) {
 	}
 }
 
-func TestHasData(t *testing.T) {
+func TestDataLength(t *testing.T) {
 	const conv = 0x01020304
 	segment := func(conv uint32, cmd byte, data string) string {
 		p := binary.LittleEndian.AppendUint32(nil, conv)
@@ -237,20 +239,21 @@ func TestHasData(t *testing.T) {
 	const push, ack, ask = kcp.IKCP_CMD_PUSH, kcp.IKCP_CMD_ACK, kcp.IKCP_CMD_WASK
 	for _, test := range []struct {
 		packet   string
-		expected bool
+		expected int // -1 without data
 	}{
-		{"", false},
-		{segment(conv, push, "x"), true},
-		{segment(conv, push, "x")[:23], false},
-		{segment(conv, ack, "") + segment(conv, ask, ""), false},
-		{segment(conv, ack, "") + segment(conv, ack, "") + segment(conv, push, "data"), true},
-		{segment(conv+1, push, "x"), false},
-		{segment(conv, ack, "") + segment(conv+1, push, "x"), false},
-		{segment(conv, ack, "longer than the packet")[:30], false},
-		{segment(conv, ack, "")[:20] + "\xff\xff\xff\xff" + segment(conv, push, "x"), false},
+		{"", -1},
+		{segment(conv, push, "x"), 1},
+		{segment(conv, push, "x")[:23], -1},
+		{segment(conv, ack, "") + segment(conv, ask, ""), -1},
+		{segment(conv, ack, "") + segment(conv, ack, "") + segment(conv, push, "data"), 4},
+		{segment(conv, push, "x") + segment(conv, push, "data") + segment(conv, push, "yz"), 4},
+		{segment(conv+1, push, "x"), -1},
+		{segment(conv, ack, "") + segment(conv+1, push, "x"), -1},
+		{segment(conv, ack, "longer than the packet")[:30], -1},
+		{segment(conv, ack, "")[:20] + "\xff\xff\xff\xff" + segment(conv, push, "x"), -1},
 	} {
-		if got := hasData([]byte(test.packet), conv); got != test.expected {
-			t.Errorf("%x: got %v", test.packet, got)
+		if got := dataLength([]byte(test.packet), conv); got != test.expected {
+			t.Errorf("%x: got %d, expected %d", test.packet, got, test.expected)
 		}
 	}
 }
@@ -296,4 +299,72 @@ func TestSegmentLengths(t *testing.T) {
 	if err != nil || binary.LittleEndian.Uint32(buf[20:n]) != 1 {
 		t.Errorf("got %x, %v", buf[:n], err)
 	}
+}
+
+// packetReader is a connection that always gets the same packet.
+type packetReader struct {
+	net.PacketConn
+	packet []byte
+}
+
+func (r packetReader) ReadFrom(p []byte) (int, net.Addr, error) {
+	return copy(p, r.packet), turbotunnel.DummyAddr{}, nil
+}
+
+// While nobody uses the tunnel, KCP rests, so that it does not wake the processor all
+// the time. In use, it must not, or data arrives later.
+func TestIdleTunnelRests(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		clientConn, serverConn := net.Pipe()
+		defer serverConn.Close()
+		go io.Copy(io.Discard, serverConn)
+		live := newLiveness()
+		live.conv.Store(1)
+		var interval atomic.Int64
+		live.setInterval = func(ms int) { interval.Store(int64(ms)) }
+		tunnel := withSettings(&Tunnel{noiseChannel: clientConn, live: live, KeepAlive: time.Second, IdleTimeout: time.Minute})
+		defer tunnel.Close()
+		if err := tunnel.InitiateSmuxSession(); err != nil {
+			t.Fatal(err)
+		}
+		stream, err := tunnel.OpenStream()
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		send := func() {
+			if _, err := stream.Write([]byte("x")); err != nil {
+				t.Fatal(err)
+			}
+		}
+		receive := func(length int) {
+			p := append(kcpPacket(1, 0)[:kcp.IKCP_OVERHEAD], make([]byte, length)...)
+			binary.LittleEndian.PutUint32(p[20:], uint32(length))
+			livePacketConn{packetReader{packet: p}, live}.ReadFrom(make([]byte, len(p)))
+		}
+		check := func(when string, expected int64) {
+			t.Helper()
+			synctest.Wait()
+			if ms := interval.Load(); ms != expected {
+				t.Errorf("%s, KCP runs every %d ms, expected %d", when, ms, expected)
+			}
+		}
+		for _, use := range []struct {
+			when string
+			do   func()
+		}{
+			{"when a program sends", send},
+			{"when the server sends", func() { receive(keepaliveLength + 1) }},
+			{"when a program sends again", send},
+		} {
+			use.do()
+			check(use.when, 10)
+			time.Sleep(9500 * time.Millisecond)
+			receive(keepaliveLength)
+			check("9.5 s after that", 10)
+			time.Sleep(2 * time.Second) // until after the next keepalive of the client
+			receive(keepaliveLength)
+			check("11.5 s after that", 50)
+		}
+	})
 }

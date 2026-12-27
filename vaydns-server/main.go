@@ -526,7 +526,10 @@ func acceptSessions(ln *kcp.Listener, sessions *sessionTable, privkey []byte, mt
 		// maximum of local and remote static windows).
 		conn.SetNoDelay(
 			0, // default nodelay
-			0, // default interval
+			// The interval in ms. A longer one collects more acknowledgements in
+			// one answer. The client asks for more after each answer with a packet,
+			// so with fewer answers, short downloads get slower.
+			10,
 			0, // default resend
 			1, // nc=1 => congestion window off
 		)
