@@ -79,7 +79,7 @@ func TestLogDuringPause(t *testing.T) {
 	tunnel.ReconnectMinDelay = 10 * time.Millisecond
 	tunnel.ReconnectMaxDelay = 10 * time.Millisecond
 	limit := &dohLimit{urlString: tunnel.Resolver.ResolverAddr, notBefore: time.Now().Add(time.Hour), asked: true}
-	tunnel.dohLimit = limit
+	tunnel.dohLimits = map[string]*dohLimit{limit.urlString: limit}
 	hook := logtest.NewGlobal()
 	done := make(chan error, 1)
 	go func() { done <- tunnel.ListenAndServe("127.0.0.1:0") }()

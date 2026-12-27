@@ -94,20 +94,8 @@ func (t *Tunnel) check() error {
 // checkResolver is check for InitiateResolverConnection. It does not look at the
 // TunnelServer: programs use this step alone to test a resolver.
 func (t *Tunnel) checkResolver() error {
-	r := &t.Resolver
-	if _, err := NewResolver(r.ResolverType, r.ResolverAddr); err != nil {
-		return fmt.Errorf("invalid ResolverType: %w", err)
-	}
-	if err := r.checkAddr(); err != nil {
+	if err := t.Resolver.checkConnection(); err != nil {
 		return err
-	}
-	if r.Fingerprints != "" {
-		if _, err := newFingerprintList(r.Fingerprints); err != nil {
-			return fmt.Errorf("invalid Fingerprints: %w", err)
-		}
-	}
-	if r.UDPQueriesPerSocket < keepSocket {
-		return fmt.Errorf("UDPQueriesPerSocket (%d) must be at least 1, or %d to keep the socket", r.UDPQueriesPerSocket, keepSocket)
 	}
 	return t.checkQueues()
 }
@@ -214,7 +202,10 @@ func (t *Tunnel) warnings(serve bool) []string {
 // of the resolver may contain a password, so it is not among them.
 func (t *Tunnel) logSettings() {
 	t.mu.Lock() // another call may fill in the defaults
-	r, ts := t.Resolver.withDefaults(), &t.TunnelServer
+	r, ts := t.Resolver, &t.TunnelServer
+	if r.Open == nil { // otherwise, the other fields are not used
+		r = r.withDefaults()
+	}
 	recordType := strings.ToLower(strings.TrimSpace(ts.RecordType))
 	if ts.DnsttCompat || recordType == "" {
 		recordType = "txt"
@@ -299,31 +290,44 @@ func (t *Tunnel) mtuLimit() int {
 
 // tlsFingerprint returns the fingerprints for connections to the DoT or DoH resolver r, which
 // has its defaults filled in: a list, or a single one. If both are nil, it is the TLS of Go.
-func (t *Tunnel) tlsFingerprint(r Resolver) (*fingerprintList, *utls.ClientHelloID, error) {
+func (r Resolver) tlsFingerprint(o connectOptions) (*fingerprintList, *utls.ClientHelloID, error) {
 	if r.Fingerprints == "" {
 		return nil, r.UTLSClientHelloID, nil
 	}
-	// A new connection to the same resolver keeps the name of the fingerprint that has worked.
-	key := [2]string{r.ResolverAddr, r.Fingerprints}
-	t.mu.Lock()
-	list := t.fingerprints
-	isNew := list == nil || t.fingerprintsKey != key
-	var err error
-	if isNew {
-		list, err = newFingerprintList(r.Fingerprints)
-		t.fingerprints, t.fingerprintsKey = list, key
+	listFor := o.fingerprints
+	if listFor == nil { // Connect outside of a tunnel
+		listFor = func(_, spec string) (*fingerprintList, error) { return newFingerprintList(spec) }
 	}
-	t.mu.Unlock()
+	list, err := listFor(r.ResolverAddr, r.Fingerprints)
 	if err != nil {
 		return nil, nil, fmt.Errorf("invalid Fingerprints: %w", err)
 	}
 	if list.onlyGoTLS() {
 		return nil, nil, nil
 	}
-	if isNew {
+	return list, nil, nil
+}
+
+// fingerprintList returns the list for the resolver at addr. A new connection to the same
+// resolver keeps the name of the fingerprint that has worked.
+func (t *Tunnel) fingerprintList(addr, spec string) (*fingerprintList, error) {
+	key := [2]string{addr, spec}
+	t.mu.Lock()
+	list, known := t.fingerprints[key]
+	var err error
+	if !known {
+		if list, err = newFingerprintList(spec); err == nil {
+			if t.fingerprints == nil {
+				t.fingerprints = make(map[[2]string]*fingerprintList)
+			}
+			t.fingerprints[key] = list
+		}
+	}
+	t.mu.Unlock()
+	if err == nil && !known && !list.onlyGoTLS() {
 		log.Infof("TLS fingerprint %s", list)
 	}
-	return list, nil, nil
+	return list, err
 }
 
 // isGoTLS reports whether id stands for the TLS of Go, as SampleUTLSDistribution returns it
