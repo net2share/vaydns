@@ -195,6 +195,101 @@ func TestClosePausedDownload(t *testing.T) {
 	waitFor(t, "the connection to be closed", func() bool { return blockedWrites() == 0 })
 }
 
+// goroutines returns how many goroutines are in a call of the function.
+func goroutines(function string) (n int) {
+	buf := make([]byte, 1<<22)
+	for _, g := range strings.Split(string(buf[:runtime.Stack(buf, true)]), "\n\n") {
+		if strings.Contains(g, function+"(") {
+			n++
+		}
+	}
+	return n
+}
+
+// A program can connect again by calling the steps again, from any of the first three
+// on. Each step closes the layer that it replaces, and those above.
+func TestStepsAgain(t *testing.T) {
+	resolverAddr, pubkey := newEchoServer(t)
+	tunnel := newClient(t, resolverAddr, pubkey)
+	tunnel.Resolver.UDPWorkers = 5
+	tunnel.IdleTimeout = time.Minute // so that nothing else ends an old session
+	defer tunnel.Close()
+	loops := map[string]int{ // of one session
+		"client.(*UDPPacketConn).sendLoop": 5,
+		"client.(*DNSPacketConn).sendLoop": 1,
+		"client.(*DNSPacketConn).recvLoop": 1,
+		"client.livePacketConn.ReadFrom":   1, // KCP
+		"client.liveChannel.Read":          1, // smux
+	}
+	before := make(map[string]int)
+	for loop := range loops {
+		before[loop] = goroutines(loop)
+	}
+	expect := func(sessions int) {
+		t.Helper()
+		for loop, n := range loops {
+			waitFor(t, "the end of old calls of "+loop, func() bool { return goroutines(loop) <= before[loop]+n*sessions })
+		}
+	}
+
+	initiateKCP := func(mtu int) func() error { return func() error { return tunnel.InitiateKCPConn(mtu) } }
+	steps := []func() error{
+		tunnel.InitiateResolverConnection,
+		func() error { return tunnel.InitiateDNSPacketConn(tunnel.TunnelServer.Addr) },
+		initiateKCP(0),
+		tunnel.InitiateNoiseChannel,
+		tunnel.InitiateSmuxSession,
+	}
+	const all, handshake = 5, 3
+	var stream net.Conn
+	for i, round := range []struct {
+		first, end int
+		timeout    time.Duration // of a handshake that fails
+	}{
+		{0, all, 0}, {0, all, 0}, {1, all, 0}, {2, all, 0},
+		{2, handshake + 1, 0}, {2, all, 0}, // the old Noise channel has no session
+		{2, handshake + 1, 1}, {2, all, 0}, // the old KCP connection has no Noise channel
+		{0, all, 0},
+	} {
+		tunnel.HandshakeTimeout = round.timeout
+		for j, step := range steps[round.first:round.end] {
+			if err := step(); (err != nil) != (round.timeout > 0 && round.first+j == handshake) {
+				t.Fatalf("round %d, step %d: %v", i, round.first+j, err)
+			}
+		}
+		if stream != nil {
+			if _, err := stream.Read(make([]byte, 1)); err == nil || errors.Is(err, os.ErrDeadlineExceeded) {
+				t.Fatalf("round %d: the old stream is still open: %v", i, err)
+			}
+			stream = nil
+		}
+		if round.end < all {
+			continue
+		}
+		var err error
+		if stream, err = tunnel.OpenStream(); err != nil {
+			t.Fatalf("round %d: %v", i, err)
+		}
+		if err := echo(stream); err != nil {
+			t.Fatalf("round %d: %v", i, err)
+		}
+		expect(1)
+	}
+
+	// A step that fails replaces nothing.
+	tunnel.Resolver.ResolverAddr = "invalid"
+	for i, step := range []func() error{steps[0], initiateKCP(1), tunnel.InitiateNoiseChannel, tunnel.InitiateSmuxSession} {
+		if err := step(); err == nil {
+			t.Errorf("no error from failing step %d", i)
+		}
+	}
+	if err := echo(stream); err != nil {
+		t.Errorf("after steps that failed: %v", err)
+	}
+	tunnel.Close()
+	expect(0)
+}
+
 // newCorruptingRelay passes on queries to a server and its answers, but changes
 // the encrypted data of every session after the handshake. It counts them.
 func newCorruptingRelay(t *testing.T, server string) (addr string, sessions *sync.Map) {

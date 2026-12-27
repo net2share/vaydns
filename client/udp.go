@@ -40,14 +40,14 @@ type UDPPacketConn struct {
 	ignoreErrors    bool
 	forgedStats     *ForgedStats
 	numWorkers      int
-	isAnswer        func(*dns.Message) bool // for responses without an error, nil means all; set before the first WriteTo
-	perSocket       int                     // queries from one socket, set before the first WriteTo
-	sockets         atomic.Int32            // that the workers have open
-	late            chan net.PacketConn     // left to recvLate, the oldest first
-	closing         sync.Mutex              // held by closeLate, and protects idle
-	idle            map[*keptSocket]bool    // of workers that have nothing to send
-	warning         sync.Mutex              // protects lastWarning
-	lastWarning     time.Time               // about a network error
+	isAnswer        atomic.Pointer[func(*dns.Message) bool] // for responses without an error, nil means all
+	perSocket       int                                     // queries from one socket, set before the first WriteTo
+	sockets         atomic.Int32                            // that the workers have open
+	late            chan net.PacketConn                     // left to recvLate, the oldest first
+	closing         sync.Mutex                              // held by closeLate, and protects idle
+	idle            map[*keptSocket]bool                    // of workers that have nothing to send
+	warning         sync.Mutex                              // protects lastWarning
+	lastWarning     time.Time                               // about a network error
 	*turbotunnel.QueuePacketConn
 }
 
@@ -279,7 +279,7 @@ func (c *UDPPacketConn) recv(conn net.PacketConn, timeout time.Duration, answere
 			}
 			// Pass it through — dns.go recvLoop will drop it as a safety net.
 			log.Debugf("udp worker: passing through error response (rcode=%d)", rcode)
-		} else if c.ignoreErrors && c.isAnswer != nil && !c.isAnswer(&resp) {
+		} else if isAnswer := c.isAnswer.Load(); c.ignoreErrors && isAnswer != nil && !(*isAnswer)(&resp) {
 			c.forgedStats.Record(dns.RcodeNoError)
 			continue
 		}

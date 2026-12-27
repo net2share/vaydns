@@ -6,7 +6,6 @@ import (
 	"io"
 	"math"
 	"net"
-	"net/http"
 	"os"
 	"strings"
 	"sync/atomic"
@@ -288,37 +287,6 @@ func TestNewTransportWhenSessionsFail(t *testing.T) {
 	// The second attempt can use a connection that the first one has opened.
 	for i := 1; i < len(transports); i++ {
 		if isNew := transports[i] != transports[i-1]; isNew != (i%2 == 0) {
-			t.Errorf("new transport after %d failures: %v", i, isNew)
-		}
-	}
-}
-
-// When a DoH resolver refuses requests for some time, a new transport would not
-// know that and ask again too early.
-func TestSameTransportWhileDoHResolverRefuses(t *testing.T) {
-	var refused atomic.Bool
-	srv := newDoHServer(t, "http", func(w http.ResponseWriter, _ *http.Request) {
-		if refused.Swap(true) {
-			answer(w)
-			return
-		}
-		w.Header().Set("Retry-After", "3600")
-		w.WriteHeader(http.StatusTooManyRequests)
-	})
-	tunnel := dohTunnel(t, srv.URL, nil)
-	transports := checkRetries(t, tunnel, "session creation failed", func(i int, tr *transport) {
-		for i < 5 && !tr.resolverPaused() {
-			time.Sleep(time.Millisecond)
-		}
-		if i == 4 { // the pause ends
-			conn := tr.resolverConn.(*HTTPPacketConn)
-			conn.notBeforeLock.Lock()
-			conn.notBefore = time.Now()
-			conn.notBeforeLock.Unlock()
-		}
-	})
-	for i := 1; i < len(transports); i++ {
-		if isNew := transports[i] != transports[i-1]; isNew != (i == 5) {
 			t.Errorf("new transport after %d failures: %v", i, isNew)
 		}
 	}

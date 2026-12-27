@@ -344,6 +344,7 @@ func (rt *utlsRoundTripper) makeRoundTripper(req *http.Request) (http.RoundTripp
 			return nil, err
 		}
 		if uconn.ConnectionState().NegotiatedProtocol != protocol {
+			uconn.Close()
 			return nil, fmt.Errorf("unexpected switch from ALPN %q to %q",
 				protocol, uconn.ConnectionState().NegotiatedProtocol)
 		}
@@ -371,7 +372,13 @@ func (rt *utlsRoundTripper) makeRoundTripper(req *http.Request) (http.RoundTripp
 		// With http.Transport, copy important default fields from
 		// http.DefaultTransport, such as TLSHandshakeTimeout and
 		// IdleConnTimeout, before overriding DialTLSContext.
-		tr := newDoHTransport().(*http.Transport)
+		tr, ok := newDoHTransport().(*http.Transport)
+		if !ok {
+			// The program has replaced http.DefaultTransport by something
+			// that cannot use our connections. These are the limits that
+			// newDoHTransport sets.
+			tr = &http.Transport{MaxConnsPerHost: 2 * requestsPerConn, IdleConnTimeout: 90 * time.Second}
+		}
 		tr.DialTLSContext = dialTLSContext
 		// Through a proxy, http.Transport does not call DialTLSContext for the
 		// resolver, but makes TLS connections of its own, without the fingerprint.

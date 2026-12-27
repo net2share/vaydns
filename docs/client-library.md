@@ -63,6 +63,8 @@ The addresses of a stream are only names: `RemoteAddr()` is the tunnel domain wi
 
 Test for them with `errors.Is`. The text of an error contains the tunnel domain; remove it if your users share their logs.
 
+To connect again, for example when the session has ended, call the steps again on the same tunnel, from `InitiateResolverConnection` on. To keep the connection to the resolver, begin with `InitiateKCPConn` instead. If the handshake fails, begin again with `InitiateKCPConn` or an earlier step. `InitiateResolverConnection`, `InitiateDNSPacketConn` and `InitiateKCPConn` close the layer that they replace and those above it, so all streams of the old session end, even if the handshake fails later. If one of these three returns an error, it has closed nothing. The other two replace nothing: a second `InitiateNoiseChannel` or `InitiateSmuxSession` on the same connection returns an error, and the session goes on.
+
 ### Managed API
 
 For standalone clients that need automatic session management and reconnection:

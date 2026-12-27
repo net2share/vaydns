@@ -9,6 +9,7 @@ import (
 	log "github.com/sirupsen/logrus"
 
 	"github.com/net2share/vaydns/dns"
+	"github.com/net2share/vaydns/turbotunnel"
 )
 
 // responses is a transport that receives some responses, and then ends.
@@ -43,10 +44,11 @@ func TestOldServer(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		queue := turbotunnel.NewQueuePacketConn(nil, 0, 0, "")
 		var out bytes.Buffer
 		old := log.StandardLogger().Out
 		log.SetOutput(&out)
-		(&DNSPacketConn{rrType: test.rrType}).recvLoop(&responses{list: [][]byte{msg, msg}}, nil)
+		(&DNSPacketConn{rrType: test.rrType, QueuePacketConn: queue}).recvLoop(&responses{list: [][]byte{msg, msg}}, nil)
 		log.SetOutput(old)
 		// Over UDP, the client must not take them for forged ones before that.
 		resp, err := dns.MessageFromWireFormat(msg)

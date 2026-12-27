@@ -183,7 +183,7 @@ func (c *UDPPacketConn) recvKept(s *keptSocket) {
 				continue
 			}
 			log.Debugf("udp worker: passing through error response (rcode=%d)", rcode)
-		} else if c.ignoreErrors && c.isAnswer != nil && !c.isAnswer(&resp) {
+		} else if isAnswer := c.isAnswer.Load(); c.ignoreErrors && isAnswer != nil && !(*isAnswer)(&resp) {
 			c.forgedStats.Record(dns.RcodeNoError)
 			continue
 		}
