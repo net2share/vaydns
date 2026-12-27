@@ -1,0 +1,27 @@
+// Package kcpcheck checks KCP packets before kcp-go gets them.
+package kcpcheck
+
+import (
+	"encoding/binary"
+
+	"github.com/xtaci/kcp-go/v5"
+)
+
+// Valid reports whether p is a plain KCP packet with segments that fit into it, so that
+// nothing depends on the checks of kcp-go, which are not the same on every system.
+// kcp-go has other packet types of its own, which no client or server sends.
+func Valid(p []byte) bool {
+	// The fifth byte is the command of the first segment.
+	if len(p) < kcp.IKCP_OVERHEAD || p[4] < kcp.IKCP_CMD_PUSH || p[4] > kcp.IKCP_CMD_WINS {
+		return false
+	}
+	for len(p) >= kcp.IKCP_OVERHEAD {
+		length := binary.LittleEndian.Uint32(p[20:])
+		p = p[kcp.IKCP_OVERHEAD:]
+		if uint64(length) > uint64(len(p)) {
+			return false
+		}
+		p = p[length:]
+	}
+	return true
+}

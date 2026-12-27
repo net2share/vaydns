@@ -4,12 +4,14 @@ import (
 	"context"
 	"encoding/binary"
 	"io"
+	"math"
 	"net"
 	"testing"
 	"time"
 
 	"github.com/net2share/vaydns/internal/smux"
 	"github.com/net2share/vaydns/noise"
+	"github.com/net2share/vaydns/turbotunnel"
 	"github.com/xtaci/kcp-go/v5"
 )
 
@@ -257,5 +259,48 @@ func TestHasData(t *testing.T) {
 		if got := hasData([]byte(test.packet), conv); got != test.expected {
 			t.Errorf("%x: got %v", test.packet, got)
 		}
+	}
+}
+
+// A segment that says it is longer than its packet does not get to KCP.
+func TestSegmentLengths(t *testing.T) {
+	addr := turbotunnel.DummyAddr{}
+	transport := turbotunnel.NewQueuePacketConn(addr, 0, 16, "")
+	defer transport.Close()
+	conn := livePacketConn{transport, newLiveness()}
+	kcpConn, err := kcp.NewConn2(addr, nil, 0, 0, conn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer kcpConn.Close()
+
+	// packet is a data segment of the session, which says that it has length
+	// bytes of data.
+	packet := func(length uint32) []byte {
+		p := make([]byte, kcp.IKCP_OVERHEAD, kcp.IKCP_OVERHEAD+1)
+		binary.LittleEndian.PutUint32(p, kcpConn.GetConv())
+		p[4] = kcp.IKCP_CMD_PUSH
+		binary.LittleEndian.PutUint16(p[6:], 64)
+		binary.LittleEndian.PutUint32(p[20:], length)
+		return append(p, 'x')
+	}
+	for _, length := range []uint32{2, math.MaxInt32, math.MaxInt32 + 1, math.MaxUint32} {
+		transport.QueueIncoming(packet(length), addr)
+	}
+	transport.QueueIncoming(packet(1), addr)
+	kcpConn.SetReadDeadline(time.Now().Add(20 * time.Second))
+	buf := make([]byte, 100)
+	if n, err := kcpConn.Read(buf); err != nil || string(buf[:n]) != "x" {
+		t.Errorf("got %q, %v", buf[:n], err)
+	}
+
+	// The same, without KCP, which would refuse them too where int has 64 bits.
+	other := turbotunnel.NewQueuePacketConn(addr, 0, 16, "")
+	defer other.Close()
+	other.QueueIncoming(packet(2), addr)
+	other.QueueIncoming(packet(1), addr)
+	n, _, err := livePacketConn{other, newLiveness()}.ReadFrom(buf)
+	if err != nil || binary.LittleEndian.Uint32(buf[20:n]) != 1 {
+		t.Errorf("got %x, %v", buf[:n], err)
 	}
 }
