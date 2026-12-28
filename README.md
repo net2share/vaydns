@@ -342,6 +342,8 @@ The client uses [uTLS](https://github.com/refraction-networking/utls) to disguis
 
 The client chooses one of them at random when it starts. If the TLS handshake fails, it tries the others from the list, and keeps the first one that works. It looks for another one only if that one fails for 20 seconds. A single fingerprint is never replaced.
 
+With `-dot`, the client leaves out the list of HTTP versions that browsers send, because some resolvers, such as Knot Resolver, refuse it. The rest is as with `-doh`.
+
 With `none`, DoH goes through the proxy from the environment variable `HTTPS_PROXY`, if there is one, and the log says so. With a fingerprint, the client connects directly. For a DoH URL with `http://`, it uses `HTTP_PROXY` in both cases.
 
 Run `./vaydns-client -help` to see all available fingerprint names and the default list. The names `Chrome`, `Firefox`, `iOS`, and `Safari` stand for the newest version that uTLS has.

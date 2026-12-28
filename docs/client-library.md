@@ -131,6 +131,8 @@ With a fingerprint, so also by default, DoH does not use `http.DefaultTransport`
 
 Programs for v0.2.9 set a single fingerprint in `UTLSClientHelloID`. That still works if `Fingerprints` is empty, but a tunnel with neither of them now looks like a browser and not like a Go program, and DoH no longer uses `http.DefaultTransport`, as described above. `SampleUTLSDistribution("none")` returns `&utls.HelloGolang`, which means the same as `none`. `UTLSLookup` still returns nil for `none` and for unknown names, which now means the default list, so use `Fingerprints` instead.
 
+Over DoT, the list of HTTP versions that browsers send is left out, because some resolvers, such as Knot Resolver, refuse it.
+
 ## VPN apps and other cores
 
 By default, the library opens its own sockets to the resolver. An app that is a VPN itself, or a part of a larger program, often has to change that. There are three ways. With each of them, the client reconnects and ignores forged answers as usual.
