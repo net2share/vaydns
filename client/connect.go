@@ -142,6 +142,11 @@ func (t *Tunnel) Dial(ctx context.Context) (net.Conn, error) {
 // MaxStreams. An error of ln that is temporary (net.Error has a method for that), such as too
 // many open files, does not end Serve: it tries again after SessionCheckInterval.
 //
+// When the server has finished a connection, the program sees its end. When the session is lost
+// or Serve ends before that, the program gets an error over TCP, connection reset by peer, after
+// all data that has arrived. So it does not take a part of a download for all of it. Unix
+// sockets have no such error.
+//
 // Serve returns when ctx is done, with its cause (see context.Cause), when ln fails or is
 // closed, with that error, or because of Close, always with an error that matches
 // net.ErrClosed. It closes ln, once, and all connections that it has accepted. If the last

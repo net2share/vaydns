@@ -1,6 +1,7 @@
 package client
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"io"
@@ -12,6 +13,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/net2share/vaydns/internal/cut"
 	"github.com/net2share/vaydns/internal/smux"
 )
 
@@ -182,9 +184,10 @@ func checkFreeFiles(n int) error {
 // handle forwards a connection through a stream and closes it. If there is no session, or
 // if it ends before the stream is open, it waits for the next one.
 func (f *forwarder) handle(ctx context.Context, local net.Conn, waited bool) {
+	guard := cut.NewGuard(local)
 	// The local program may have stopped reading, which would block the copy.
-	defer context.AfterFunc(ctx, func() { local.Close() })()
-	defer local.Close()
+	defer context.AfterFunc(ctx, func() { guard.Close() })()
+	defer guard.Close()
 	leaveRoom := sync.OnceFunc(func() { <-f.room })
 	defer leaveRoom()
 	defer f.open.Add(-1) // before leaveRoom, so that there are never more than maxWaiting
@@ -204,11 +207,12 @@ func (f *forwarder) handle(ctx context.Context, local net.Conn, waited bool) {
 				early.wait(d)
 			}
 		}
-		if s == nil && !f.wait(ctx, early, ready) {
+		if s == nil && !f.wait(ctx, early, ready) && ctx.Err() != nil {
 			return
 		}
 		if early != nil {
 			if _, useful := early.state(); !useful { // the program has given up
+				guard.Finished()
 				return
 			}
 		}
@@ -229,7 +233,7 @@ func (f *forwarder) handle(ctx context.Context, local net.Conn, waited bool) {
 		}
 		name := streamName(s.conn.GetConv(), stream)
 		f.log.Debugf("%s ready", name)
-		forward(local, from, stream, func(format string, args ...any) {
+		forward(ctx, local, guard, from, stream, func(format string, args ...any) {
 			connectionLogf(f.log)(name+" "+format, args...)
 		})
 		stream.Close()
@@ -286,23 +290,39 @@ func pause(ctx context.Context, d time.Duration) {
 }
 
 // forward copies data in both directions between a local connection and a stream, until both
-// have ended. It reads from the reader from, not from local.
-func forward(local net.Conn, from io.Reader, stream *smux.Stream, logf func(format string, args ...any)) {
+// have ended. It reads from the reader from, not from local. If the stream ends although the
+// server has not finished, it delivers what has arrived and then resets the connection, or, if
+// guard is nil, ends it like any other. It does not wait for the program when ctx is done.
+func forward(ctx context.Context, local net.Conn, guard *cut.Guard, from io.Reader, stream *smux.Stream, logf func(format string, args ...any)) {
 	var wg sync.WaitGroup
+	var ended atomic.Bool // whether the program has ended the connection, and with it the stream
 	wg.Go(func() {
-		_, err := io.Copy(stream, from)
+		src := &cut.Reader{R: from}
+		_, err := io.Copy(stream, src)
 		if shouldLogCopyError(err) {
 			logf("copy stream←local: %v", err)
 		}
+		if err != nil && src.Err == nil {
+			return // the stream has ended, but the program may not have got everything yet
+		}
+		ended.Store(true)
 		if c, ok := local.(interface{ CloseRead() error }); ok {
 			c.CloseRead()
 		}
 		stream.Close()
 	})
 	wg.Go(func() {
-		_, err := io.Copy(local, stream)
-		if shouldLogCopyError(err) {
+		localErr, streamErr := cut.Copy(local, stream)
+		if err := cmp.Or(localErr, streamErr); shouldLogCopyError(err) {
 			logf("copy local←stream: %v", err)
+		}
+		if streamErr != nil && !ended.Load() && guard != nil {
+			guard.WaitDelivered(ctx)
+			guard.Close()
+			return
+		}
+		if localErr == nil && guard != nil {
+			guard.Finished()
 		}
 		endLocal(local)
 	})

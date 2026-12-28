@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"os"
 	"strings"
 	"sync"
 	"syscall"
@@ -15,6 +16,7 @@ import (
 
 	"github.com/xtaci/kcp-go/v5"
 
+	"github.com/net2share/vaydns/internal/cut"
 	"github.com/net2share/vaydns/internal/smux"
 	"github.com/net2share/vaydns/turbotunnel"
 )
@@ -354,5 +356,97 @@ func TestEarlyReader(t *testing.T) {
 				t.Errorf("got %d bytes and %v, expected %d", len(data), err, len(expected))
 			}
 		})
+	}
+}
+
+// Only the loss of the session is an error for a local program, also while it sends something:
+// then both directions fail, in any order. It gets what has arrived before.
+func TestForwardLostSession(t *testing.T) {
+	const size = 100_000
+	for i := range 60 {
+		lose := i%3 != 0
+		s, _ := echoSession(t)
+		stream, err := s.OpenStream()
+		if err != nil {
+			t.Fatal(err)
+		}
+		ln := mustListen(t)
+		program := program(t, ln, "")
+		local, err := ln.Accept()
+		if err != nil {
+			t.Fatal(err)
+		}
+		guard := cut.NewGuard(local)
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			forward(t.Context(), local, guard, local, stream, t.Logf)
+			guard.Close()
+		}()
+		program.SetDeadline(time.Now().Add(20 * time.Second))
+		program.Write(make([]byte, size))
+		if lose {
+			got := 0
+			for buf := make([]byte, 1000); got < size/2; {
+				n, err := program.Read(buf)
+				if err != nil {
+					t.Fatal(err)
+				}
+				got += n
+			}
+			time.Sleep(time.Duration(i) * 20 * time.Microsecond)
+			s.Close()
+		} else {
+			program.Write([]byte(".")) // the server ends the connection
+		}
+		if _, err := io.Copy(io.Discard, program); (err != nil) != lose || errors.Is(err, os.ErrDeadlineExceeded) {
+			t.Fatalf("the session is lost: %v, but the program sees %v", lose, err)
+		}
+		<-done
+	}
+}
+
+// It is no regular end either if an upload stands still at that moment: the program has not
+// ended it.
+func TestForwardLostSessionDuringUpload(t *testing.T) {
+	for range 30 { // both directions fail at the same time
+		loseUpload(t)
+	}
+}
+
+func loseUpload(t *testing.T) {
+	t.Helper()
+	clientConn, serverConn := net.Pipe()
+	settings := &Tunnel{KeepAlive: time.Second, IdleTimeout: time.Minute}
+	server, err := smux.Server(serverConn, settings.smuxConfig()) // it reads nothing
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer server.Close()
+	sess, err := smux.Client(clientConn, settings.smuxConfig())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sess.Close()
+	stream, err := sess.OpenStream()
+	if err != nil {
+		t.Fatal(err)
+	}
+	ln := mustListen(t)
+	program := program(t, ln, "")
+	local, err := ln.Accept()
+	if err != nil {
+		t.Fatal(err)
+	}
+	guard := cut.NewGuard(local)
+	go func() { forward(t.Context(), local, guard, local, stream, t.Logf); guard.Close() }()
+	program.SetDeadline(time.Now().Add(20 * time.Second))
+	if _, err := program.Write(make([]byte, 400_000)); err != nil { // more than a stream takes
+		t.Fatal(err)
+	}
+	time.Sleep(20 * time.Millisecond)
+	sess.Close()
+	if _, err := io.Copy(io.Discard, program); err == nil || errors.Is(err, os.ErrDeadlineExceeded) {
+		t.Fatalf("the program sees %v", err)
 	}
 }

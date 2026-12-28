@@ -39,7 +39,19 @@ func newServer(t *testing.T, serve func(net.Conn)) (resolverAddr, pubkey string)
 	return newServerWithKey(t, privkey, serve), hex.EncodeToString(noise.PubkeyFromPrivkey(privkey))
 }
 
+func newServerWithTimeout(t *testing.T, idleTimeout time.Duration, serve func(net.Conn)) (resolverAddr, pubkey string) {
+	privkey, err := noise.GeneratePrivkey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return startServerWith(t, privkey, idleTimeout, serve), hex.EncodeToString(noise.PubkeyFromPrivkey(privkey))
+}
+
 func newServerWithKey(t *testing.T, privkey []byte, serve func(net.Conn)) (resolverAddr string) {
+	return startServerWith(t, privkey, defaultIdleTimeout, serve)
+}
+
+func startServerWith(t *testing.T, privkey []byte, idleTimeout time.Duration, serve func(net.Conn)) (resolverAddr string) {
 	upstream, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -66,7 +78,7 @@ func newServerWithKey(t *testing.T, privkey []byte, serve func(net.Conn)) (resol
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { dnsConn.Close() })
-	go run(privkey, domain, upstream.Addr().String(), dnsConn, nil, nil, defaultIdleTimeout, defaultKeepAlive,
+	go run(privkey, domain, upstream.Addr().String(), dnsConn, nil, nil, idleTimeout, min(defaultKeepAlive, idleTimeout/5),
 		100, 100, turbotunnel.QueueOverflowDrop, turbotunnel.WireConfig{})
 	return dnsConn.LocalAddr().String()
 }
@@ -535,8 +547,8 @@ func TestOutage(t *testing.T) {
 		t.Helper()
 		outage.Store(true)
 		waiting.SetDeadline(time.Now().Add(20 * time.Second))
-		if _, err := io.Copy(io.Discard, waiting); err != nil {
-			t.Fatalf("the session does not end: %v", err)
+		if _, err := io.Copy(io.Discard, waiting); err == nil || errors.Is(err, os.ErrDeadlineExceeded) {
+			t.Fatalf("the session does not end, or not with an error: %v", err)
 		}
 	}
 	endSession()

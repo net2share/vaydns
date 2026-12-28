@@ -125,6 +125,7 @@ if err != nil && ctx.Err() == nil {
 - Connections that arrive during an outage wait for the next session. Those that programs give up in the meantime are dropped.
 - The pause between two attempts grows from `ReconnectMinDelay` (1 s) to `ReconnectMaxDelay` (30 s). While a connection waits, it is at most 5 seconds. A new call of `Serve` does not take over a long pause: it connects at once, or, if the last attempt has just failed, `ReconnectMinDelay` after that began.
 - With `MaxStreams`, more connections wait until one of the others ends. The log says so.
+- When the session is lost during a transfer, or the tunnel is closed, the program gets what has arrived and then an error, `connection reset by peer`. So it does not take a part of a download for all of it. This is only so over TCP: a Unix socket just ends.
 
 `tunnel.ListenAndServe("127.0.0.1:7000")` does the same with a port of its own, until `Close`. The address must not be empty; `:7000` listens on all networks. It is older than `Serve`: without a `Logger`, it logs with [logrus](https://github.com/sirupsen/logrus).
 

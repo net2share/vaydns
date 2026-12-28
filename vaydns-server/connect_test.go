@@ -508,6 +508,7 @@ func TestDialFails(t *testing.T) {
 				t.Errorf("returned %v instead of the same error", err)
 			}
 		}
+		waitFor(t, "the state", func() bool { return len(s.all()) > 0 }) // OnState does not hold up Dial
 		if got := s.all(); len(got) != 1 || got[0] != (state{client.StateDisconnected, first}) {
 			t.Errorf("states: %v", got)
 		}
