@@ -1,11 +1,13 @@
 package client
 
 import (
+	"bytes"
 	"context"
 	"encoding/binary"
 	"io"
 	"math"
 	"net"
+	"slices"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
@@ -505,5 +507,214 @@ func TestLostTime(t *testing.T) {
 	live.serverLost()
 	if live.lost.Load() != 0 {
 		t.Error("the end of the session was noted without a session")
+	}
+}
+
+// readyPacketConn receives a value from ready when KCP has taken a packet, and at the start.
+type readyPacketConn struct {
+	net.PacketConn
+	ready chan struct{}
+}
+
+func (c readyPacketConn) ReadFrom(p []byte) (int, net.Addr, error) {
+	c.ready <- struct{}{}
+	return c.PacketConn.ReadFrom(p)
+}
+
+// After an outage, resolvers answer the queries that they could not pass on before. KCP must
+// not take their age for the time that the path needs, or it waits for seconds before it
+// repeats what gets lost.
+func TestTimeAfterOutage(t *testing.T) {
+	queue, live := turbotunnel.NewQueuePacketConn(turbotunnel.DummyAddr{}, 0, 0, ""), newLiveness()
+	defer queue.Close()
+	live.datagrams.Store(true)
+	ready := make(chan struct{}, 1)
+	conn, err := kcp.NewConn2(turbotunnel.DummyAddr{}, nil, 0, 0, readyPacketConn{livePacketConn{queue, live}, ready})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	conn.SetNoDelay(0, 10, 0, 1)
+	live.conv.Store(conn.GetConv())
+	<-ready
+
+	// ack acknowledges the next packet as if it had been sent earlier, and returns what KCP
+	// expects then.
+	sn := uint32(0)
+	ack := func(age time.Duration) (srtt int32) {
+		t.Helper()
+		if _, err := conn.Write([]byte("x")); err != nil {
+			t.Fatal(err)
+		}
+		p := mustSend(t, queue.OutgoingQueue(turbotunnel.DummyAddr{}), "KCP does not send")
+		for binary.LittleEndian.Uint32(p[12:]) != sn { // an older one again
+			p = mustSend(t, queue.OutgoingQueue(turbotunnel.DummyAddr{}), "KCP does not send")
+		}
+		sn++
+		p = p[:kcp.IKCP_OVERHEAD:kcp.IKCP_OVERHEAD]
+		p[4] = kcp.IKCP_CMD_ACK
+		binary.LittleEndian.PutUint32(p[8:], binary.LittleEndian.Uint32(p[8:])-uint32(age.Milliseconds()))
+		binary.LittleEndian.PutUint32(p[16:], sn)
+		binary.LittleEndian.PutUint32(p[20:], 0)
+		queue.QueueIncoming(p, turbotunnel.DummyAddr{})
+		select {
+		case <-ready:
+		case <-time.After(10 * time.Second):
+			t.Fatal("KCP does not take the packet")
+		}
+		return conn.GetSRTT()
+	}
+	const long = 2 * silentTime
+	silence := func() { live.last, live.resumed = live.last.Add(-long), live.resumed.Add(-long) }
+
+	before := ack(400 * time.Millisecond)
+	if before < 400 {
+		t.Fatalf("%d ms, expected 400", before)
+	}
+	for range 2 {
+		silence()
+		for range 3 {
+			if srtt := ack(3 * time.Second); srtt != before {
+				t.Fatalf("%d ms after an answer from the time of the outage, before %d", srtt, before)
+			}
+		}
+		time.Sleep(20 * time.Millisecond) // more than a tick of any clock
+		after := ack(0)
+		if after >= before {
+			t.Fatalf("%d ms after a fast answer, before %d", after, before)
+		}
+		before = after
+	}
+
+	// A few late answers do not count at other times either.
+	live.resumed = live.resumed.Add(-long)
+	for range 2 {
+		if srtt := ack(time.Second); srtt != before {
+			t.Fatalf("%d ms after a late answer, before %d", srtt, before)
+		}
+	}
+
+	// If the path has become slow, there may be a silence before every answer.
+	after := before
+	for range 20 {
+		silence()
+		after = ack(long - silentTime/2)
+	}
+	if after < 1000 {
+		t.Errorf("%d ms after 20 slow answers", after)
+	}
+	// Then such a silence is not unusual any more.
+	resumed := live.resumed
+	silence()
+	ack(long - silentTime/2)
+	if expected := resumed.Add(-long); live.resumed != expected {
+		t.Errorf("a silence as long as the path needs counts as an outage")
+	}
+}
+
+func TestUsualAge(t *testing.T) {
+	const ms = time.Millisecond
+	l := newLiveness()
+	for i, test := range []struct {
+		n     int // so many times
+		age   time.Duration
+		usual bool
+	}{
+		{1, 2000 * ms, true}, // the path can be slow from the start
+		{1, 4100 * ms, false},
+		{1, 4000 * ms, true},
+		{40, 100 * ms, true},
+		{1, 300 * ms, true},
+		{1, 301 * ms, false},
+		{16, 1000 * ms, false}, // not yet more than half of the last ones
+		{40, 1000 * ms, true},
+		{16, 5000 * ms, false},
+		{40, 5000 * ms, true},
+		{40, 100 * ms, true},
+		{1, 301 * ms, false},
+	} {
+		for j := range test.n {
+			if usual := l.isUsual(test.age); usual != test.usual {
+				t.Errorf("line %d, age %d of %v: usual %v", i, j, test.age, usual)
+			}
+		}
+	}
+	if len(l.ages) != lastAges {
+		t.Errorf("%d ages", len(l.ages))
+	}
+}
+
+func TestSkipLateTime(t *testing.T) {
+	const conv, clock = 7, 100_000 // of KCP, in ms
+	segment := func(cmd byte, ts, sn, una uint32) []byte {
+		p := kcpPacket(conv, sn)[:kcp.IKCP_OVERHEAD]
+		p[4] = cmd
+		binary.LittleEndian.PutUint32(p[8:], ts)
+		binary.LittleEndian.PutUint32(p[16:], una)
+		binary.LittleEndian.PutUint32(p[20:], 0)
+		return p
+	}
+	old, late := segment(kcp.IKCP_CMD_ACK, clock-3000, 9, 5), segment(kcp.IKCP_CMD_ACK, clock+10, 9, 5)
+	data := segment(kcp.IKCP_CMD_PUSH, 1<<29, 0, 5)
+	nothing := segment(kcp.IKCP_CMD_ACK, clock-3000+1<<30, 4, 5) // for data before 5, from the future
+	for _, test := range []struct {
+		name string
+		p    []byte
+		room int
+		skip bool
+	}{
+		{"an old acknowledgement", old, kcp.IKCP_OVERHEAD, true},
+		{"an old one before data", slices.Concat(old, data), kcp.IKCP_OVERHEAD, true},
+		{"the last one is old", slices.Concat(late, old), kcp.IKCP_OVERHEAD, true},
+		{"the last one is new", slices.Concat(old, late), kcp.IKCP_OVERHEAD, false},
+		{"only data", data, kcp.IKCP_OVERHEAD, false},
+		{"no room", old, kcp.IKCP_OVERHEAD - 1, false},
+		{"KCP does not read as far as that", append(slices.Clone(old), 0), kcp.IKCP_OVERHEAD, false},
+	} {
+		now := time.Now()
+		l := newLiveness()
+		l.datagrams.Store(true)
+		// What KCP sent last begins with an acknowledgement, which has a time of the server.
+		l.sent, l.sentAt = slices.Concat(segment(kcp.IKCP_CMD_ACK, 1<<29, 0, 1), segment(kcp.IKCP_CMD_PUSH, clock, 1, 1)), now
+		l.last, l.measured = now.Add(-2*silentTime), true
+		buf := append(slices.Clone(test.p), make([]byte, test.room)...)
+		n := l.skipLateTime(buf, len(test.p), now)
+		expected := test.p
+		if test.skip {
+			expected = slices.Concat(test.p, nothing)
+		}
+		if !bytes.Equal(buf[:n], expected) {
+			t.Errorf("%s: % x, expected % x", test.name, buf[:n], expected)
+		}
+	}
+}
+
+// Over a connection to the resolver, high ages mean that too much waits.
+func TestLateTimeOnlyOverUDP(t *testing.T) {
+	addr := turbotunnel.DummyAddr{}
+	queue := turbotunnel.NewQueuePacketConn(addr, 0, 0, "")
+	defer queue.Close()
+	for _, test := range []struct {
+		conn net.PacketConn
+		udp  bool
+	}{
+		{&UDPPacketConn{}, true}, {&net.UDPConn{}, true}, {&reopeningConn{}, true}, {&redialingConn{}, true},
+		{&TLSPacketConn{}, false}, {&HTTPPacketConn{}, false}, {&resolverConn{}, false},
+	} {
+		tunnel := withSettings(&Tunnel{})
+		conn, live, err := tunnel.openKCP(&transport{remoteAddr: addr, resolverConn: test.conn, dnsPacketConn: &DNSPacketConn{QueuePacketConn: queue}}, 100)
+		if err != nil {
+			t.Fatal(err)
+		}
+		conn.Close()
+		now := time.Now()
+		live.sent, live.sentAt = kcpPacket(1, 1), now
+		live.last, live.measured = now.Add(-2*silentTime), true
+		ack := kcpPacket(1, 1)[:kcp.IKCP_OVERHEAD]
+		ack[4] = kcp.IKCP_CMD_ACK
+		binary.LittleEndian.PutUint32(ack[20:], 0)
+		if skipped := live.skipLateTime(append(ack, make([]byte, 100)...), len(ack), now) != len(ack); skipped != test.udp {
+			t.Errorf("%T: skipped %v", test.conn, skipped)
+		}
 	}
 }

@@ -1,6 +1,7 @@
 package client
 
 import (
+	"context"
 	"encoding/binary"
 	"errors"
 	"net"
@@ -145,6 +146,198 @@ func TestPauseWithoutAnswers(t *testing.T) {
 	}
 }
 
+// After a forged answer, the worker goes on with the next query at once, as often as there are
+// real answers. The real one can still arrive.
+func TestForgedAnswer(t *testing.T) {
+	for name, forge := range map[string]func(r *testResolver, addr net.Addr){
+		"NXDOMAIN":     func(r *testResolver, addr net.Addr) { r.answer(addr, 1, dns.RcodeNameError) },
+		"wrong answer": func(r *testResolver, addr net.Addr) { r.answer(addr, 1, dns.RcodeNoError) },
+		"truncated":    func(r *testResolver, addr net.Addr) { r.answer(addr, 1, 0x0200) },
+	} {
+		r := newTestResolver(t, nil)
+		isAnswer := func(resp *dns.Message) bool { return resp.ID == 2 || resp.Flags&0x0200 != 0 }
+		r.c.isAnswer.Store(&isAnswer)
+		forge = func(forge func(r *testResolver, addr net.Addr)) func(r *testResolver, addr net.Addr) {
+			return func(r *testResolver, addr net.Addr) {
+				forge(r, addr)
+				if name == "truncated" && r.received() != 1 { // the session has to know
+					t.Error("a truncated answer is not passed on")
+				}
+			}
+		}(forge)
+		start := time.Now()
+		const rounds = 30
+		for i := range rounds {
+			first := r.query()
+			forge(r, first)
+			second := r.query()
+			if d := time.Since(start); d > rounds*testUDPTimeout/2 {
+				t.Fatalf("%s: %d rounds took %v", name, i, d)
+			}
+			for _, addr := range []net.Addr{first, second} {
+				r.answer(addr, 2, dns.RcodeNoError)
+				if id := r.received(); id != 2 {
+					t.Fatalf("%s: received answer %d, expected 2", name, id)
+				}
+			}
+		}
+
+		// Without real answers, the worker waits and pauses as without any.
+		forge(r, r.query())
+		start = time.Now()
+		for range 3 {
+			forge(r, r.query())
+		}
+		addr := r.query()
+		if d, least := time.Since(start), 3*testUDPTimeout+300*time.Millisecond; d < least {
+			t.Errorf("%s: three queries with forged answers only took %v, expected at least %v", name, d, least)
+		}
+
+		// One real answer is enough again.
+		r.answer(addr, 2, dns.RcodeNoError)
+		r.received()
+		start = time.Now()
+		forge(r, r.query())
+		r.query()
+		if d := time.Since(start); d > testUDPTimeout {
+			t.Errorf("%s: after a real answer, the worker went on after %v", name, d)
+		}
+	}
+}
+
+// A truncated response that has a record all the same is a real one: the session uses its data. So
+// the next query follows at once, however many of these there are.
+func TestTruncatedAnswerWithData(t *testing.T) {
+	r := newTestResolver(t, nil)
+	isAnswer := func(*dns.Message) bool { return true }
+	r.c.isAnswer.Store(&isAnswer)
+	response := (&dns.Message{
+		ID: 1, Flags: 0x8000 | 0x0200,
+		Answer: []dns.RR{{Type: dns.RRTypeTXT, Class: dns.ClassIN, Data: []byte("\x01x")}},
+	})
+	p, err := response.WireFormat()
+	if err != nil {
+		t.Fatal(err)
+	}
+	start := time.Now()
+	const rounds = 20
+	for i := range rounds {
+		if _, err := r.WriteTo(p, r.query()); err != nil {
+			t.Fatal(err)
+		}
+		if id := r.received(); id != 1 {
+			t.Fatalf("received answer %d, expected 1", id)
+		}
+		if d := time.Since(start); d > rounds*testUDPTimeout/2 {
+			t.Fatalf("%d queries took %v", i+1, d)
+		}
+	}
+}
+
+// When there is a forged answer before each real one, no real one gets lost, even if there are
+// many more queries than sockets for late answers.
+func TestForgedAnswersFirst(t *testing.T) {
+	resolver, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resolver.Close()
+	const workers, queries = 10, 100
+	c, _, err := NewUDPPacketConn(resolver.LocalAddr(), nil, workers, time.Second, true, queries, turbotunnel.QueueOverflowDrop)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	r := &testResolver{resolver, t, c}
+	go func() {
+		buf := make([]byte, 100)
+		for {
+			_, addr, err := resolver.ReadFrom(buf)
+			if err != nil {
+				return
+			}
+			id := binary.BigEndian.Uint16(buf)
+			r.answer(addr, id, dns.RcodeNameError)
+			time.AfterFunc(100*time.Millisecond, func() { r.answer(addr, id, dns.RcodeNoError) })
+		}
+	}()
+	for id := range uint16(queries) {
+		c.WriteTo(binary.BigEndian.AppendUint16(nil, id), resolver.LocalAddr())
+	}
+	got := make(map[uint16]bool)
+	for len(got) < queries {
+		got[r.received()] = true
+	}
+	if limit := c.maxCredit(); limit != workers/2 || c.credit.Load() > limit {
+		t.Errorf("%d workers may go on, expected at most %d", c.credit.Load(), workers/2)
+	}
+}
+
+type deadlineConn struct {
+	net.PacketConn
+	deadlines chan time.Time
+}
+
+func (c deadlineConn) SetReadDeadline(t time.Time) error {
+	c.deadlines <- t
+	return c.PacketConn.SetReadDeadline(t)
+}
+
+// The real answer may come as late as without a forged one before it.
+func TestDeadlineAfterForgedAnswer(t *testing.T) {
+	for timeout, expected := range map[time.Duration]time.Duration{testUDPTimeout: lateAnswerTime, 20 * time.Second: 20 * time.Second} {
+		resolver, err := net.ListenPacket("udp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resolver.Close()
+		deadlines := make(chan time.Time, 10)
+		open := func(context.Context) (net.PacketConn, error) {
+			conn, err := net.ListenPacket("udp", "127.0.0.1:0")
+			return deadlineConn{conn, deadlines}, err
+		}
+		c := newUDPPacketConn(context.Background(), resolver.LocalAddr(), open, false, 1, timeout, true, connectOptions{queueSize: 32})
+		defer c.Close()
+		r := &testResolver{resolver, t, c}
+		start := time.Now()
+		r.answer(r.query(), 1, dns.RcodeNameError)
+		<-deadlines // for the first answer
+		if d := <-deadlines; d.Before(start.Add(expected)) || d.After(time.Now().Add(expected)) {
+			t.Errorf("timeout %v: until %v after the query, expected %v", timeout, d.Sub(start), expected)
+		}
+	}
+}
+
+// It does not change whether the worker pauses after the next query.
+func TestNoPauseWithLateAndForgedAnswers(t *testing.T) {
+	r := newTestResolver(t, nil)
+	const rounds = 8
+	start := time.Now()
+	for range rounds {
+		late := r.query()
+		forged := r.query()
+		r.answer(late, 1, dns.RcodeNoError)
+		r.received()
+		r.answer(forged, 1, dns.RcodeNameError)
+	}
+	if d := time.Since(start); d > 40*testUDPTimeout {
+		t.Errorf("%v, expected about %v", d, rounds*testUDPTimeout)
+	}
+}
+
+// With SERVFAIL or REFUSED, the resolver may have too much to do.
+func TestPauseAfterError(t *testing.T) {
+	for _, rcode := range []uint16{dns.RcodeServerFailure, dns.RcodeRefused} {
+		r := newTestResolver(t, nil)
+		start := time.Now()
+		r.answer(r.query(), 1, rcode)
+		r.query()
+		if d, least := time.Since(start), testUDPTimeout+100*time.Millisecond; d < least {
+			t.Errorf("RCODE %d: the next query came after %v, expected at least %v", rcode, d, least)
+		}
+	}
+}
+
 // When answers come in time, a single lost query is enough for a pause: the path may
 // be full.
 func TestPauseAfterLoss(t *testing.T) {
@@ -222,7 +415,7 @@ func TestLateSocketsAreLimited(t *testing.T) {
 	for i, addr := range addrs {
 		r.answer(addr, uint16(i), dns.RcodeNoError)
 	}
-	const limit = 2 // twice the number of workers
+	const limit = 3 // three times the number of workers
 	for i := len(addrs) - limit; i < len(addrs); i++ {
 		if id := r.received(); id < uint16(len(addrs)-limit) {
 			t.Errorf("received answer %d, expected only the last %d", id, limit)

@@ -914,6 +914,7 @@ func (t *Tunnel) initiateKCPConn(mtu int) (int, error) {
 func (t *Tunnel) openKCP(tr *transport, mtu int) (*kcp.UDPSession, *liveness, error) {
 	live := newLiveness()
 	live.log = t.logger()
+	live.datagrams.Store(overUDP(tr.resolverConn))
 	conn, err := kcp.NewConn2(tr.remoteAddr, nil, 0, 0, livePacketConn{tr.dnsPacketConn, live})
 	if err != nil {
 		return nil, nil, fmt.Errorf("opening KCP conn: %w", err)

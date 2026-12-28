@@ -304,6 +304,8 @@ a new socket for each query.
 .It Fl udp-timeout Ar DURATION
 Per-query UDP response timeout.
 Then the worker goes on with the next query.
+After a forged response (NXDOMAIN, or without an error but also without an answer of the
+tunnel server), it goes on at once, but only as often as there are real answers.
 A response that arrives within 5 seconds of the query can still be used.
 Only applies when using
 .Fl udp
@@ -327,8 +329,7 @@ are ignored.
 Accept the first response, also an error (SERVFAIL, NXDOMAIN, REFUSED)
 or an empty one, instead of dropping such responses as forged.
 By default, they are silently dropped,
-and the worker keeps waiting for an answer of the tunnel server until
-.Fl udp-timeout .
+and an answer of the tunnel server that arrives after them can still be used.
 .
 .It Fl utls Oo
 .Op Ar weight Ns Sy * Ns

@@ -2,6 +2,7 @@ package client
 
 import (
 	"net"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -39,13 +40,15 @@ type keptSocket struct {
 type keptQuery struct {
 	id       uint16
 	answered *atomic.Bool
-	done     chan struct{} // closed when the answer arrives
+	forged   bool       // whether done has got errForged
+	done     chan error // gets nil when the answer arrives, and maybe errForged before
 }
 
 // sendKept sends a query from the socket of the worker, which it opens if there
 // is none, and waits for the answer with the ID of the query. It leaves the
 // socket after perSocket queries, or if nothing answers on it, unless perSocket
-// is keepSocket. Returns an error if the query could not be sent or the socket failed.
+// is keepSocket. Returns an error if the query could not be sent or the socket failed,
+// and errForged.
 func (c *UDPPacketConn) sendKept(kept **keptSocket, p []byte, answered *atomic.Bool) error {
 	s := *kept
 	*kept = nil
@@ -71,7 +74,7 @@ func (c *UDPPacketConn) sendKept(kept **keptSocket, p []byte, answered *atomic.B
 		go c.recvKept(s)
 	}
 
-	query := keptQuery{answered: answered, done: make(chan struct{})}
+	query := keptQuery{answered: answered, done: make(chan error, 2)}
 	if len(p) >= 2 {
 		query.id = uint16(p[0])<<8 | uint16(p[1])
 	}
@@ -92,8 +95,9 @@ func (c *UDPPacketConn) sendKept(kept **keptSocket, p []byte, answered *atomic.B
 	}
 	timeout := time.NewTimer(c.responseTimeout)
 	defer timeout.Stop()
+	var forged error
 	select {
-	case <-query.done:
+	case forged = <-query.done:
 	case <-timeout.C:
 	case <-c.Closed():
 		c.closeKept(s)
@@ -105,13 +109,13 @@ func (c *UDPPacketConn) sendKept(kept **keptSocket, p []byte, answered *atomic.B
 	}
 	if c.perSocket != keepSocket && (s.sent >= c.perSocket || s.silent.Load() >= silentQueries) {
 		c.leave(s, sent.Add(lateAnswerTime))
-		return nil
+		return forged
 	}
 	c.closing.Lock()
 	c.idle[s] = true
 	c.closing.Unlock()
 	*kept = s
-	return nil
+	return forged
 }
 
 // takeKept takes the socket of a worker for its next query. It returns false if
@@ -174,19 +178,28 @@ func (c *UDPPacketConn) recvKept(s *keptSocket) {
 		}
 
 		id, ok := c.usable(buf[:n])
-		if !ok {
+		hasData := ok && !c.isTruncated(buf[:n])
+		if hasData {
+			c.earn()
+		}
+		if ok {
+			s.silent.Store(0)
+			c.QueueIncoming(buf[:n], c.remoteAddr)
+		}
+		if !hasData && !isForged(buf[:n]) {
 			continue
 		}
-		s.silent.Store(0)
-		c.QueueIncoming(buf[:n], c.remoteAddr)
 
 		s.mu.Lock()
-		for i, query := range s.waiting {
-			if query.id == id {
+		if i := slices.IndexFunc(s.waiting, func(query keptQuery) bool { return query.id == id }); i >= 0 {
+			query := &s.waiting[i]
+			if hasData {
 				query.answered.Store(true)
-				close(query.done)
-				s.waiting = append(s.waiting[:i], s.waiting[i+1:]...)
-				break
+				query.done <- nil
+				s.waiting = slices.Delete(s.waiting, i, i+1)
+			} else if !query.forged && c.mayGoOn() {
+				query.forged = true
+				query.done <- errForged
 			}
 		}
 		if s.left && len(s.waiting) == 0 {
