@@ -232,8 +232,8 @@ Maximum total QNAME length in wire format.
 Many resolvers drop queries with longer names than the default.
 Some need even shorter ones, such as 80 or 61,
 which makes uploads much slower;
-61 needs a tunnel domain of at most 11 characters, or 14 with
-.Fl clientid-size Cm 2 .
+61 needs a tunnel domain of at most 14 characters, or 11 if the server has
+.Fl clientid-size Cm 4 .
 Default:
 .Cm 101
 (or
@@ -390,6 +390,7 @@ if the server answers without data.
 After two connections in a row with 2 bytes, the next one begins with them.
 Until then, connecting to an old server takes about two round trips
 and 0.1 seconds longer.
+If the tunnel domain is too long for 4 bytes, the client uses only 2.
 Default:
 .Cm 0 .
 Ignored when

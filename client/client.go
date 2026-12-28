@@ -252,8 +252,8 @@ type TunnelServer struct {
 	DnsttCompat bool
 
 	// ClientIDSize is the ClientID size in bytes (default: 0 or less = 4, or 2 if the
-	// server does not understand 4, see DefaultClientIDSize). Ignored when DnsttCompat
-	// is true.
+	// server does not understand 4 or Addr is too long for it, see DefaultClientIDSize).
+	// Ignored when DnsttCompat is true.
 	ClientIDSize int
 
 	// MaxQnameLen is the maximum QNAME wire length (default: DefaultMaxQnameLen, or 253
@@ -314,18 +314,28 @@ func (ts *TunnelServer) decodedPubKey() []byte {
 	return key
 }
 
-// wireConfig returns the WireConfig derived from the TunnelServer settings.
-func (ts *TunnelServer) wireConfig() turbotunnel.WireConfig {
+// wireConfig returns the WireConfig for names below domain. Without ClientIDSize, that is the
+// default, or oldClientIDSize if the domain is too long for the default.
+func (ts *TunnelServer) wireConfig(domain dns.Name) turbotunnel.WireConfig {
 	if ts.DnsttCompat {
 		return turbotunnel.WireConfig{ClientIDSize: 8, Compat: true}
 	}
-	return turbotunnel.WireConfig{ClientIDSize: positiveOr(ts.ClientIDSize, DefaultClientIDSize)}
+	wireConfig := turbotunnel.WireConfig{ClientIDSize: positiveOr(ts.ClientIDSize, DefaultClientIDSize)}
+	if ts.ClientIDSize <= 0 && ts.nameMTU(domain, wireConfig) < minMTU {
+		wireConfig.ClientIDSize = oldClientIDSize
+	}
+	return wireConfig
 }
 
 // findsIDSize returns whether the client finds the size of the ClientID by itself. Then
 // wireConfig has the size that it tries first.
-func (ts *TunnelServer) findsIDSize() bool {
-	return !ts.DnsttCompat && ts.ClientIDSize <= 0
+func (ts *TunnelServer) findsIDSize(domain dns.Name) bool {
+	return !ts.DnsttCompat && ts.ClientIDSize <= 0 && ts.wireConfig(domain).ClientIDSize == DefaultClientIDSize
+}
+
+// nameMTU returns how many bytes of a packet fit into a name below domain.
+func (ts *TunnelServer) nameMTU(domain dns.Name, wireConfig turbotunnel.WireConfig) int {
+	return DNSNameCapacity(domain, ts.effectiveMaxQnameLen(), ts.MaxNumLabels) - wireConfig.DataOverhead()
 }
 
 // shortQnameLen is a MaxQnameLen for resolvers that drop names of more than 60 characters.
@@ -337,15 +347,16 @@ func (ts *TunnelServer) whatToCheck() string {
 	if ts.DnsttCompat {
 		return same + " and dnstt compatibility"
 	}
-	var hint string
-	if ts.findsIDSize() {
-		hint = fmt.Sprintf(same+", record type and client ID size %d (or %d, as before v0.3.0; the client tries both), and no dnstt compatibility",
-			DefaultClientIDSize, oldClientIDSize)
-	} else {
-		hint = fmt.Sprintf(same+", record type and client ID size %d (the default is %d, and 2 before v0.3.0), and no dnstt compatibility",
-			ts.wireConfig().ClientIDSize, DefaultClientIDSize)
+	size, about := ts.wireConfig(ts.Addr).ClientIDSize, ""
+	switch {
+	case ts.findsIDSize(ts.Addr):
+		about = fmt.Sprintf("or %d, as before v0.3.0; the client tries both", oldClientIDSize)
+	case ts.ClientIDSize <= 0:
+		about = fmt.Sprintf("the domain is too long for %d", DefaultClientIDSize)
+	default:
+		about = fmt.Sprintf("the default is %d, and %d before v0.3.0", DefaultClientIDSize, oldClientIDSize)
 	}
-	return hint + ts.aboutLongNames()
+	return fmt.Sprintf(same+", record type and client ID size %d (%s), and no dnstt compatibility", size, about) + ts.aboutLongNames()
 }
 
 // aboutLongNames returns what to try if the resolver drops long names, for the end of
@@ -355,13 +366,12 @@ func (ts *TunnelServer) aboutLongNames() string {
 		return ""
 	}
 	const some = "; some resolvers drop long names: try "
-	fits := func(wireConfig turbotunnel.WireConfig) bool {
-		return DNSNameCapacity(ts.Addr, shortQnameLen, ts.MaxNumLabels)-wireConfig.DataOverhead() >= minMTU
-	}
+	short := *ts
+	short.MaxQnameLen = shortQnameLen
 	switch {
-	case fits(ts.wireConfig()):
+	case short.nameMTU(ts.Addr, short.wireConfig(ts.Addr)) >= minMTU:
 		return fmt.Sprintf(some+"a maximum QNAME length of %d", shortQnameLen)
-	case fits(turbotunnel.WireConfig{ClientIDSize: oldClientIDSize}):
+	case short.nameMTU(ts.Addr, turbotunnel.WireConfig{ClientIDSize: oldClientIDSize}) >= minMTU:
 		return fmt.Sprintf(some+"a maximum QNAME length of %d with client ID size %d, if the server accepts it", shortQnameLen, oldClientIDSize)
 	}
 	return some + "a tunnel with a shorter domain"
@@ -856,11 +866,11 @@ func (t *Tunnel) openDNS(tr *transport, domain dns.Name) {
 	isAnswer := func(resp *dns.Message) bool { return isAnswer(resp, domain, rrType) }
 	tr.isAnswer.Store(&isAnswer)
 	var search *idSearch
-	if t.TunnelServer.findsIDSize() {
+	if t.TunnelServer.findsIDSize(domain) {
 		// The original remembers it for later sessions.
 		search = newIDSearch(&cmp.Or(t.original, t).idMemory, tr.forgedStats.logger())
 	}
-	tr.dnsPacketConn = newDNSPacketConn(tr.resolverConn, tr.remoteAddr, domain, rateLimiter, maxQnameLen, t.TunnelServer.MaxNumLabels, t.TunnelServer.wireConfig(), tr.forgedStats, rrType, t.effectivePacketQueueSize(), t.effectiveQueueOverflowMode(), search)
+	tr.dnsPacketConn = newDNSPacketConn(tr.resolverConn, tr.remoteAddr, domain, rateLimiter, maxQnameLen, t.TunnelServer.MaxNumLabels, t.TunnelServer.wireConfig(domain), tr.forgedStats, rrType, t.effectivePacketQueueSize(), t.effectiveQueueOverflowMode(), search)
 }
 
 // InitiateKCPConn opens a KCP connection over the DNS packet connection.

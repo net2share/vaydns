@@ -36,7 +36,7 @@ type ConnectError struct {
 	// although its answer has not arrived. Then PubKey is most likely not the key of the
 	// server, unless many packets are lost. If it is false in spite of Answers,
 	// ClientIDSize or DnsttCompat do not fit the server, or packets are lost. The default
-	// of ClientIDSize fits servers with 4 and with 2 bytes.
+	// of ClientIDSize fits servers with 4 and with 2 bytes, unless Addr is too long for 4.
 	Acknowledged bool
 
 	// The number of DNS answers with an error. SERVFAIL often means that the resolver gets
