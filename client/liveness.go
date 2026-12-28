@@ -36,6 +36,11 @@ const (
 	// message, it has 2 bytes more for the length and 16 for the tag.
 	smuxHeader      = 8
 	keepaliveLength = 2 + smuxHeader + 16
+	// lostTime is how long to wait for other packets of a session after a server has
+	// said that it does not have it. When a tunnel moves to another server, both may get
+	// queries for a while, and only one of them has the session. If it is quiet, nothing
+	// arrives until the next keepalive, so the wait is at least KeepAlive.
+	lostTime = 3 * time.Second
 )
 
 // liveness tells whether the server still sends data in a session. On a slow or
@@ -50,6 +55,10 @@ type liveness struct {
 	used  atomic.Int64 // when a program sent or got data last; since start
 
 	setInterval func(ms int) // sets how often KCP runs
+
+	sess     atomic.Pointer[smux.Session] // nil during the handshake
+	lost     atomic.Int64                 // when a server said that it does not have the session, or 0; since start
+	lostTime time.Duration                // the constant or KeepAlive; set before sess
 }
 
 func newLiveness() *liveness {
@@ -88,6 +97,12 @@ func (l *liveness) left(maxSilence, late time.Duration) (time.Duration, string) 
 	default:
 		return 0, fmt.Sprintf("no complete data from the server for %v, only parts", stalled.Round(time.Second))
 	}
+}
+
+// begin is called when the handshake is over.
+func (l *liveness) begin(sess *smux.Session, keepAlive time.Duration) {
+	l.lostTime = max(lostTime, keepAlive)
+	l.sess.Store(sess)
 }
 
 // watch closes a session when smux cannot read it any more, or when it is dead.
@@ -137,9 +152,15 @@ type livePacketConn struct {
 func (c livePacketConn) ReadFrom(p []byte) (int, net.Addr, error) {
 	n, addr, err := c.PacketConn.ReadFrom(p)
 	for err == nil && !kcpcheck.Valid(p[:n]) {
+		if n == 4 && binary.LittleEndian.Uint32(p) == c.conv.Load() { // only the number of the conversation
+			c.serverLost()
+		}
 		n, addr, err = c.PacketConn.ReadFrom(p)
 	}
 	if conv := c.conv.Load(); err == nil && conv != 0 {
+		if binary.LittleEndian.Uint32(p) == conv {
+			c.lost.Store(0)
+		}
 		length := dataLength(p[:n], conv)
 		if length >= 0 {
 			c.data.Store(c.now())
@@ -151,9 +172,25 @@ func (c livePacketConn) ReadFrom(p []byte) (int, net.Addr, error) {
 	return n, addr, err
 }
 
+// serverLost is called when a server says that it does not have the session, for example
+// because it was started again. This ends the session, unless another packet of it
+// arrives within l.lostTime.
+func (l *liveness) serverLost() {
+	sess, now := l.sess.Load(), l.now()
+	if sess == nil || !l.lost.CompareAndSwap(0, now) {
+		return
+	}
+	time.AfterFunc(l.lostTime, func() {
+		// smux may have stopped reading, so it would not notice the end of the connection.
+		if l.lost.Load() == now && sess.Close() == nil {
+			log.Warnf("session %08x: the server does not have it any more", l.conv.Load())
+		}
+	})
+}
+
 // dataLength returns the length of the longest data segment in a packet of a KCP
-// conversation, or -1 if it has none. A server that has been restarted only
-// acknowledges what it gets.
+// conversation, or -1 if it has none. A server up to v0.2.9 that has been restarted
+// only acknowledges what it gets.
 func dataLength(p []byte, conv uint32) int {
 	longest := -1
 	for len(p) >= kcp.IKCP_OVERHEAD && binary.LittleEndian.Uint32(p) == conv {

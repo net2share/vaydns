@@ -552,6 +552,13 @@ VayDNS supports multiple DNS record types for downstream data encoding. Both cli
 | Poll packet | `[ClientID][Nonce:4]` | `[ClientID][224+8][Padding:8]` |
 | Max data/query | 255 bytes | 223 bytes |
 
+**Lost sessions.** Since v0.3.0, a server tells a client when it does not have its session, for example because the server was started again or has ended the session. This is the same in both modes:
+
+- The server answers a KCP packet when it has no session with this ClientID and conversation number, and `una` in the KCP header is not 0. Then the client has already received data in the session, so it is not a new one. There is no answer while other data waits for this ClientID.
+- In the place of a KCP packet, and with its 2-byte length before it like every packet, the answer has only 4 bytes: the conversation number as at the beginning of the KCP header (little-endian). A KCP packet has at least 24 bytes.
+- A client must not end the session at once, but only when no KCP packet with this conversation number has arrived for some seconds after the answer. When a tunnel moves to another server, both may get queries for a while, and the answer may come from the one that never had the session. If the session is quiet, nothing else arrives until the next keepalive. So the client of VayDNS waits for 3 seconds, or for the time of `-keepalive` if that is longer. Then it connects again. Count from the first answer: the server repeats it, sometimes twice in one DNS response, and this must not extend the wait.
+- Clients before v0.3.0 and dnstt ignore the answer, because it is too short for KCP. They notice only after their idle timeout that nothing arrives any more.
+
 ## Client library
 
 The `client` package (`github.com/net2share/vaydns/client`) provides a reusable Go library for embedding VayDNS in other applications. See [docs/client-library.md](docs/client-library.md) for usage and examples.

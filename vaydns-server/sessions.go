@@ -13,6 +13,7 @@ import (
 
 	"github.com/net2share/vaydns/internal/kcpcheck"
 	"github.com/net2share/vaydns/turbotunnel"
+	log "github.com/sirupsen/logrus"
 	"github.com/xtaci/kcp-go/v5"
 )
 
@@ -87,14 +88,37 @@ type sessionPacketConn struct {
 func (c sessionPacketConn) ReadFrom(p []byte) (int, net.Addr, error) {
 	for {
 		n, addr, err := c.QueuePacketConn.ReadFrom(p)
-		if a, ok := addr.(sessionAddr); ok {
+		if a, ok := addr.(sessionAddr); ok && !c.sessions.seen(a) {
+			if wasOpen(p[:n]) {
+				c.sayLost(a)
+				continue
+			}
 			// kcp-go opens a session for any packet of one that it does not
 			// have.
-			if !c.sessions.seen(a) && !opensSession(p[:n]) {
+			if !opensSession(p[:n]) {
 				continue
 			}
 		}
 		return n, addr, err
+	}
+}
+
+// wasOpen returns whether p, a packet of a session that is not open, shows that it was:
+// before the server was started again, or until the server ended it. The client has
+// already confirmed data from the server, which one that begins a session has not.
+func wasOpen(p []byte) bool {
+	return binary.LittleEndian.Uint32(p[kcp.IKCP_SN_OFFSET+4:]) != 0
+}
+
+// sayLost tells a client that the server does not have its session. Otherwise, it finds
+// out only after 15 seconds without data. The packet has only the conversation number.
+// Clients up to v0.2.9 ignore it, because it is too short for KCP. Anyone can cause such
+// an answer, so it must not be larger than others.
+func (c sessionPacketConn) sayLost(addr sessionAddr) {
+	// What waits for the client may belong to a newer session.
+	if len(c.OutgoingQueue(addr.clientID)) == 0 {
+		log.Debugf("session %08x is not open, but its client is there", addr.conv)
+		c.QueuePacketConn.WriteTo(binary.LittleEndian.AppendUint32(nil, addr.conv), addr.clientID)
 	}
 }
 

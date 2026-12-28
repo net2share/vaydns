@@ -32,6 +32,14 @@ func newEchoServer(t *testing.T) (resolverAddr, pubkey string) {
 // newServer is like newEchoServer, with an upstream that handles each connection
 // with serve.
 func newServer(t *testing.T, serve func(net.Conn)) (resolverAddr, pubkey string) {
+	privkey, err := noise.GeneratePrivkey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return newServerWithKey(t, privkey, serve), hex.EncodeToString(noise.PubkeyFromPrivkey(privkey))
+}
+
+func newServerWithKey(t *testing.T, privkey []byte, serve func(net.Conn)) (resolverAddr string) {
 	upstream, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -49,10 +57,6 @@ func newServer(t *testing.T, serve func(net.Conn)) (resolverAddr, pubkey string)
 			}()
 		}
 	}()
-	privkey, err := noise.GeneratePrivkey()
-	if err != nil {
-		t.Fatal(err)
-	}
 	domain, err := dns.ParseName("t.example.com")
 	if err != nil {
 		t.Fatal(err)
@@ -64,7 +68,7 @@ func newServer(t *testing.T, serve func(net.Conn)) (resolverAddr, pubkey string)
 	t.Cleanup(func() { dnsConn.Close() })
 	go run(privkey, domain, upstream.Addr().String(), dnsConn, nil, nil, defaultIdleTimeout, defaultKeepAlive,
 		100, 100, turbotunnel.QueueOverflowDrop, turbotunnel.WireConfig{ClientIDSize: turbotunnel.DefaultClientIDSize})
-	return dnsConn.LocalAddr().String(), hex.EncodeToString(noise.PubkeyFromPrivkey(privkey))
+	return dnsConn.LocalAddr().String()
 }
 
 func newClient(t *testing.T, resolverAddr, pubkey string) *client.Tunnel {
@@ -367,6 +371,11 @@ func newCorruptingRelay(t *testing.T, server string) (addr string, sessions *syn
 
 // newRelay passes on queries to a server and what change makes of its answers.
 func newRelay(t *testing.T, server string, change func([]byte) []byte) (addr string) {
+	return newRouter(t, func() string { return server }, change)
+}
+
+// newRouter is like newRelay, but server chooses the server for each query.
+func newRouter(t *testing.T, server func() string, change func([]byte) []byte) (addr string) {
 	relay, err := net.ListenPacket("udp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -380,7 +389,7 @@ func newRelay(t *testing.T, server string, change func([]byte) []byte) (addr str
 				return
 			}
 			go func() {
-				conn, err := net.Dial("udp", server)
+				conn, err := net.Dial("udp", server())
 				if err != nil {
 					return
 				}
@@ -533,5 +542,116 @@ func TestOutage(t *testing.T) {
 	waiting.SetDeadline(time.Now().Add(time.Second))
 	if _, err := waiting.Read(make([]byte, 1)); err == nil || errors.Is(err, os.ErrDeadlineExceeded) {
 		t.Errorf("reading after the end of the client: %v", err)
+	}
+}
+
+// twoServers returns the address of a resolver for two echo servers with the same key.
+// The second one gets those queries for which toSecond returns true.
+// change makes its answers of theirs.
+func twoServers(t *testing.T, toSecond func() bool, change func([]byte) []byte) (resolverAddr, pubkey string) {
+	privkey, err := noise.GeneratePrivkey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	echo := func(conn net.Conn) { io.Copy(conn, conn) }
+	first, second := newServerWithKey(t, privkey, echo), newServerWithKey(t, privkey, echo)
+	return newRouter(t, func() string {
+		if toSecond() {
+			return second
+		}
+		return first
+	}, change), hex.EncodeToString(noise.PubkeyFromPrivkey(privkey))
+}
+
+func unchanged(p []byte) []byte { return p }
+
+// listen starts a client that would wait for its server for an hour. dial opens a
+// connection through it that works.
+func listen(t *testing.T, resolverAddr, pubkey string, keepAlive time.Duration) (dial func() net.Conn) {
+	tunnel := newClient(t, resolverAddr, pubkey)
+	tunnel.IdleTimeout, tunnel.KeepAlive = time.Hour, keepAlive
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := ln.Addr().String()
+	ln.Close()
+	done := make(chan error, 1)
+	go func() { done <- tunnel.ListenAndServe(addr) }()
+	t.Cleanup(func() { tunnel.Close(); <-done })
+	return func() (conn net.Conn) {
+		waitFor(t, "a connection", func() bool {
+			if conn, err = net.Dial("tcp", addr); err != nil {
+				return false
+			}
+			if err = echo(conn); err != nil {
+				conn.Close()
+			}
+			return err == nil
+		})
+		t.Cleanup(func() { conn.Close() })
+		return conn
+	}
+}
+
+// When a server is started again, its clients connect again at once.
+func TestServerStartedAgain(t *testing.T) {
+	var again atomic.Bool
+	resolverAddr, pubkey := twoServers(t, again.Load, unchanged)
+	dial := listen(t, resolverAddr, pubkey, 0)
+	conn := dial()
+	again.Store(true)
+	conn.SetDeadline(time.Now().Add(time.Minute))
+	if _, err := conn.Read(make([]byte, 1)); errors.Is(err, os.ErrDeadlineExceeded) {
+		t.Fatal("the connection is still open")
+	}
+	dial()
+}
+
+// When a tunnel moves to another server, a resolver may ask both for some time. Those
+// queries are lost, but the session stays.
+func TestSomeQueriesToAnotherServer(t *testing.T) {
+	var connected atomic.Bool
+	var queries, strayed atomic.Int32
+	resolverAddr, pubkey := twoServers(t, func() bool {
+		stray := queries.Add(1)%10 == 0 && connected.Load()
+		if stray {
+			strayed.Add(1)
+		}
+		return stray
+	}, unchanged)
+	conn := listen(t, resolverAddr, pubkey, 0)()
+	connected.Store(true)
+	for start := time.Now(); time.Since(start) < 5*time.Second || strayed.Load() < 20; {
+		if err := echo(conn); err != nil {
+			t.Fatalf("after %v, %d queries to the other server: %v", time.Since(start), strayed.Load(), err)
+		}
+	}
+}
+
+// A quiet session gets nothing else for some time after such a query. It stays too.
+func TestQuietSessionAndAnotherServer(t *testing.T) {
+	const strays = 1500 * time.Millisecond // so long after the first answer of the other server
+	var connected atomic.Bool
+	var answered atomic.Pointer[time.Time]
+	resolverAddr, pubkey := twoServers(t, func() bool {
+		at := answered.Load()
+		return connected.Load() && (at == nil || time.Since(*at) < strays)
+	}, func(p []byte) []byte {
+		if resp, err := dns.MessageFromWireFormat(p); err == nil && len(resp.Answer) == 1 {
+			payload, err := dns.DecodeRDataTXT(resp.Answer[0].Data)
+			if now := time.Now(); err == nil && len(payload) >= 2+4 && payload[0] == 0 && payload[1] == 4 { // the number of a session, maybe twice
+				answered.CompareAndSwap(nil, &now)
+			}
+		}
+		return p
+	})
+	// Then the right server has something to say soon after that.
+	conn := listen(t, resolverAddr, pubkey, 500*time.Millisecond)()
+	connected.Store(true)
+	waitFor(t, "the other server", func() bool { return answered.Load() != nil })
+	time.Sleep(strays + 500*time.Millisecond)
+	if err := echo(conn); err != nil {
+		t.Fatal(err)
 	}
 }
