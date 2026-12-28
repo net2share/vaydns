@@ -375,6 +375,7 @@ func (r *resetting) use(o *opening) {
 	l.mu.Lock()
 	l.tr = tr
 	l.mu.Unlock()
+	r.s.live.datagrams.Store(overUDP(o.tr.resolverConn)) // Open may return another type each time
 	tr.dnsPacketConn.replace(o.tr.resolverConn, o.tr.remoteAddr, r.known)
 	r.retire(transport{resolverConn: old.resolverConn, cancel: old.cancel})
 

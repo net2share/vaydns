@@ -175,6 +175,77 @@ func TestKeptSocketAnswers(t *testing.T) {
 	}
 }
 
+// After a forged answer, the worker goes on at once, as often as there are real answers. The
+// real one still counts.
+func TestKeptSocketForgedAnswers(t *testing.T) {
+	for _, perSocket := range []int{keepSocket, 100} {
+		r := newKeptResolver(t, perSocket, 20*time.Second, true)
+		for id := uint16(1); id <= 3; id += 2 {
+			addr := r.query(id)
+			r.reply(addr, id, dns.RcodeNameError)
+			r.query(id + 1)
+			r.send(id + 2)
+			r.reply(addr, id, dns.RcodeNameError) // forged again, for the first query
+			r.reply(addr, id+1, dns.RcodeNameError)
+			r.none()
+			r.reply(addr, id, dns.RcodeNoError)
+			if got := r.received(); got != id {
+				t.Errorf("received answer %d, expected %d", got, id)
+			}
+			r.none() // the forged answer to the second query came before that
+			r.reply(addr, id+1, dns.RcodeNoError)
+			if got := r.received(); got != id+1 {
+				t.Errorf("received answer %d, expected %d", got, id+1)
+			}
+			if got, _ := r.next(); got != id+2 {
+				t.Fatalf("got query %d, expected %d", got, id+2)
+			}
+			r.reply(addr, id+2, dns.RcodeNoError)
+			r.received()
+		}
+	}
+}
+
+// It does not pause then, also when it leaves the socket after this query.
+func TestKeptSocketNoPauseAfterForgedAnswers(t *testing.T) {
+	for name, leaves := range map[string]bool{"keeps the socket": false, "leaves the socket": true} {
+		r := newKeptResolver(t, 2, 20*time.Second, true)
+		if leaves {
+			r.reply(r.query(0), 0, dns.RcodeNoError)
+			r.received()
+		}
+		const rounds = 20
+		start := time.Now()
+		for id := uint16(1); id <= 2*rounds; id += 2 {
+			first := r.query(id)
+			r.reply(first, id, dns.RcodeNameError)
+			r.reply(r.query(id+1), id+1, dns.RcodeNoError)
+			r.reply(first, id, dns.RcodeNoError)
+			for range 2 {
+				r.received()
+			}
+		}
+		if d := time.Since(start); d > rounds*50*time.Millisecond {
+			t.Errorf("%s: %d rounds took %v", name, rounds, d)
+		}
+	}
+}
+
+// Many forged answers to one query count as one.
+func TestKeptSocketRepeatedForgery(t *testing.T) {
+	r := newKeptResolver(t, 100, 20*time.Second, true)
+	addr := r.query(1)
+	r.reply(addr, 1, dns.RcodeNameError)
+	r.query(2)
+	r.c.credit.Store(1)
+	r.reply(addr, 1, dns.RcodeNameError)
+	r.reply(addr, 9, dns.RcodeServerFailure) // when this one has arrived, the other one is done
+	eventually(t, "the answers do not arrive", func() bool { return atomic.LoadUint64(&r.c.forgedStats.Total) == 3 })
+	if n := r.c.credit.Load(); n != 1 {
+		t.Errorf("credit %d, expected 1", n)
+	}
+}
+
 // With -udp-accept-errors, an error answer is passed on, and the one to the
 // worker's own query ends the wait.
 func TestKeptSocketErrorAnswers(t *testing.T) {
@@ -189,6 +260,10 @@ func TestKeptSocketErrorAnswers(t *testing.T) {
 	r.reply(addr, 1, dns.RcodeServerFailure)
 	if id, _ := r.next(); id != 2 {
 		t.Errorf("got query %d, expected 2", id)
+	}
+	for id := uint16(2); id < 5; id++ { // also when they are truncated
+		r.reply(addr, id, 0x0200)
+		r.query(id + 1)
 	}
 }
 
@@ -247,16 +322,17 @@ func TestLeftSocket(t *testing.T) {
 // The sockets that are left count to the limited number of late sockets.
 func TestLeftSocketsAreLimited(t *testing.T) {
 	r := newKeptResolver(t, 2, testUDPTimeout, true)
-	for id := uint16(1); id <= 6; id++ {
-		r.query(id)
+	for id := uint16(1); id <= 8; id += 2 {
+		r.reply(r.query(id), id, dns.RcodeNoError) // so the pauses stay short
+		r.query(id + 1)
 	}
 	r.waitIdle()
 	start := time.Now()
-	r.waitClosed(0) // two are left of three
+	r.waitClosed(0) // three are left of four
 	if d := time.Since(start); d > time.Second {
 		t.Errorf("closed after %v, expected at once", d)
 	}
-	if r.closed(1) || r.closed(2) {
+	if r.closed(1) || r.closed(2) || r.closed(3) {
 		t.Error("the latest sockets are closed")
 	}
 }

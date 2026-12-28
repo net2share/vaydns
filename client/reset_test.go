@@ -622,6 +622,40 @@ func TestStateAfterReset(t *testing.T) {
 	}
 }
 
+// Open may return a connection of another type after Reset.
+func TestTypeAfterReset(t *testing.T) {
+	addr := turbotunnel.DummyAddr{}
+	open := func(udp bool) net.PacketConn {
+		if !udp {
+			return &resolverConn{PacketConn: turbotunnel.NewQueuePacketConn(addr, 0, 0, "")}
+		}
+		c, _, err := NewUDPPacketConn(addr, nil, 1, testUDPTimeout, true, 1, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return c
+	}
+	tunnel := &Tunnel{}
+	defer tunnel.Close()
+	l := newLink(tunnel)
+	first := open(true)
+	l.tr = transport{resolverConn: first, isAnswer: new(answerFilter),
+		dnsPacketConn: NewDNSPacketConn(first, addr, testDomain(t), nil, 0, 0, turbotunnel.WireConfig{ClientIDSize: 4}, nil, 0, 16, "")}
+	defer l.tr.dnsPacketConn.Close()
+	s, _ := echoSession(t)
+	r := &resetting{link: l, s: s, known: new(knownSession), wait: time.Millisecond}
+	for _, udp := range []bool{false, true, false} {
+		conn := open(udp)
+		defer conn.Close()
+		o := &opening{cancel: func() {}, tr: transport{resolverConn: conn, isAnswer: l.tr.isAnswer, remoteAddr: addr}}
+		r.openings = []*opening{o}
+		r.use(o)
+		if got := s.live.datagrams.Load(); got != udp {
+			t.Errorf("%T: over UDP: %v", conn, got)
+		}
+	}
+}
+
 type closingPacketConn struct {
 	net.PacketConn
 	closed *bool

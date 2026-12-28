@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -42,6 +43,13 @@ const (
 	// queries for a while, and only one of them has the session. If it is quiet, nothing
 	// arrives until the next keepalive, so the wait is at least KeepAlive.
 	lostTime = 3 * time.Second
+	// silentTime is after how long without a packet the network may have failed, in
+	// addition to the time that the path needs. See skipLateTime.
+	silentTime = time.Second
+	// Up to usualTime, or twice the median of the last ages, the age of an acknowledged
+	// packet is not unusual. See skipLateTime.
+	usualTime = 300 * time.Millisecond
+	lastAges  = 32
 )
 
 // liveness tells whether the server still sends data in a session. On a slow or
@@ -67,6 +75,15 @@ type liveness struct {
 	sentLock sync.Mutex
 	sent     []byte // the last data that KCP has sent, see again
 	sentAt   time.Time
+
+	datagrams atomic.Bool // whether queries are sent over UDP, for skipLateTime
+
+	// Only for skipLateTime: when the last packet arrived, and the first one after the last
+	// silence, whether KCP has measured the path since then, and the last ages.
+	last, resumed time.Time
+	measured      bool
+	ages          []time.Duration
+	median        time.Duration // of ages
 
 	sess     atomic.Pointer[smux.Session] // nil during the handshake
 	lost     atomic.Int64                 // when a server said that it does not have the session, or 0; since start
@@ -246,9 +263,83 @@ func (c livePacketConn) ReadFrom(p []byte) (int, net.Addr, error) {
 		}
 		if n >= kcp.IKCP_OVERHEAD && binary.LittleEndian.Uint32(p) == conv {
 			c.received()
+			n = c.skipLateTime(p, n, time.Now())
 		}
 	}
 	return n, addr, err
+}
+
+// skipLateTime is called for every packet of the conversation, with its length, and returns
+// the new one. KCP takes the age of an acknowledged packet for the time that the path needs,
+// and a few high ones are enough to make it wait for seconds before it repeats what gets
+// lost. But some answers are late for another reason: the resolver has lost the query or the
+// answer, and asked the server again. So KCP does not measure with ages that are unusual for
+// this path. On a slow one, high ones are not.
+//
+// After an outage, resolvers answer all the queries that they could not pass on before. So
+// after a silence, what KCP sent before the first packet arrived does not count either. But
+// the path may also have become slow. So once there was another age, it takes the first packet
+// after the next silence.
+//
+// This is only for UDP. On a connection to the resolver, what gets lost delays all that
+// comes after it, and high ages mean that too much waits already.
+func (l *liveness) skipLateTime(p []byte, n int, now time.Time) int {
+	if !l.datagrams.Load() {
+		return n
+	}
+	if !l.last.IsZero() && l.measured && now.Sub(l.last) > silentTime+l.median {
+		l.resumed, l.measured = now, false
+	}
+	l.last = now
+	ack := lastSegment(p[:n], kcp.IKCP_CMD_ACK)
+	if ack == nil {
+		return n
+	}
+	l.sentLock.Lock()
+	sent, sentAt := lastSegment(l.sent, kcp.IKCP_CMD_PUSH), l.sentAt
+	if sent != nil { // KCP's clock at sentAt
+		later := int32(binary.LittleEndian.Uint32(sent[8:]) - binary.LittleEndian.Uint32(ack[8:]))
+		sentAt = sentAt.Add(-time.Duration(later) * time.Millisecond)
+	}
+	l.sentLock.Unlock()
+	if sentAt.After(l.resumed) {
+		l.measured = true
+		if l.isUsual(now.Sub(sentAt)) {
+			return n
+		}
+	}
+	if len(p) < n+kcp.IKCP_OVERHEAD || !kcpcheck.Exact(p[:n]) {
+		return n
+	}
+	// KCP measures with the last acknowledgement in a packet, unless its time is in the
+	// future. This one is for the data before una, which KCP does not have any more.
+	last := p[n : n+kcp.IKCP_OVERHEAD]
+	copy(last, ack[:kcp.IKCP_OVERHEAD])
+	binary.LittleEndian.PutUint32(last[8:], binary.LittleEndian.Uint32(ack[8:])+1<<30)
+	binary.LittleEndian.PutUint32(last[12:], binary.LittleEndian.Uint32(ack[16:])-1)
+	return n + kcp.IKCP_OVERHEAD
+}
+
+// isUsual returns whether an age is not much higher than the last ones, and remembers it.
+func (l *liveness) isUsual(age time.Duration) bool {
+	if len(l.ages) == lastAges {
+		l.ages = slices.Delete(l.ages, 0, 1)
+	}
+	l.ages = append(l.ages, age)
+	l.median = slices.Sorted(slices.Values(l.ages))[(len(l.ages)-1)/2]
+	return age <= max(usualTime, 2*l.median)
+}
+
+// lastSegment returns the last segment with this command in a valid packet, or nil.
+func lastSegment(p []byte, cmd byte) (last []byte) {
+	for len(p) >= kcp.IKCP_OVERHEAD {
+		n := kcp.IKCP_OVERHEAD + int(binary.LittleEndian.Uint32(p[20:]))
+		if p[4] == cmd {
+			last = p[:n]
+		}
+		p = p[n:]
+	}
+	return last
 }
 
 // WriteTo is called by KCP, and remembers the data for again.
@@ -353,4 +444,13 @@ func (c liveChannel) Write(p []byte) (int, error) {
 		}
 	}
 	return c.ReadWriteCloser.Write(p)
+}
+
+// overUDP returns whether each query to the resolver is a datagram, as far as is known.
+func overUDP(conn net.PacketConn) bool {
+	switch conn.(type) {
+	case *TLSPacketConn, *HTTPPacketConn, *resolverConn:
+		return false
+	}
+	return true
 }

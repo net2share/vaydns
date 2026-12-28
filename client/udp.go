@@ -27,7 +27,9 @@ import (
 // response back into the incoming queue. When ignoreErrors is true (default),
 // workers skip non-NOERROR responses, and those that are not from the tunnel
 // server, and keep reading until a valid response arrives or the per-query
-// timeout expires — this defeats forged responses injected by censors.
+// timeout expires — this defeats forged responses injected by censors. After a
+// response that was probably forged, the worker already goes on with the next
+// query meanwhile, if there were enough real ones, see mayGoOn.
 //
 // The socket of a query that timed out stays open for a while, because a late
 // answer carries data as well. The server alone may take a second to answer.
@@ -45,6 +47,7 @@ type UDPPacketConn struct {
 	perSocket       int                  // queries from one socket, set before the first WriteTo
 	sockets         atomic.Int32         // that the workers have open
 	late            chan net.PacketConn  // left to recvLate, the oldest first
+	credit          atomic.Int32         // see mayGoOn
 	closing         sync.Mutex           // held by closeLate, and protects idle
 	idle            map[*keptSocket]bool // of workers that have nothing to send
 	warning         sync.Mutex           // protects lastWarning
@@ -58,6 +61,10 @@ type answerFilter = atomic.Pointer[func(*dns.Message) bool]
 
 // lateAnswerTime is how long after a query its answer is still accepted.
 const lateAnswerTime = 5 * time.Second
+
+// errForged is the result of a query whose first answer was probably forged, when the worker
+// may go on. The real one may follow.
+var errForged = errors.New("forged answer")
 
 // NewUDPPacketConn creates a UDPPacketConn with numWorkers goroutines that
 // each send one query at a time on a fresh UDP socket. The returned
@@ -91,9 +98,10 @@ func newUDPPacketConn(ctx context.Context, remoteAddr net.Addr, open func(contex
 		isAnswer:        o.isAnswer,
 		numWorkers:      numWorkers,
 		idle:            make(map[*keptSocket]bool),
-		late:            make(chan net.PacketConn, 2*max(numWorkers, 0)),
+		late:            make(chan net.PacketConn, 3*max(numWorkers, 0)),
 		QueuePacketConn: turbotunnel.NewQueuePacketConn(remoteAddr, 0, o.queueSize, o.overflowMode),
 	}
+	pconn.credit.Store(pconn.maxCredit())
 	for i := 0; i < numWorkers; i++ {
 		go pconn.sendLoop()
 	}
@@ -105,7 +113,7 @@ func newUDPPacketConn(ctx context.Context, remoteAddr net.Addr, open func(contex
 // queues valid responses for the upper layer. On consecutive failures, it backs
 // off exponentially to avoid CPU spinning when queries cannot be sent, and to
 // send less when the resolver drops queries because there are too many (not if
-// perSocket is keepSocket).
+// perSocket is keepSocket). After errForged, the next packet follows at once.
 func (c *UDPPacketConn) sendLoop() {
 	const (
 		initBackoff = 100 * time.Millisecond
@@ -139,6 +147,10 @@ func (c *UDPPacketConn) sendLoop() {
 			err = c.sendKept(&kept, p, answered)
 		} else {
 			err = c.sendRecv(p, answered)
+		}
+		if err == errForged {
+			answered, inTime = previous, previousInTime
+			continue
 		}
 		inTime = answered.Load()
 		// If the previous answer was late, this one may be, too. With a socket
@@ -176,7 +188,7 @@ func (c *UDPPacketConn) warn(err error) {
 
 // sendRecv sends a single DNS query on a fresh UDP socket and waits for the
 // response. When the timeout expires, it leaves the socket to recvLate. Returns
-// an error if the query could not be sent or the socket failed.
+// an error if the query could not be sent or the socket failed, and errForged.
 func (c *UDPPacketConn) sendRecv(p []byte, answered *atomic.Bool) error {
 	conn, err := c.listen()
 	if err != nil {
@@ -185,6 +197,7 @@ func (c *UDPPacketConn) sendRecv(p []byte, answered *atomic.Bool) error {
 	c.sockets.Add(1)
 	defer c.sockets.Add(-1)
 
+	sent := time.Now()
 	_, err = conn.WriteTo(p, c.remoteAddr)
 	if err != nil {
 		conn.Close()
@@ -192,12 +205,17 @@ func (c *UDPPacketConn) sendRecv(p []byte, answered *atomic.Bool) error {
 		return err
 	}
 
-	err = c.recv(conn, c.responseTimeout, answered)
-	if errors.Is(err, os.ErrDeadlineExceeded) {
-		c.recvLate(conn, answered)
-		return nil
+	err = c.recv(conn, sent.Add(c.responseTimeout), answered, true)
+	late := sent.Add(max(lateAnswerTime, c.responseTimeout))
+	switch {
+	case err == errForged:
+		c.recvLate(conn, late, answered)
+	case errors.Is(err, os.ErrDeadlineExceeded):
+		c.recvLate(conn, late, answered)
+		err = nil
+	default:
+		conn.Close()
 	}
-	conn.Close()
 	return err
 }
 
@@ -216,11 +234,11 @@ func (c *UDPPacketConn) listen() (net.PacketConn, error) {
 	return conn, err
 }
 
-// recvLate waits in the background for a response that did not arrive in time. If
-// too many sockets are waiting, the oldest one makes room.
-func (c *UDPPacketConn) recvLate(conn net.PacketConn, answered *atomic.Bool) {
+// recvLate waits in the background until deadline for a response that did not arrive in
+// time. If too many sockets are waiting, the oldest one makes room.
+func (c *UDPPacketConn) recvLate(conn net.PacketConn, deadline time.Time, answered *atomic.Bool) {
 	go func() {
-		c.recv(conn, lateAnswerTime-c.responseTimeout, answered)
+		c.recv(conn, deadline, answered, false)
 		conn.Close()
 	}()
 	c.addLate(conn)
@@ -278,9 +296,10 @@ func (c *UDPPacketConn) Close() error {
 // recv reads the response to a query, sets answered and queues the response for
 // the upper layer. If ignoreErrors is set, it keeps reading past non-NOERROR
 // responses, and those that are not from the tunnel server, until a valid one
-// arrives or the timeout expires.
-func (c *UDPPacketConn) recv(conn net.PacketConn, timeout time.Duration, answered *atomic.Bool) error {
-	conn.SetReadDeadline(time.Now().Add(timeout))
+// arrives or the deadline has passed. With goOn, it returns errForged after one that
+// was probably forged, if mayGoOn allows it.
+func (c *UDPPacketConn) recv(conn net.PacketConn, deadline time.Time, answered *atomic.Bool, goOn bool) error {
+	conn.SetReadDeadline(deadline)
 
 	var buf [4096]byte
 	for {
@@ -290,14 +309,57 @@ func (c *UDPPacketConn) recv(conn net.PacketConn, timeout time.Duration, answere
 			return err
 		}
 
-		if _, ok := c.usable(buf[:n]); ok {
-			// Queue the raw wire-format response for the upper layer (dns.go recvLoop).
+		_, ok := c.usable(buf[:n])
+		hasData := ok && !c.isTruncated(buf[:n])
+		if hasData {
 			answered.Store(true)
+			c.earn()
+		}
+		if ok {
+			// Queue the raw wire-format response for the upper layer (dns.go recvLoop).
 			c.QueueIncoming(buf[:n], c.remoteAddr)
+		}
+		if hasData {
 			return nil
+		}
+		if goOn && isForged(buf[:n]) && c.mayGoOn() {
+			return errForged
 		}
 	}
 }
+
+// isTruncated returns whether a usable response has no data, because the resolver wants to be
+// asked over TCP. Some do that when there are too many queries. With a record, it has data.
+func (c *UDPPacketConn) isTruncated(p []byte) bool {
+	return c.ignoreErrors && p[2]&0x02 != 0 && p[6]|p[7] == 0
+}
+
+// isForged returns whether a response that has no data was probably forged. SERVFAIL and
+// REFUSED may also mean that there are too many queries.
+func isForged(p []byte) bool {
+	return len(p) > 3 && (p[3]&0x0f == dns.RcodeNoError || p[3]&0x0f == dns.RcodeNameError)
+}
+
+// mayGoOn returns whether a worker may go on at once after a forged answer. Each real answer
+// allows it once. When there are hardly any, more queries do not help: then everything is
+// forged, or the resolver has a limit and answers like that above it. Without this, there
+// could be ten times as many queries.
+func (c *UDPPacketConn) mayGoOn() bool {
+	if c.credit.Add(-1) < 0 {
+		c.credit.Add(1)
+		return false
+	}
+	return true
+}
+
+// earn is called for each real answer.
+func (c *UDPPacketConn) earn() {
+	if c.credit.Add(1) > c.maxCredit() {
+		c.credit.Add(-1)
+	}
+}
+
+func (c *UDPPacketConn) maxCredit() int32 { return int32(c.numWorkers+1) / 2 }
 
 // usable returns whether to pass a response on, and its ID.
 func (c *UDPPacketConn) usable(p []byte) (id uint16, ok bool) {
