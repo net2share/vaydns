@@ -15,14 +15,13 @@ import (
 	"golang.org/x/net/nettest"
 )
 
-// TestMain leaves out two parts of nettest.TestConn, which has no way to do that.
-// PastTimeout: smux may still send the data of a Write that has timed out.
-// RacyWrite: the same, and when several goroutines write to one stream, a Write can
-// fail with "peer consumed more than sent", as smux counts the bytes after sending.
+// TestMain leaves out a part of nettest.TestConn, which has no way to do that. RacyWrite
+// changes the data after a Write has timed out, but smux may still send it then, which the
+// race detector reports.
 func TestMain(m *testing.M) {
 	flag.Parse()
 	skip := flag.Lookup("test.skip").Value
-	skip.Set(strings.TrimPrefix(skip.String()+"|TestStreamConn/(RacyWrite|PastTimeout)", "|"))
+	skip.Set(strings.TrimPrefix(skip.String()+"|TestStreamConn/RacyWrite", "|"))
 	os.Exit(m.Run())
 }
 

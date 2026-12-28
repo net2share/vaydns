@@ -61,12 +61,14 @@ type stream struct {
 
 	// read/write deadline
 	readDeadline  atomic.Value
-	writeDeadline atomic.Value
+	writeDeadline writeDeadline // VayDNS: see there
 
 	// v2 stream fields(flow control)
 	numRead    uint32 // count num of bytes read
 	numWritten uint32 // count num of bytes written
 	incr       uint32 // bytes sent since last window update
+
+	writeLock sync.Mutex // VayDNS: see writeV2
 
 	// UPD command
 	peerConsumed uint32        // num of bytes the peer has consumed
@@ -85,6 +87,7 @@ func newStream(id uint32, frameSize int, sess *Session) *stream {
 	s.sess = sess
 	s.die = make(chan struct{})
 	s.chFinEvent = make(chan struct{})
+	s.writeDeadline.passed = make(chan time.Time)
 	s.peerWindow = initialPeerWindow // set to initial window size
 
 	return s
@@ -393,7 +396,7 @@ func (s *stream) waitRead() error {
 // Write implements net.Conn
 //
 // Note that the behavior when multiple goroutines write concurrently is not deterministic,
-// frames may interleave in random way.
+// frames may interleave in random way (VayDNS: only in version 1).
 func (s *stream) Write(b []byte) (n int, err error) {
 	switch s.sess.config.Version {
 	case 2:
@@ -419,13 +422,7 @@ func (s *stream) writeV1(b []byte) (n int, err error) {
 	default:
 	}
 
-	// create write deadline timer
-	var deadline <-chan time.Time
-	if d, ok := s.writeDeadline.Load().(time.Time); ok && !d.IsZero() {
-		timer := time.NewTimer(time.Until(d))
-		defer timer.Stop()
-		deadline = timer.C
-	}
+	deadline := s.writeDeadline.done()
 
 	// frame split and transmit
 	sent := 0
@@ -457,42 +454,26 @@ func (s *stream) writeV2(b []byte) (n int, err error) {
 		return 0, nil
 	}
 
-	// check if stream has closed
-	select {
-	case <-s.chFinEvent:
-		return 0, io.EOF
-	case <-s.die:
-		return 0, io.ErrClosedPipe
-	default:
+	// VayDNS: one Write after the other, as with TCP. Otherwise, the peer can confirm data that
+	// another goroutine has sent but not counted yet (ErrConsumed). And a window update wakes
+	// only one of those that wait, so others could wait forever. The one with the lock ends
+	// at the deadline and after Close, so the others do not wait longer for it. Only when
+	// Close comes while the path stands still, it ends with its frame or with the session.
+	if err := s.writeEnded(); err != nil {
+		return 0, err
+	}
+	s.writeLock.Lock()
+	defer s.writeLock.Unlock()
+	if err := s.writeEnded(); err != nil {
+		return 0, err
 	}
 
 	// frame split and transmit process
 	sent := 0
 	frame := newFrame(byte(s.sess.config.Version), cmdPSH, s.id)
 
-	var deadlineTimer *time.Timer
-	defer func() {
-		stopTimer(deadlineTimer)
-	}()
-
 	for {
-		deadline := (<-chan time.Time)(nil)
-		if d, ok := s.writeDeadline.Load().(time.Time); ok && !d.IsZero() {
-			dur := time.Until(d)
-			if dur < 0 {
-				dur = 0
-			}
-			if deadlineTimer == nil {
-				deadlineTimer = time.NewTimer(dur)
-			} else {
-				stopTimer(deadlineTimer)
-				deadlineTimer.Reset(dur)
-			}
-			deadline = deadlineTimer.C
-		} else if deadlineTimer != nil {
-			stopTimer(deadlineTimer)
-			deadlineTimer = nil
-		}
+		deadline := s.writeDeadline.done()
 
 		// per stream sliding window control
 		// [.... [consumed... numWritten] ... win... ]
@@ -529,11 +510,16 @@ func (s *stream) writeV2(b []byte) (n int, err error) {
 				frame.data = bts[:size]
 
 				// transmit of frame
-				nw, err := s.sess.writeFrameInternal(frame, deadline, CLSDATA)
+				nw, err := s.sess.writeFrameInternal(frame, s.writeDeadline.done(), CLSDATA)
 				atomic.AddUint32(&s.numWritten, uint32(size))
 				sent += nw
 				if err != nil {
 					return sent, err
+				}
+				select {
+				case <-s.die: // VayDNS: the peer ignores what comes after the frame of Close
+					return sent, io.ErrClosedPipe
+				default:
 				}
 
 				bts = bts[size:]
@@ -563,6 +549,60 @@ func (s *stream) writeV2(b []byte) (n int, err error) {
 		case <-s.chUpdate: // notify of remote data consuming and window update
 			continue
 		}
+	}
+}
+
+// writeEnded returns why a Write must not begin to send, or nil. (VayDNS)
+func (s *stream) writeEnded() error {
+	select {
+	case <-s.chFinEvent:
+		return io.EOF
+	case <-s.die:
+		return io.ErrClosedPipe
+	default:
+	}
+	select {
+	case <-s.writeDeadline.done():
+		return ErrTimeout
+	default:
+		return nil
+	}
+}
+
+// writeDeadline is a deadline for all writes at once, also for those that have begun before it is
+// set, like that of net.Pipe. (VayDNS)
+type writeDeadline struct {
+	mu     sync.Mutex
+	timer  *time.Timer
+	passed chan time.Time // closed at the deadline
+}
+
+func (d *writeDeadline) done() <-chan time.Time {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.passed
+}
+
+func (d *writeDeadline) set(t time.Time) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.timer != nil && !d.timer.Stop() {
+		<-d.passed // the timer is just closing it
+	}
+	d.timer = nil
+	select {
+	case <-d.passed:
+		d.passed = make(chan time.Time)
+	default:
+	}
+	if t.IsZero() {
+		return
+	}
+	passed := d.passed
+	if left := time.Until(t); left > 0 {
+		d.timer = time.AfterFunc(left, func() { close(passed) })
+	} else {
+		close(passed)
 	}
 }
 
@@ -608,7 +648,7 @@ func (s *stream) SetReadDeadline(t time.Time) error {
 // net.Conn.SetWriteDeadline.
 // A zero time value disables the deadline.
 func (s *stream) SetWriteDeadline(t time.Time) error {
-	s.writeDeadline.Store(t)
+	s.writeDeadline.set(t)
 	s.wakeupWriter()
 	return nil
 }
@@ -706,17 +746,4 @@ func (s *stream) fin() {
 	s.finEventOnce.Do(func() {
 		close(s.chFinEvent)
 	})
-}
-
-// stopTimer stops the supplied timer and drains its channel if needed.
-func stopTimer(t *time.Timer) {
-	if t == nil {
-		return
-	}
-	if !t.Stop() {
-		select {
-		case <-t.C:
-		default:
-		}
-	}
 }
