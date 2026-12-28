@@ -1577,6 +1577,46 @@ func tooSmallError(domain dns.Name) error {
 	return fmt.Errorf("the domain is too long for -record-type %s: it can have at most %d characters", name, longest)
 }
 
+// longDomain returns a warning if clients with the default settings cannot use the domain. They
+// send names of at most 100 characters, which need room for the ClientID, a length byte and a
+// packet of 25 bytes.
+func longDomain(domain dns.Name, wireConfig turbotunnel.WireConfig) string {
+	if wireConfig.IsDnstt() {
+		return "" // its names are longer
+	}
+	octets := 0
+	for _, label := range domain {
+		octets += 1 + len(label)
+	}
+	// for the length bytes of the labels, and base32
+	fits := func(octets, size int) bool {
+		return (101-octets)*63/64*5/8 >= turbotunnel.WireConfig{ClientIDSize: size}.DataOverhead()+25
+	}
+	longest := func(size int) (characters int) {
+		for fits(1+characters+1, size) {
+			characters++
+		}
+		return characters
+	}
+	const small = 2 // clients use it if there is no room for more
+	size := wireConfig.ClientIDSize
+	if size <= 0 {
+		size = small
+	}
+	if fits(octets, size) {
+		return ""
+	}
+	warning := fmt.Sprintf("the domain is too long for clients with the default -max-qname-len: use one of at most %d characters", longest(size))
+	switch {
+	case size <= small:
+	case fits(octets, small):
+		warning += ", or leave out -clientid-size"
+	default:
+		warning += fmt.Sprintf(", or of %d without -clientid-size", longest(small))
+	}
+	return warning
+}
+
 func run(privkey []byte, domain dns.Name, upstream string, dnsConn net.PacketConn, dnsListener net.Listener, fallbackAddr *net.UDPAddr, idleTimeout time.Duration, keepAlive time.Duration, queueSize int, kcpWindowSize int, queueOverflowMode turbotunnel.QueueOverflowMode, wireConfig turbotunnel.WireConfig) error {
 	defer dnsConn.Close()
 
@@ -1972,6 +2012,9 @@ Example:
 			wireConfig = turbotunnel.WireConfig{ClientIDSize: clientIDSize}
 		}
 		log.Infof("wire config: clientid-size=%s compat=%v", idSizes(wireConfig), wireConfig.Compat)
+		if problem := longDomain(domain, wireConfig); problem != "" {
+			log.Warn(problem)
+		}
 
 		switch recordType {
 		case dns.RRTypeCNAME, dns.RRTypeNS, dns.RRTypeMX, dns.RRTypeSRV:
