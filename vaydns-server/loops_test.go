@@ -18,7 +18,12 @@ var testDomain = dns.Name{[]byte("t"), []byte("test")}
 // testQuery is a query with payload in a name of the full length.
 func testQuery(t *testing.T, payload []byte) []byte {
 	t.Helper()
-	payload = append(payload, bytes.Repeat([]byte{0xff}, 151-len(payload))...) // no packet
+	return queryWith(t, append(payload, bytes.Repeat([]byte{0xff}, 151-len(payload))...)) // no packet
+}
+
+// queryWith is a query with payload and nothing else.
+func queryWith(t *testing.T, payload []byte) []byte {
+	t.Helper()
 	encoded := []byte(strings.ToLower(base32Encoding.EncodeToString(payload)))
 	var labels [][]byte
 	for len(encoded) > 0 {

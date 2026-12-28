@@ -219,11 +219,30 @@ When set, the
 option is ignored.
 .
 .It Fl clientid-size Ar N
-Set the ClientID size in bytes.
-The client must use the same.
+Accept only clients with this ClientID size in bytes.
 Default:
 .Cm 4
-.Pq Cm 2 No before v0.3.0 .
+and
+.Cm 2 ,
+the defaults of clients since v0.3.0 and before.
+.Pp
+Clients with 2 bytes can get the same ClientID.
+Then the newer one works, and the older one has to reconnect.
+With 36 clients, the chance that at least two share an ID is 1% at any moment,
+with 100 it is 7%, and with 1000 it happens almost always.
+With 4 bytes, it is 0.01% with 1000 clients.
+Clients draw a new ID each time they connect:
+36 clients that do so 10 times a day each share one about once in five days.
+If you have many clients, set this option to
+.Cm 4 .
+Clients before v0.3.0 can then no longer connect until they are updated or set
+.Fl clientid-size Cm 4
+too, which they support since v0.1.2.
+The log gives this advice when it notices that two clients have the same ID;
+it does not notice all of them.
+A single message is no reason to follow it,
+because everybody who can use the server can also cause one on purpose.
+.Pp
 Ignored when
 .Fl dnstt-compat
 is set.

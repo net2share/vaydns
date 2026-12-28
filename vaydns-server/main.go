@@ -944,6 +944,8 @@ type packetReader interface {
 // the incoming DNS queries, and puts them on ttConn's incoming queue. Whenever
 // a query calls for a response, constructs a partial response and passes it to
 // sendLoop over ch. Invalid DNS packets are passed to the FallbackManager.
+//
+// If wireConfig.ClientIDSize is 0, each client can have a ClientID of 4 or 2 bytes.
 func recvLoop(domain dns.Name, dnsConn packetReader, ttConn *turbotunnel.QueuePacketConn, answers *recentAnswers, paths *clientPaths, names *shortNames, ch chan<- *record, fallbackMgr *FallbackManager, stats *ServerStats, wireConfig turbotunnel.WireConfig) error {
 	var pause time.Duration // after the next temporary error
 
@@ -982,11 +984,15 @@ func recvLoop(domain dns.Name, dnsConn packetReader, ttConn *turbotunnel.QueuePa
 		}
 
 		resp, payload := responseFor(&query, domain)
+		idSize := wireConfig.ClientIDSize
+		if idSize == 0 {
+			idSize = idSizeOf(payload)
+		}
 		// Extract the ClientID from the payload.
 		var clientID turbotunnel.ClientID
 		var ans *answer
 		var isSmall, canUseTCP, repeated bool
-		if len(payload) < wireConfig.ClientIDSize {
+		if len(payload) < idSize {
 			// Payload is not long enough to contain a ClientID.
 			if resp != nil && resp.Rcode() == dns.RcodeNoError {
 				resp.Flags |= dns.RcodeNameError
@@ -1001,9 +1007,12 @@ func recvLoop(domain dns.Name, dnsConn packetReader, ttConn *turbotunnel.QueuePa
 		} else {
 			prefix, _ := query.Question[0].Name.TrimSuffix(domain)
 			names.isWhole(prefix, addr, time.Now())
+			if !wireConfig.IsDnstt() {
+				checkIDSize(payload, idSize, wireConfig)
+			}
 			question := payload
-			clientID = turbotunnel.ClientID(string(payload[:wireConfig.ClientIDSize]))
-			payload = payload[wireConfig.ClientIDSize:]
+			clientID = turbotunnel.ClientID(string(payload[:idSize]))
+			payload = payload[idSize:]
 			now := time.Now()
 			var isLate bool
 			if size < maxUDPPayload {
@@ -1760,7 +1769,7 @@ Example:
 	// idle-timeout. Should match the client's -keepalive value.
 	flag.StringVar(&keepAliveStr, "keepalive", defaultKeepAlive.String(), "keepalive ping interval (e.g. 2s, 500ms); must be less than idle-timeout")
 	flag.BoolVar(&compatDnstt, "dnstt-compat", false, "use original dnstt wire format (8-byte ClientID, padding prefixes)")
-	flag.IntVar(&clientIDSize, "clientid-size", turbotunnel.DefaultClientIDSize, "client ID size in bytes, the same as on the client (ignored when -dnstt-compat is set)")
+	flag.IntVar(&clientIDSize, "clientid-size", 0, "accept only clients with this client ID size in bytes (default 4 and 2, the defaults of clients since v0.3.0 and before). With many clients, 4 is better, because those with 2 bytes can get the same ID and interrupt each other; then clients before v0.3.0 can only connect if they set 4 too. Ignored when -dnstt-compat is set")
 	flag.StringVar(&recordTypeStr, "record-type", "txt", "DNS record type for downstream data (txt, null, cname, a, aaaa, mx, ns, srv, caa)")
 	flag.IntVar(&queueSize, "queue-size", turbotunnel.QueueSize, "packet queue size for DNS tunnel transport")
 	flag.IntVar(&kcpWindowSize, "kcp-window-size", 0, "KCP send/receive window size in packets (0 = queue-size/2)")
@@ -2005,13 +2014,13 @@ Example:
 			}
 			wireConfig = turbotunnel.WireConfig{ClientIDSize: 8, Compat: true}
 		} else {
-			if clientIDSize <= 0 {
+			if clientIDSize <= 0 && explicitFlags["clientid-size"] {
 				fmt.Fprintf(os.Stderr, "-clientid-size must be positive\n")
 				os.Exit(1)
 			}
 			wireConfig = turbotunnel.WireConfig{ClientIDSize: clientIDSize}
 		}
-		log.Infof("wire config: clientid-size=%d compat=%v", wireConfig.ClientIDSize, wireConfig.Compat)
+		log.Infof("wire config: clientid-size=%s compat=%v", idSizes(wireConfig), wireConfig.Compat)
 
 		switch recordType {
 		case dns.RRTypeCNAME, dns.RRTypeNS, dns.RRTypeMX, dns.RRTypeSRV:

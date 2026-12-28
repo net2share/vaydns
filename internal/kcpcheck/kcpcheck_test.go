@@ -52,5 +52,9 @@ func TestValid(t *testing.T) {
 		if got := Valid(test.p); got != test.expected {
 			t.Errorf("%s %x: got %v", test.name, test.p, got)
 		}
+		// Only one of the valid packets has something after its last segment.
+		if got := Exact(test.p); got != (test.expected && test.name != "bytes after the last segment") {
+			t.Errorf("%s %x: exact: got %v", test.name, test.p, got)
+		}
 	}
 }

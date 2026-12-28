@@ -24,8 +24,6 @@ configs:
       a.root-servers.net.      300 A   192.0.2.10
       default.example.com.     300 NS  ns.default.example.com.
       ns.default.example.com.  300 A   192.0.2.20
-      sized.example.com.       300 NS  ns.sized.example.com.
-      ns.sized.example.com.    300 A   192.0.2.21
       released.example.com.    300 NS  ns.released.example.com.
       ns.released.example.com. 300 A   192.0.2.22
       compat.example.com.      300 NS  ns.compat.example.com.
@@ -189,16 +187,6 @@ services:
     command: >
       vaydns-server -udp :53 -privkey-file /keys/server.key
       -domain default.example.com -upstream backend:80
-
-  server-sized:
-    <<: [*current, *keys]
-    networks:
-      dns-net:
-        ipv4_address: 192.0.2.21
-      backend-net:
-    command: >
-      vaydns-server -udp :53 -privkey-file /keys/server.key
-      -domain sized.example.com -upstream backend:80 -clientid-size ${RELEASE_CLIENTID_SIZE}
 
   server-released:
     <<: [*released, *keys]

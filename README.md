@@ -203,7 +203,7 @@ If another program on the machine uses TCP port 53, add `-tcp none`, and leave `
 | `-keepalive D`       | Keepalive ping interval (must match client, must be < idle-timeout) | `2s`      |
 | `-fallback ADDR`     | UDP endpoint to forward non-DNS packets to (e.g. `127.0.0.1:8888`), for at most 4096 senders at a time: when one more comes, the one that has been silent the longest is dropped | —          |
 | `-dnstt-compat`      | Use original dnstt wire format (8-byte ClientID, padding prefixes). Also sets `-idle-timeout` to 2m and `-keepalive` to 10s unless explicitly overridden. | `false`    |
-| `-clientid-size N`   | ClientID size in bytes (ignored when `-dnstt-compat` is set)       | `4`        |
+| `-clientid-size N`   | Accept only clients with this ClientID size in bytes (ignored when `-dnstt-compat` is set). For a server with many clients, see [Client IDs](#client-ids) | `4` and `2` |
 | `-record-type TYPE`  | DNS record type for downstream data: `txt`, `null`, `cname`, `a`, `aaaa`, `mx`, `ns`, `srv`, `caa`. Must match the client. Ignored (forced to `txt`) when `-dnstt-compat` is set. | `txt`      |
 | `-queue-size N`      | Packet queue size for transport and DNS layers, at least 32       | `512`      |
 | `-kcp-window-size N` | KCP send/receive window size in packets (0 = queue-size/2)        | `0`        |
@@ -519,7 +519,7 @@ By default, VayDNS uses a leaner wire protocol than dnstt (4-byte ClientID, no p
 
 Both sides must use the same mode, otherwise the client never connects; its log then says which settings to check.
 
-The `-clientid-size` flag sets the size of the ClientID without the dnstt padding format. It is ignored when `-dnstt-compat` is set. Both sides must use the same size, otherwise the client cannot connect. The default is 4 since v0.3.0 and was 2 before: if you update only one side, add `-clientid-size 2` there.
+The `-clientid-size` flag sets the size of the ClientID without the dnstt padding format, see [Client IDs](#client-ids). It is ignored when `-dnstt-compat` is set.
 
 ### What `-dnstt-compat` changes
 
@@ -553,7 +553,25 @@ VayDNS supports multiple DNS record types for downstream data encoding. Both cli
 | `aaaa` | AAAA records. Data split over up to 100 numbered answer RRs with 15 bytes each. | Bounded by UDP payload |
 | `caa` | CAA record. Payload encoded in the value portion of a fixed `issue` property. | Bounded by UDP payload |
 
-> **Compatibility:** Old VayDNS clients (pre-record-type) only send TXT queries. A new server with the default `-record-type txt` works with old clients if both sides use the same `-clientid-size` (before v0.3.0, the default was 2). Using a non-TXT type requires updating both client and server. The types `a` and `aaaa` need v0.3.0 or later on both sides, because resolvers change the order of the records and older versions could not restore it.
+> **Compatibility:** Old VayDNS clients (pre-record-type) only send TXT queries. A new server with the default `-record-type txt` works with old clients. Using a non-TXT type requires updating both client and server. The types `a` and `aaaa` need v0.3.0 or later on both sides, because resolvers change the order of the records and older versions could not restore it.
+
+### Client IDs
+
+Each client draws a random ClientID when it connects. The default of clients is 4 bytes since v0.3.0 and was 2 before. Without `-clientid-size`, a server accepts clients of both sizes at the same time, so clients can be updated later. With the flag, it accepts only that size. When a client cannot connect because it uses another size, the log of the server says so.
+
+With 2 bytes, clients can get the same ID. Then the newer client works, and the older one loses its connections and has to reconnect (servers before v0.2.9 mix up the two). Clients with 4 bytes are not affected by those with 2. This is how likely it is at any moment that at least two clients share an ID:
+
+| Clients at the same time | 2 bytes | 4 bytes |
+| ------------------------ | ------- | ------- |
+| 36 | 1% | almost never |
+| 100 | 7% | almost never |
+| 1000 | almost always | 0.01% |
+
+Clients draw a new ID each time they connect, so over time it happens more often: with 36 clients that connect 10 times a day each, about once in five days, and with 100 clients more than once a day.
+
+If you have many clients, set `-clientid-size 4` on the server. Clients before v0.3.0 can then no longer connect until they are updated or set `-clientid-size 4` too, which they support since v0.1.2. The log of the server gives this advice when it notices that two clients have the same ID, but it does not notice all of them. A single message is no reason to follow it, because everybody who can use the server can also cause one on purpose.
+
+Servers before v0.3.0 accept only one size, by default 2: add `-clientid-size 2` to newer clients that use them.
 
 ### Wire protocol differences
 

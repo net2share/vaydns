@@ -67,7 +67,7 @@ func newServerWithKey(t *testing.T, privkey []byte, serve func(net.Conn)) (resol
 	}
 	t.Cleanup(func() { dnsConn.Close() })
 	go run(privkey, domain, upstream.Addr().String(), dnsConn, nil, nil, defaultIdleTimeout, defaultKeepAlive,
-		100, 100, turbotunnel.QueueOverflowDrop, turbotunnel.WireConfig{ClientIDSize: turbotunnel.DefaultClientIDSize})
+		100, 100, turbotunnel.QueueOverflowDrop, turbotunnel.WireConfig{})
 	return dnsConn.LocalAddr().String()
 }
 

@@ -1,7 +1,7 @@
 package turbotunnel
 
 // DefaultClientIDSize is the number of bytes in a ClientID, unless set otherwise.
-// Client and server must use the same. Before v0.3.0, it was 2.
+// Before v0.3.0, it was 2. The server must accept the size that the client uses.
 const DefaultClientIDSize = 4
 
 // WireConfig holds wire protocol parameters that differ between VayDNS and
