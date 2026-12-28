@@ -346,8 +346,11 @@ func (c liveChannel) Read(p []byte) (int, error) {
 func (c liveChannel) Write(p []byte) (int, error) {
 	if len(p) > smuxHeader {
 		c.use()
-	} else if time.Duration(c.now()-c.used.Load()) > idleAfter {
+	} else if used := c.used.Load(); time.Duration(c.now()-used) > idleAfter {
 		c.setInterval(kcpIdleInterval)
+		if c.used.Load() != used { // use was called meanwhile
+			c.setInterval(kcpInterval)
+		}
 	}
 	return c.ReadWriteCloser.Write(p)
 }

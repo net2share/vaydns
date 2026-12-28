@@ -311,6 +311,29 @@ func (r packetReader) ReadFrom(p []byte) (int, net.Addr, error) {
 	return copy(p, r.packet), turbotunnel.DummyAddr{}, nil
 }
 
+// A stream begins just when KCP is about to rest.
+func TestUseWhenRestBegins(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		live, interval := newLiveness(), 0
+		live.setInterval = func(ms int) {
+			if ms == kcpIdleInterval {
+				live.use()
+			}
+			interval = ms
+		}
+		time.Sleep(idleAfter + time.Second)
+		channel := liveChannel{struct {
+			io.Reader
+			io.Writer
+			io.Closer
+		}{Writer: io.Discard}, live}
+		channel.Write(make([]byte, smuxHeader))
+		if interval != kcpInterval {
+			t.Errorf("KCP runs every %d ms, expected %d", interval, kcpInterval)
+		}
+	})
+}
+
 // While nobody uses the tunnel, KCP rests, so that it does not wake the processor all
 // the time. In use, it must not, or data arrives later.
 func TestIdleTunnelRests(t *testing.T) {
