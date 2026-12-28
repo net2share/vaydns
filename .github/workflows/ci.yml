@@ -50,6 +50,26 @@ jobs:
           GOARCH: '386'
         run: go test ./client ./dns ./noise ./turbotunnel ./internal/kcpcheck ./internal/smux ./vaydns-server
 
+      # linux/mips, for routers, is the only big-endian release. QEMU is slow, so
+      # this runs only tests that read and write packets.
+      - name: Test on MIPS
+        shell: bash # with pipefail
+        env:
+          CGO_ENABLED: '0'
+          GOARCH: mips
+          GOMIPS: softfloat
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends qemu-user
+          go test -exec qemu-mips ./dns ./noise ./turbotunnel ./internal/datagram ./internal/kcpcheck ./internal/smux
+          # run PACKAGE TEST... fails also if one of the tests does not exist or is skipped.
+          run() {
+            go test -v -exec qemu-mips -run "^($(IFS='|'; echo "${*:2}"))\$" "$1" | tee "$RUNNER_TEMP/mips.log"
+            for t in "${@:2}"; do grep -q "^--- PASS: $t " "$RUNNER_TEMP/mips.log"; done
+          }
+          run ./client TestDataLength TestSegmentLengths TestRoundTripperGoTLS
+          run ./vaydns-server TestClientPaths TestRoundTrip TestSendLoopsRoundTrip TestSegmentLengths TestTunnelOverTCP TestQueueKCP TestLeftoverPackets
+
       - name: Vet
         run: go vet ./...
 
@@ -68,8 +88,15 @@ jobs:
             goarm: 7
           - goos: linux
             goarch: 386
+          - goos: linux
+            goarch: mips
+          - goos: linux
+            goarch: mipsle
           - goos: windows
             goarch: amd64
+            suffix: .exe
+          - goos: windows
+            goarch: arm64
             suffix: .exe
           - goos: darwin
             goarch: amd64
@@ -94,6 +121,7 @@ jobs:
           GOOS: ${{ matrix.goos }}
           GOARCH: ${{ matrix.goarch }}
           GOARM: ${{ matrix.goarm }}
+          GOMIPS: softfloat # most routers have no floating point unit
         run: |
           ARCH=${{ matrix.goarch }}
           if [ "$ARCH" = "arm" ]; then
