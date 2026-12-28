@@ -155,10 +155,10 @@ func TestStart(t *testing.T) {
 		args     string
 		expected string // part of the output
 	}{
-		{"", "effective MTU 50"},
+		{"", "effective MTU 48"},
 		{"", "-clientid-size=auto "},
 		{"-clientid-size 4", "-clientid-size=4 "},
-		{"-clientid-size 2", "effective MTU 52"},
+		{"-clientid-size 2", "effective MTU 50"},
 		{"-dnstt-compat", "effective MTU 133"},
 		{"-dnstt-compat", "-idle-timeout=2m0s -keepalive=10s"},
 		{"-dnstt-compat -keepalive 2s", "-idle-timeout=2m0s -keepalive=2s"},

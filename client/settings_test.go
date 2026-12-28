@@ -220,8 +220,8 @@ func TestSettingsAfterNewTunnel(t *testing.T) {
 		wire   turbotunnel.WireConfig
 		mtu    int
 	}{
-		{func(*TunnelServer) {}, turbotunnel.WireConfig{ClientIDSize: 4}, 50},
-		{func(ts *TunnelServer) { ts.ClientIDSize = 2 }, turbotunnel.WireConfig{ClientIDSize: 2}, 52},
+		{func(*TunnelServer) {}, turbotunnel.WireConfig{ClientIDSize: 4}, 48},
+		{func(ts *TunnelServer) { ts.ClientIDSize = 2 }, turbotunnel.WireConfig{ClientIDSize: 2}, 50},
 		{func(ts *TunnelServer) { ts.DnsttCompat = true }, turbotunnel.WireConfig{ClientIDSize: 8, Compat: true}, 133},
 	} {
 		tunnel, err := NewTunnel(resolver, server)
@@ -406,14 +406,14 @@ func TestSettingsMTU(t *testing.T) {
 	if err := tunnel.InitiateDNSPacketConn(tunnel.TunnelServer.Addr); err != nil {
 		t.Fatal(err)
 	}
-	const fits, fitsLonger = 50, 141 // with MaxQnameLen 253
+	const fits, fitsLonger = 48, 141 // with MaxQnameLen 253
 	for _, test := range []struct {
 		field, argument int // -1: leave the field as it is
 		maxQnameLen     int
 		expected        int
 	}{
 		{0, 0, 0, fits},
-		{-1, 0, 253, fitsLonger}, // not the 50 from before
+		{-1, 0, 253, fitsLonger}, // not the 48 from before
 		{-1, 1000, 0, fits},
 		{-1, 30, 0, 30},
 		{-1, 0, 0, fits}, // the argument was for one call
@@ -445,11 +445,11 @@ func TestSettingsMTU(t *testing.T) {
 	if err := tunnel.InitiateDNSPacketConn(append(dns.Name{[]byte("longer")}, tunnel.TunnelServer.Addr...)); err != nil {
 		t.Fatal(err)
 	}
-	if err := tunnel.InitiateKCPConn(0); err != nil || tunnel.TunnelServer.MTU != 46 {
+	if err := tunnel.InitiateKCPConn(0); err != nil || tunnel.TunnelServer.MTU != 43 {
 		t.Errorf("with a longer domain: MTU %d, %v", tunnel.TunnelServer.MTU, err)
 	}
 
-	for mtu, expected := range map[int]string{0: "effective MTU 50", 30: "effective MTU 30", 1000: "effective MTU 50"} {
+	for mtu, expected := range map[int]string{0: "effective MTU 48", 30: "effective MTU 30", 1000: "effective MTU 48"} {
 		tunnel := withSettings(new(Tunnel))
 		tunnel.TunnelServer.MTU = mtu
 		if !logs(t, tunnel, expected) {

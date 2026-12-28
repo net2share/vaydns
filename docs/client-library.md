@@ -359,7 +359,7 @@ r.UDPAcceptErrors = true              // accept the first response, also an erro
 // Tunnel server options
 ts.DnsttCompat = true   // original dnstt wire format; the record type is then always txt
 ts.ClientIDSize = 3     // must be the same as on the server; leave it 0 (the default) unless the server uses another size than 4, or 2 as before v0.3.0: the client finds out which of these two it is
-ts.MaxQnameLen = 105    // QNAME length constraint; leave it 0 for the default
+ts.MaxQnameLen = 80     // QNAME length constraint, for resolvers that need shorter names than the default
 ts.MaxNumLabels = 2     // label count constraint
 ts.RPS = 200            // rate limit queries/second
 ts.MTU = 40             // most data in a query, if less than fits (at least 25)

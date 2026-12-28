@@ -1,9 +1,11 @@
 package client
 
 import (
+	"net"
 	"strings"
 	"testing"
 
+	"github.com/net2share/vaydns/dns"
 	"github.com/net2share/vaydns/turbotunnel"
 )
 
@@ -27,16 +29,59 @@ func TestDefaultClientIDSize(t *testing.T) {
 	}
 }
 
-// The longer ClientID must not take room from the data, whatever the domain.
-func TestDefaultMTU(t *testing.T) {
+// Many resolvers drop queries whose names have more than 101 characters, without the dot at the
+// end. A client with longer ones does not work at all there. So with the default settings, a name
+// has at most 100, as before v0.3.0, whatever the domain and the size of the ClientID.
+func TestDefaultNameLength(t *testing.T) {
+	const limit = 100
 	for n := 1; n <= 63; n++ {
-		server, err := NewTunnelServer(strings.Repeat("a", n)+".example.com", strings.Repeat("01", 32))
-		if err != nil {
-			t.Fatal(err)
-		}
-		mtu := DNSNameCapacity(server.Addr, server.effectiveMaxQnameLen(), 0) - server.wireConfig().DataOverhead()
-		if before := DNSNameCapacity(server.Addr, 101, 0) - 3; mtu < before {
-			t.Errorf("%v: MTU %d, before %d", server.Addr, mtu, before)
+		for _, size := range []int{oldClientIDSize, DefaultClientIDSize} {
+			tunnel := withSettings(new(Tunnel))
+			tunnel.TunnelServer.ClientIDSize = size
+			domain, err := dns.ParseName(strings.Repeat("a", n) + ".example.com")
+			if err != nil {
+				t.Fatal(err)
+			}
+			tunnel.TunnelServer.Addr = domain
+			mtu, err := tunnel.mtu(domain, 0)
+			if err != nil { // the domain is too long
+				if n < 25 {
+					t.Errorf("%v: %v", domain, err)
+				}
+				continue
+			}
+			var transport nameRecorder
+			c := &DNSPacketConn{clientID: turbotunnel.NewClientID(size), wireConfig: tunnel.TunnelServer.wireConfig(), domain: domain,
+				rrType: dns.RRTypeTXT, maxQnameLen: tunnel.TunnelServer.effectiveMaxQnameLen()}
+			for _, packet := range [][]byte{nil, make([]byte, mtu)} {
+				if err := c.send(&transport, packet, nil); err != nil {
+					t.Fatal(err)
+				}
+			}
+			for _, name := range transport.names {
+				if len(name) > limit {
+					t.Errorf("a name of %d characters: %s", len(name), name)
+				}
+			}
+			// Nothing of the largest packet has been cut off.
+			if last := transport.names[1]; base32Encoding.DecodedLen(len(strings.ReplaceAll(strings.TrimSuffix(last, "."+domain.String()), ".", ""))) != size+1+mtu {
+				t.Errorf("%v: a packet of %d bytes does not fit into %s", domain, mtu, last)
+			}
 		}
 	}
+}
+
+// nameRecorder keeps the names of the queries that are sent with it.
+type nameRecorder struct {
+	net.PacketConn // its other methods are not used
+	names          []string
+}
+
+func (r *nameRecorder) WriteTo(p []byte, _ net.Addr) (int, error) {
+	query, err := dns.MessageFromWireFormat(p)
+	if err != nil {
+		return 0, err
+	}
+	r.names = append(r.names, query.Question[0].Name.String())
+	return len(p), nil
 }

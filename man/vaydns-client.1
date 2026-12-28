@@ -229,10 +229,12 @@ Default:
 .It Fl max-qname-len Ar N
 Maximum total QNAME length in wire format.
 0 means the default.
-Shorter values improve compatibility with restrictive resolvers
-but reduce upstream throughput.
+Many resolvers drop queries with longer names than the default.
+Some need even shorter ones, such as 80 or 60,
+which reduces upstream throughput;
+60 needs a tunnel domain of at most 10 characters.
 Default:
-.Cm 105
+.Cm 101
 (or
 .Cm 253
 with
@@ -500,7 +502,7 @@ This number varies depending on the domain length,
 and
 .Fl dnstt-compat .
 .
-.Dl effective MTU 50
+.Dl effective MTU 48
 .
 .
 .Sh SECURITY CONSIDERATIONS
