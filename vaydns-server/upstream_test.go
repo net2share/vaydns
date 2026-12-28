@@ -2,10 +2,8 @@ package main
 
 import (
 	"encoding/hex"
-	"errors"
 	"io"
 	"net"
-	"os"
 	"runtime/debug"
 	"testing"
 	"time"
@@ -45,13 +43,9 @@ func TestUpstreamFails(t *testing.T) {
 	defer debug.SetGCPercent(debug.SetGCPercent(-1)) // it would also close a stream that is left over
 	hook := recordLog(t, log.WarnLevel)
 	tunnel := newTunnelTo(t, "127.0.0.1:0", 100, "") // nobody can listen on port 0
-	err := os.ErrDeadlineExceeded
-	for try := 0; try < 5 && errors.Is(err, os.ErrDeadlineExceeded); try++ { // the client can miss an end that comes too soon
-		conn := mustDial(t, tunnel)
-		conn.SetReadDeadline(time.Now().Add(4 * time.Second))
-		_, err = conn.Read(make([]byte, 1))
-	}
-	if err != io.EOF {
+	conn := mustDial(t, tunnel)
+	conn.SetReadDeadline(time.Now().Add(20 * time.Second))
+	if _, err := conn.Read(make([]byte, 1)); err != io.EOF {
 		t.Errorf("read: %v, expected the end", err)
 	}
 	waitFor(t, "a message about the upstream", func() bool { return logged(hook, "connect upstream") > 0 })
