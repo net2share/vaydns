@@ -323,7 +323,7 @@ These reduce upstream throughput but improve compatibility. The minimum effectiv
 | ------------------ | ---------------------------------------------------------- | --------------- |
 | `-rps N`           | Rate limit outgoing DNS queries per second (0 = unlimited). Uses a token bucket with 1-second burst allowance. Useful for resolvers that block clients above a limit. Below 5, even small requests can take many seconds or fail. | `0`             |
 | `-dnstt-compat`    | Use original dnstt wire format (8-byte ClientID, padding prefixes). Sets `-max-qname-len` to 253, `-idle-timeout` to 2m and `-keepalive` to 10s unless explicitly overridden. Forces `-record-type` to `txt` with a warning if another type is set. | `false`         |
-| `-clientid-size N` | ClientID size in bytes (ignored when `-dnstt-compat` is set) | `4`             |
+| `-clientid-size N` | ClientID size in bytes. `0` means 4, or 2 if the server does not understand 4, as before v0.3.0 (see [Client IDs](#client-ids)). Ignored when `-dnstt-compat` is set. | `0`             |
 | `-record-type TYPE` | DNS record type for downstream data: `txt`, `null`, `cname`, `a`, `aaaa`, `mx`, `ns`, `srv`, `caa`. Must match the server. | `txt`           |
 | `-utls SPEC`       | TLS fingerprint distribution (see below)                   | weighted random |
 | `-log-level LEVEL` | Log level: debug, info, warning, error                     | `info`          |
@@ -559,7 +559,11 @@ VayDNS supports multiple DNS record types for downstream data encoding. Both cli
 
 ### Client IDs
 
-Each client draws a random ClientID when it connects. The default of clients is 4 bytes since v0.3.0 and was 2 before. Without `-clientid-size`, a server accepts clients of both sizes at the same time, so clients can be updated later. With the flag, it accepts only that size. When a client cannot connect because it uses another size, the log of the server says so.
+Each client draws a random ClientID when it connects. The default size is 4 bytes since v0.3.0 and was 2 before.
+
+#### Server
+
+Without `-clientid-size`, a server accepts clients of both sizes at the same time, so clients can be updated later. With the flag, it accepts only that size. When a client uses another one, the log of the server says so. After an update of an older server, clients that are already running can keep 2 bytes until they are restarted, or until the server is set to 4.
 
 With 2 bytes, clients can get the same ID. Then the newer client works, and the older one loses its connections and has to reconnect (servers before v0.2.9 mix up the two). Clients with 4 bytes are not affected by those with 2. This is how likely it is at any moment that at least two clients share an ID:
 
@@ -571,9 +575,15 @@ With 2 bytes, clients can get the same ID. Then the newer client works, and the 
 
 Clients draw a new ID each time they connect, so over time it happens more often: with 36 clients that connect 10 times a day each, about once in five days, and with 100 clients more than once a day.
 
-If you have many clients, set `-clientid-size 4` on the server. Clients before v0.3.0 can then no longer connect until they are updated or set `-clientid-size 4` too, which they support since v0.1.2. The log of the server gives this advice when it notices that two clients have the same ID, but it does not notice all of them. A single message is no reason to follow it, because everybody who can use the server can also cause one on purpose.
+If you have many clients, set `-clientid-size 4` on the server. Newer clients find this by themselves. Those before v0.3.0 can no longer connect then, until they are updated or set `-clientid-size 4` too, which they support since v0.1.2. The log of the server gives this advice when it notices that two clients have the same ID, but it does not notice all of them. A single message is no reason to follow it, because everybody who can use the server can also cause one on purpose.
 
-Servers before v0.3.0 accept only one size, by default 2: add `-clientid-size 2` to newer clients that use them.
+#### Client
+
+Without `-clientid-size`, the client finds out which of these two the server uses. It begins with 4 bytes. A server that uses 2 answers without data. When the client is sure of that, it also tries 2 bytes, and keeps the size that works. The log says so. After two connections in a row with 2 bytes, the next one begins with them, and looks for the other size only if the server does not understand this one any more.
+
+With a server that uses 4 bytes, connecting takes no longer, and at most a few more queries when the server is busy. With one that uses 2, the first two connections take about two round trips and 0.1 seconds longer, and about 10 more queries. With a low `-rps`, it takes much longer until the first answer, for example 4 seconds instead of 2 with `-rps 5`, and 16 instead of 6 with `-rps 2`. To avoid that, set `-clientid-size 2`.
+
+If the server uses any other size, set `-clientid-size` to the same. The log of the client says so when the server understands neither 4 nor 2 bytes.
 
 ### Wire protocol differences
 

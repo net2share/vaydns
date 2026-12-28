@@ -1,6 +1,7 @@
 package main
 
 import (
+	"cmp"
 	"errors"
 	"fmt"
 	"net"
@@ -43,16 +44,15 @@ func (w *limitedWarning) reset() {
 	w.last = time.Time{}
 }
 
-// passTime makes it as if warnInterval had passed since the last warning.
+// passTime makes it as if its interval had passed since the last warning.
 func (w *limitedWarning) passTime() {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	w.last = w.last.Add(-warnInterval)
+	w.last = w.last.Add(-cmp.Or(w.interval, warnInterval))
 }
 
-// expectOne calls fail several times, and expects one warning or error with
-// text, and one more once warnInterval has passed. The others are expected at
-// debug level.
+// expectOne calls fail several times, and expects one message with text, and one more
+// once the interval of w has passed. The others are expected at debug level.
 func expectOne(t *testing.T, hook *logtest.Hook, w *limitedWarning, text string, fail func()) {
 	t.Helper()
 	log.SetLevel(log.DebugLevel)
@@ -65,7 +65,7 @@ func expectOne(t *testing.T, hook *logtest.Hook, w *limitedWarning, text string,
 		for _, entry := range hook.AllEntries() {
 			switch {
 			case !strings.Contains(entry.Message, text):
-			case entry.Level <= log.WarnLevel:
+			case entry.Level <= log.InfoLevel:
 				warnings++
 			case entry.Level == log.DebugLevel:
 				debug++

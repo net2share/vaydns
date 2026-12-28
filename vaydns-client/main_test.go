@@ -156,7 +156,8 @@ func TestStart(t *testing.T) {
 		expected string // part of the output
 	}{
 		{"", "effective MTU 50"},
-		{"", "-clientid-size=4 "},
+		{"", "-clientid-size=auto "},
+		{"-clientid-size 4", "-clientid-size=4 "},
 		{"-clientid-size 2", "effective MTU 52"},
 		{"-dnstt-compat", "effective MTU 133"},
 		{"-dnstt-compat", "-idle-timeout=2m0s -keepalive=10s"},
@@ -281,6 +282,8 @@ func TestDefaults(t *testing.T) {
 				continue
 			case name == "kcp-window-size": // 0 means half of the queue
 				value = strconv.Itoa(turbotunnel.QueueSize / 2)
+			case name == "clientid-size": // 0 means to find it
+				value = "auto"
 			}
 			if got := library["-"+name]; got != value {
 				t.Errorf("%s: -%s has the default %q, the library %q", resolver.resolverType, name, value, got)

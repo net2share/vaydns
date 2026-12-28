@@ -378,11 +378,17 @@ When set, the
 option is ignored.
 .
 .It Fl clientid-size Ar N
-Set the ClientID size in bytes.
-The server must use the same.
+Set the ClientID size in bytes, which must be the same as on the server.
+With
+.Cm 0 ,
+the client finds it: it begins with 4 bytes,
+and also tries 2, the default before v0.3.0,
+if the server answers without data.
+After two connections in a row with 2 bytes, the next one begins with them.
+Until then, connecting to an old server takes about two round trips
+and 0.1 seconds longer.
 Default:
-.Cm 4
-.Pq Cm 2 No before v0.3.0 .
+.Cm 0 .
 Ignored when
 .Fl dnstt-compat
 is set.

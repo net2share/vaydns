@@ -20,6 +20,7 @@
 package client
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -246,9 +247,9 @@ type TunnelServer struct {
 	// padding prefixes). When true, ClientIDSize is forced to 8.
 	DnsttCompat bool
 
-	// ClientIDSize is the ClientID size in bytes (default: DefaultClientIDSize).
-	// The server must use the same; before v0.3.0, the default was 2. Ignored when
-	// DnsttCompat is true.
+	// ClientIDSize is the ClientID size in bytes (default: 0 or less = 4, or 2 if the
+	// server does not understand 4, see DefaultClientIDSize). Ignored when DnsttCompat
+	// is true.
 	ClientIDSize int
 
 	// MaxQnameLen is the maximum QNAME wire length (default: DefaultMaxQnameLen, or 253
@@ -315,11 +316,21 @@ func (ts *TunnelServer) wireConfig() turbotunnel.WireConfig {
 	return turbotunnel.WireConfig{ClientIDSize: positiveOr(ts.ClientIDSize, DefaultClientIDSize)}
 }
 
+// findsIDSize returns whether the client finds the size of the ClientID by itself. Then
+// wireConfig has the size that it tries first.
+func (ts *TunnelServer) findsIDSize() bool {
+	return !ts.DnsttCompat && ts.ClientIDSize <= 0
+}
+
 // whatToCheck returns what may be wrong if the client has never reached the server.
 func (ts *TunnelServer) whatToCheck() string {
 	const same = "check that the server is running and has the same domain, public key"
 	if ts.DnsttCompat {
 		return same + " and dnstt compatibility"
+	}
+	if ts.findsIDSize() {
+		return fmt.Sprintf(same+", record type and client ID size %d (or %d, as before v0.3.0; the client tries both), and no dnstt compatibility",
+			DefaultClientIDSize, oldClientIDSize)
 	}
 	return fmt.Sprintf(same+", record type and client ID size %d (the default is %d, and 2 before v0.3.0), and no dnstt compatibility",
 		ts.wireConfig().ClientIDSize, DefaultClientIDSize)
@@ -414,6 +425,7 @@ type Tunnel struct {
 	ctx          context.Context      // until Close, see untilClosed
 	cancel       context.CancelCauseFunc
 
+	idMemory        idMemory                       // about the tunnel server
 	warned          []string                       // the warnings about settings that have been logged
 	setMTU, usedMTU int                            // TunnelServer.MTU before and after InitiateKCPConn has replaced it
 	fingerprints    map[[2]string]*fingerprintList // by the ResolverAddr and Fingerprints of the resolver
@@ -808,7 +820,12 @@ func (t *Tunnel) openDNS(tr *transport, domain dns.Name) {
 	rrType, _ := t.TunnelServer.rrType() // see check
 	isAnswer := func(resp *dns.Message) bool { return isAnswer(resp, domain, rrType) }
 	tr.isAnswer.Store(&isAnswer)
-	tr.dnsPacketConn = NewDNSPacketConn(tr.resolverConn, tr.remoteAddr, domain, rateLimiter, maxQnameLen, t.TunnelServer.MaxNumLabels, t.TunnelServer.wireConfig(), tr.forgedStats, rrType, t.effectivePacketQueueSize(), t.effectiveQueueOverflowMode())
+	var search *idSearch
+	if t.TunnelServer.findsIDSize() {
+		// The original remembers it for later sessions.
+		search = newIDSearch(&cmp.Or(t.original, t).idMemory, tr.forgedStats.logger())
+	}
+	tr.dnsPacketConn = newDNSPacketConn(tr.resolverConn, tr.remoteAddr, domain, rateLimiter, maxQnameLen, t.TunnelServer.MaxNumLabels, t.TunnelServer.wireConfig(), tr.forgedStats, rrType, t.effectivePacketQueueSize(), t.effectiveQueueOverflowMode(), search)
 }
 
 // InitiateKCPConn opens a KCP connection over the DNS packet connection.
@@ -865,6 +882,9 @@ func (t *Tunnel) openKCP(tr *transport, mtu int) (*kcp.UDPSession, *liveness, er
 	if rc := conn.SetMtu(mtu); !rc {
 		conn.Close()
 		return nil, nil, fmt.Errorf("failed to set KCP MTU to %d", mtu)
+	}
+	if search := tr.dnsPacketConn.search; search != nil { // last, because an error must not disturb the old session
+		search.start(conn.GetConv())
 	}
 	return conn, live, nil
 }

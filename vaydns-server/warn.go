@@ -1,6 +1,7 @@
 package main
 
 import (
+	"cmp"
 	"sync"
 	"time"
 
@@ -13,16 +14,17 @@ const warnInterval = 10 * time.Second
 
 // limitedWarning is one kind of such warnings.
 type limitedWarning struct {
-	mu   sync.Mutex
-	last time.Time
+	interval time.Duration // 0 means warnInterval
+	mu       sync.Mutex
+	last     time.Time
 }
 
-// log logs a message with logf, but not more often than warnInterval. The other
+// log logs a message with logf, but not more often than w.interval. The other
 // messages are logged at debug level.
 func (w *limitedWarning) log(logf func(string, ...interface{}), format string, args ...interface{}) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	if time.Since(w.last) < warnInterval {
+	if time.Since(w.last) < cmp.Or(w.interval, warnInterval) {
 		log.Debugf(format, args...)
 		return
 	}

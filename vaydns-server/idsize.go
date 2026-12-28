@@ -3,6 +3,7 @@ package main
 import (
 	"fmt"
 	"strconv"
+	"time"
 
 	log "github.com/sirupsen/logrus"
 
@@ -42,10 +43,20 @@ func hasPacketAt(payload []byte, n int) bool {
 	return len(payload) > n && int(payload[n]) == len(payload)-n-1 && kcpcheck.Exact(payload[n+1:])
 }
 
-var idSizeWarning limitedWarning
+var (
+	idSizeWarning limitedWarning
+	// Clients that try both default sizes are nothing unusual, so this must not hold back
+	// idSizeWarning.
+	otherDefaultInfo = limitedWarning{interval: time.Minute}
+)
 
-// checkIDSize logs a warning if payload is from a client that cannot connect because its
-// ClientIDs have another size than idSize, the one that the server has read it with.
+// isDefaultIDSize returns whether clients use this size if it is not set.
+func isDefaultIDSize(size int) bool {
+	return size == turbotunnel.DefaultClientIDSize || size == oldIDSize
+}
+
+// checkIDSize logs a message if payload is from a client whose ClientIDs have another size
+// than idSize, the one that the server has read it with, so that it cannot connect like this.
 func checkIDSize(payload []byte, idSize int, wireConfig turbotunnel.WireConfig) {
 	if fitsIDSize(payload, idSize) {
 		return
@@ -56,6 +67,8 @@ func checkIDSize(payload []byte, idSize int, wireConfig turbotunnel.WireConfig) 
 		}
 		if n == 8+1+3 && payload[8] == 224+3 { // see nextPacketDnstt
 			idSizeWarning.log(log.Warnf, "a dnstt client cannot connect: the server needs -dnstt-compat for it")
+		} else if isDefaultIDSize(n) && isDefaultIDSize(idSize) {
+			otherDefaultInfo.log(log.Infof, "a client uses client IDs of %d bytes, but the server accepts only %s (see -clientid-size); clients since v0.3.0 find the right size by themselves, older ones cannot connect", n, idSizes(wireConfig))
 		} else {
 			idSizeWarning.log(log.Warnf, "a client with client IDs of %d bytes cannot connect: the server accepts %s bytes (see -clientid-size)", n, idSizes(wireConfig))
 		}

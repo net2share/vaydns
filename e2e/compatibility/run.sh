@@ -76,7 +76,6 @@ check_all() {
 servers=(server-default server-released server-compat server-dnstt server-a server-aaaa server-tcp)
 bind=192.0.2.11 unbound=192.0.2.12 knot=192.0.2.13
 client="vaydns-client -pubkey-file /keys/server.pub"
-size="-clientid-size 2" # the default of the last release; 4 since v0.3.0
 for resolver in bind unbound knot; do
     udp="-udp ${!resolver}:53"
     tunnel "client current, server current, $resolver" client "$client $udp -domain default.example.com -listen"
@@ -84,7 +83,7 @@ for resolver in bind unbound knot; do
     tunnel "client $RELEASE, server current, $resolver" client-released "$client $udp -domain default.example.com -listen"
     tunnel "client dnstt, server current, $resolver" client-released "dnstt-client $udp -pubkey-file /keys/server.pub compat.example.com"
     [ $resolver = knot ] && continue # after timeouts, it gives up a server without DNS over TCP
-    tunnel "client current, server $RELEASE, $resolver" client "$client $udp $size -domain released.example.com -listen"
+    tunnel "client current, server $RELEASE, $resolver" client "$client $udp -domain released.example.com -listen"
     tunnel "client current, server dnstt, $resolver" client "$client $udp -dnstt-compat -domain dnstt.example.com -listen"
 done
 current="client current, server current, bind"

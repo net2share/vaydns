@@ -186,7 +186,7 @@ A `ConnectError` counts what came back:
 | `REFUSED` | The resolver does not work for you, or not for this domain. |
 | `Other` | The answers do not come from the tunnel server: they are forged, or the resolver does not support the record type. |
 | `HTTPErrors` | The DoH resolver answers, but not with a DNS message: 403 or 429 if it refuses you or so many requests, 502 or 504 if it gets no answer from the server. With 404 or a web page, there is no resolver at this address, or the network wants its users to log in first. `ResolverErr` has the last one. |
-| `Answers`, not `Acknowledged` | The server answers, but does not understand the client: the client ID size or the dnstt mode is different. Or many packets are lost. |
+| `Answers`, not `Acknowledged` | The server answers, but does not understand the client: the dnstt mode is different, or the client ID size (with `ClientIDSize` 0, the client understands servers with 4 and with 2 bytes). Or many packets are lost. |
 | `Acknowledged` | The server has received the handshake, but its answer has not arrived: the public key is wrong, or many packets are lost. |
 
 ```go
@@ -202,7 +202,7 @@ case !errors.As(err, &failed):
 case failed.Acknowledged:
 	fmt.Println("check the public key, or try again on a better network")
 case failed.Answers > 0:
-	fmt.Println("check the client ID size")
+	fmt.Println("check the client ID size and the dnstt mode of the server")
 case failed.NXDOMAIN > 0:
 	fmt.Println("check the domain and the record type")
 default:
@@ -323,7 +323,7 @@ r.UDPAcceptErrors = true              // accept the first response, also an erro
 
 // Tunnel server options
 ts.DnsttCompat = true   // original dnstt wire format; the record type is then always txt
-ts.ClientIDSize = 2     // must be the same as on the server; leave it 0 (the default, 4) unless the server uses another size, such as 2 before v0.3.0
+ts.ClientIDSize = 3     // must be the same as on the server; leave it 0 (the default) unless the server uses another size than 4, or 2 as before v0.3.0: the client finds out which of these two it is
 ts.MaxQnameLen = 105    // QNAME length constraint; leave it 0 for the default
 ts.MaxNumLabels = 2     // label count constraint
 ts.RPS = 200            // rate limit queries/second

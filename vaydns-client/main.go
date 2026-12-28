@@ -182,7 +182,7 @@ Known TLS fingerprints for -utls are:
 	flag.IntVar(&udpQueriesPerSocket, "udp-queries-per-socket", 1, "queries that a UDP worker sends from one socket before it opens a new one (-1 = keep the socket)")
 	flag.BoolVar(&udpAcceptErrors, "udp-accept-errors", false, "accept the first DNS response, also an error or an empty one, instead of filtering them (disables censorship evasion)")
 	flag.BoolVar(&compatDnstt, "dnstt-compat", false, "use original dnstt wire format (8-byte ClientID, padding prefixes)")
-	flag.IntVar(&clientIDSize, "clientid-size", client.DefaultClientIDSize, "client ID size in bytes, the same as on the server (ignored when -dnstt-compat is set)")
+	flag.IntVar(&clientIDSize, "clientid-size", 0, "client ID size in bytes; 0 means 4, or 2 if the server does not understand 4, as before v0.3.0 (ignored when -dnstt-compat is set)")
 	flag.StringVar(&recordTypeStr, "record-type", "txt", "DNS record type for downstream data (txt, null, cname, a, aaaa, mx, ns, srv, caa)")
 	flag.IntVar(&queueSize, "queue-size", turbotunnel.QueueSize, "packet queue size for transport and DNS layers")
 	flag.IntVar(&kcpWindowSize, "kcp-window-size", 0, "KCP send/receive window size in packets (0 = queue-size/2)")

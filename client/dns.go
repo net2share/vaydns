@@ -197,7 +197,8 @@ func forgedInfoMilestone(total uint64) bool {
 // be correlated. When sending a query, we generate a random ID, and when
 // receiving a response, we ignore the ID.
 type DNSPacketConn struct {
-	clientID   turbotunnel.ClientID
+	clientID   turbotunnel.ClientID // of the next query; only sendLoop uses it
+	search     *idSearch            // for the size of the ClientID, or nil
 	wireConfig turbotunnel.WireConfig
 	domain     dns.Name
 	// rrType is the DNS record type used for downstream data (TXT, NULL, CNAME,
@@ -231,6 +232,12 @@ type DNSPacketConn struct {
 // forgedStats is shared with the transport layer (e.g. UDPPacketConn) for
 // consistent forged response tracking; if nil, a new instance is created.
 func NewDNSPacketConn(transport net.PacketConn, addr net.Addr, domain dns.Name, rateLimiter *RateLimiter, maxQnameLen int, maxNumLabels int, wireConfig turbotunnel.WireConfig, forgedStats *ForgedStats, rrType uint16, queueSize int, overflowMode turbotunnel.QueueOverflowMode) *DNSPacketConn {
+	return newDNSPacketConn(transport, addr, domain, rateLimiter, maxQnameLen, maxNumLabels, wireConfig, forgedStats, rrType, queueSize, overflowMode, nil)
+}
+
+// newDNSPacketConn is NewDNSPacketConn, but if search is not nil, that finds the size of the
+// ClientID, and wireConfig has the largest one.
+func newDNSPacketConn(transport net.PacketConn, addr net.Addr, domain dns.Name, rateLimiter *RateLimiter, maxQnameLen int, maxNumLabels int, wireConfig turbotunnel.WireConfig, forgedStats *ForgedStats, rrType uint16, queueSize int, overflowMode turbotunnel.QueueOverflowMode, search *idSearch) *DNSPacketConn {
 	if maxQnameLen <= 0 || maxQnameLen > 253 {
 		maxQnameLen = 253
 	}
@@ -239,11 +246,15 @@ func NewDNSPacketConn(transport net.PacketConn, addr net.Addr, domain dns.Name, 
 	}
 	// Generate a new random ClientID.
 	clientID := turbotunnel.NewClientID(wireConfig.ClientIDSize)
+	if search != nil {
+		clientID = search.ids[0]
+	}
 	if rrType == 0 {
 		rrType = dns.RRTypeTXT
 	}
 	c := &DNSPacketConn{
 		clientID:        clientID,
+		search:          search,
 		wireConfig:      wireConfig,
 		domain:          domain,
 		rrType:          rrType,
@@ -484,6 +495,12 @@ func (c *DNSPacketConn) recvLoop(transport net.PacketConn, addr net.Addr) error 
 			log.Warnf("the server is too old for the record types a and aaaa; it must be v0.3.0 or later")
 		}
 
+		if c.search != nil && !c.search.over.Load() {
+			if payload, err := tunnelPayload(&resp, c.domain, c.rrType); err == nil && !c.search.received(&resp, payload) {
+				continue
+			}
+		}
+
 		// Pull out the packets contained in the payload.
 		r := bytes.NewReader(payload)
 		any := false
@@ -632,6 +649,9 @@ func (c *DNSPacketConn) send(transport net.PacketConn, p []byte, addr net.Addr) 
 		encoded = encoded[:encodedCapacity]
 	}
 	labels := chunks(encoded, labelLen)
+	if c.search != nil && !c.search.over.Load() {
+		c.search.sent(c.clientID, labels[0])
+	}
 	labels = append(labels, domain...)
 	name, err := dns.NewName(labels)
 	if err != nil {
@@ -670,6 +690,22 @@ func (c *DNSPacketConn) send(transport net.PacketConn, p []byte, addr net.Addr) 
 	return err
 }
 
+// sendAs is like send, but with another ClientID, and when the rate limiter allows it. It
+// does not return errors: if they last, send has them as well.
+func (c *DNSPacketConn) sendAs(id turbotunnel.ClientID, transport net.PacketConn, p []byte, addr net.Addr) {
+	closed := c.QueuePacketConn.Closed()
+	c.rateLimiter.wait(closed)
+	select {
+	case <-closed:
+		return
+	default:
+	}
+	own := c.clientID
+	c.clientID = id
+	c.send(transport, p, addr)
+	c.clientID = own
+}
+
 // sendLoop takes packets that have been written using c.WriteTo, and sends them
 // on the network using send. It also does polling with empty packets when
 // requested by pollChan or after a timeout.
@@ -680,10 +716,25 @@ func (c *DNSPacketConn) sendLoop(transport net.PacketConn, addr net.Addr) error 
 	outgoing := c.QueuePacketConn.OutgoingQueue(addr)
 	closed := c.QueuePacketConn.Closed()
 	log := c.forgedStats.logger()
+	var searchAgain chan struct{}
+	if c.search != nil {
+		searchAgain = c.search.wake
+	}
 	var lastWarning time.Time
 	for {
 		var p []byte
 		pollTimerExpired := false
+		// The search comes first: with a low rate limit, KCP repeats packets
+		// faster than we can send them.
+		select {
+		case <-searchAgain:
+			packets, id := c.search.again()
+			for _, p := range packets {
+				c.sendAs(id, transport, p, addr)
+			}
+			continue
+		default:
+		}
 		// Prioritize sending an actual data packet from outgoing. Only
 		// consider a poll when outgoing is empty.
 		select {
@@ -695,6 +746,9 @@ func (c *DNSPacketConn) sendLoop(transport net.PacketConn, addr net.Addr) error 
 			case <-closed:
 				return nil
 			case p = <-outgoing:
+			case <-searchAgain:
+				c.search.wakeUp() // for the select above
+				continue
 			case <-c.pollChan:
 			case <-pollTimer.C:
 				pollTimerExpired = true
@@ -727,6 +781,14 @@ func (c *DNSPacketConn) sendLoop(transport net.PacketConn, addr net.Addr) error 
 			pollDelay = initPollDelay
 		}
 		pollTimer.Reset(pollDelay)
+
+		if c.search != nil {
+			id, other := c.search.next(p)
+			c.clientID = id
+			if other != "" {
+				c.sendAs(other, transport, p, addr)
+			}
+		}
 
 		// Unlike in the server, in the client we assume that because
 		// the data capacity of queries is so limited, it's not worth
