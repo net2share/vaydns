@@ -17,6 +17,13 @@ const (
 	// smaller response counts as repeated by the resolver.
 	fullSizeTime = 2 * time.Second
 
+	// BIND since 9.18 asks for a smaller response only when it repeats a query. BIND 9.16 does
+	// it for all queries for some time after a loss, and behind a DNS router, some resolvers
+	// can always do it. If at least this part of the new questions, looking back on about
+	// recentQuestions, is for smaller responses, new ones are most likely not late.
+	minSmall        = 0.25
+	recentQuestions = 32
+
 	// Clients up to v0.2.9 wait 500 ms for the answer to a query over UDP. When a
 	// resolver has to ask again over TCP, that takes two more round trips. This is
 	// how long they may take. The rest is for the way between the client and the
@@ -49,6 +56,7 @@ const (
 // BIND 9.16 usually accepts full-size responses, but only small ones after a loss.
 type clientPath struct {
 	fullSize time.Time // the last query for a full-size response
+	small    float64   // about the part of the questions that were new and for smaller ones, see small
 	overTCP  time.Time // the last query over TCP that came in time; zero if TCP does not work
 	tried    time.Time // when we last tried whether it works
 	trying   bool      // whether no query has come over TCP since then
@@ -115,16 +123,21 @@ func (p *clientPaths) longestName(id turbotunnel.ClientID) (n int) {
 
 // full records a query for a full-size response.
 func (p *clientPaths) full(id turbotunnel.ClientID, now time.Time) {
-	p.get(id, func(path *clientPath) { path.fullSize = now })
+	p.get(id, func(path *clientPath) {
+		path.fullSize = now
+		path.small -= path.small / recentQuestions
+	})
 }
 
-// small is for a query from the resolver at addr for a smaller response. isLate is
-// whether the resolver has most likely repeated the query, isSmall whether it never
-// accepts more, and canUseTCP whether it can ask again over TCP. If it accepts
+// small is for a query from the resolver at addr for a smaller response. repeated is
+// whether the same question has come before, and has got an answer: after isLate, its next
+// repeat counts as new, which only makes path.small larger. isLate is whether the resolver has most
+// likely repeated the query, so that the answer is of no use any more, isSmall whether
+// it never accepts more, and canUseTCP whether it can ask again over TCP. If it accepts
 // full-size responses at other times, a query of this client must have come over TCP
 // in time. That others with the same address use TCP is not enough: behind a DNS
 // router, this can be another resolver.
-func (p *clientPaths) small(id turbotunnel.ClientID, addr net.Addr, now time.Time) (isLate, isSmall, canUseTCP bool) {
+func (p *clientPaths) small(id turbotunnel.ClientID, addr net.Addr, repeated bool, now time.Time) (isLate, isSmall, canUseTCP bool) {
 	p.get(id, func(path *clientPath) {
 		since := now.Sub(path.fullSize)
 		if since >= tcpWorksTime {
@@ -134,7 +147,11 @@ func (p *clientPaths) small(id turbotunnel.ClientID, addr net.Addr, now time.Tim
 		if path.truncated > 1 && now.Sub(path.firstTruncated) > noTCPDelay {
 			path.overTCP, path.tried, path.truncated = time.Time{}, now, 0
 		}
-		isLate, canUseTCP = since < fullSizeTime, now.Sub(path.overTCP) < tcpWorksTime
+		if !repeated {
+			path.small += (1 - path.small) / recentQuestions
+		}
+		canUseTCP = now.Sub(path.overTCP) < tcpWorksTime
+		isLate = since < fullSizeTime && (repeated || !canUseTCP || path.small < minSmall)
 	})
 	return isLate, isSmall, canUseTCP
 }

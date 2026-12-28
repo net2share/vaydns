@@ -331,8 +331,9 @@ func TestResponseSizes(t *testing.T) {
 					tooLarge := 0
 					for i, limit := range []int{max(512, int(size)), 512} {
 						expected := full
-						// See TestSmallerRepeatedQueries.
-						late := i == 1 && size >= 1232 && name != "cname" && tcp != "works"
+						// See TestSmallerRepeatedQueries. The first late query is for finding
+						// out whether TCP works.
+						late := i == 1 && size >= 1232 && name != "cname"
 						if len(responses[2]) > limit || late {
 							expected.Answer = nil
 							if tooLarge++; tcp == "works" || tcp == "unknown" && tooLarge == 1 {

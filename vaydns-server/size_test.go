@@ -302,31 +302,41 @@ func TestLateQuerySize(t *testing.T) {
 }
 
 // A resolver can use a full and a smaller size in turns. If it can use TCP for what does
-// not fit, its smaller queries count all as late, but the server answers them.
+// not fit, the server answers the smaller queries. But repeated ones are late, and so are
+// those with new questions if there are only a few.
 func TestSizesInTurns(t *testing.T) {
 	const id = turbotunnel.ClientID("ab")
 	udp := &net.UDPAddr{IP: net.IPv4(192, 0, 2, 1), Port: 53}
-	paths, answers := newClientPaths(nil), newRecentAnswers()
-	paths.get(id, func(path *clientPath) { path.overTCP = time.Now() })
-	ttConn := turbotunnel.NewQueuePacketConn(turbotunnel.DummyAddr{}, 0, 8, "")
-	defer ttConn.Close()
-	for i, test := range []struct {
-		question byte
-		size     int
-	}{{1, 4096}, {1, 1100}, {2, 4096}, {3, 1220}, {4, 4096}, {4, 1100}, {5, 1100}} {
-		query := queryWithName(t, []byte{id[0], id[1], 0xff, test.question}, 105)
-		query.Additional[0].Class = uint16(test.size)
-		buf, err := query.WireFormat()
-		if err != nil {
-			t.Fatal(err)
-		}
-		conn := &messages{queries: [][]byte{buf}, addrs: []net.Addr{udp}}
-		ch := make(chan *record, 1)
-		if err := recvLoop(testDomain, conn, ttConn, answers, paths, newShortNames(), ch, nil, &ServerStats{}, turbotunnel.WireConfig{ClientIDSize: 2}); err != io.EOF {
-			t.Fatal(err)
-		}
-		if rec := <-ch; rec.Answer == nil || rec.Size != min(test.size, maxUDPPayload) {
-			t.Errorf("query %d is refused: %+v", i, rec)
+	for _, small := range []float64{0.5, 0} { // the part of the new questions before
+		paths, answers := newClientPaths(nil), newRecentAnswers()
+		paths.get(id, func(path *clientPath) { path.overTCP, path.small = time.Now(), small })
+		ttConn := turbotunnel.NewQueuePacketConn(turbotunnel.DummyAddr{}, 0, 8, "")
+		defer ttConn.Close()
+		asked := make(map[byte]bool)
+		for i, test := range []struct {
+			question byte
+			size     int
+		}{{1, 4096}, {1, 1100}, {2, 4096}, {3, 1220}, {4, 4096}, {4, 1100}, {5, 1100}} {
+			query := queryWithName(t, []byte{id[0], id[1], 0xff, test.question}, 105)
+			query.Additional[0].Class = uint16(test.size)
+			buf, err := query.WireFormat()
+			if err != nil {
+				t.Fatal(err)
+			}
+			conn := &messages{queries: [][]byte{buf}, addrs: []net.Addr{udp}}
+			ch := make(chan *record, 1)
+			if err := recvLoop(testDomain, conn, ttConn, answers, paths, newShortNames(), ch, nil, &ServerStats{}, turbotunnel.WireConfig{ClientIDSize: 2}); err != io.EOF {
+				t.Fatal(err)
+			}
+			size := min(test.size, maxUDPPayload)
+			isLate := asked[test.question] || small == 0 && size < maxUDPPayload
+			if isLate {
+				size = 0
+			}
+			asked[test.question] = true
+			if rec := <-ch; (rec.Answer == nil) != isLate || rec.Size != size {
+				t.Errorf("small %v, query %d: late %v, for %d bytes, expected %v, %d", small, i, rec.Answer == nil, rec.Size, isLate, size)
+			}
 		}
 	}
 }
