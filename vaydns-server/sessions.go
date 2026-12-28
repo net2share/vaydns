@@ -625,11 +625,8 @@ func (c *sessionConn) Read(p []byte) (int, error) {
 }
 
 // Write makes the packets for p as large as the names of the client allow. They get
-// smaller again only if one of its queries leaves less room after all. Packets that are
-// too large by then wait for a query with a shorter name, such as a poll. In one rare
-// case, no query has room for them: when the resolver changes for good to a somewhat
-// smaller size, about 1000 to 1150 bytes with the default settings, and TCP is blocked.
-// Then the client has to reconnect once.
+// smaller again only if one of its queries has a longer name after all. Packets that are
+// too large by then wait for a query with a shorter name, such as a poll.
 func (c *sessionConn) Write(p []byte) (int, error) {
 	c.writeOnce.Do(func() { c.writeErr = c.sessions.accept(c.UDPSession) })
 	if c.writeErr != nil {

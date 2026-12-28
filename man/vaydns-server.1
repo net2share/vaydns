@@ -153,6 +153,7 @@ If TCP port 53 cannot be opened,
 logs a warning when such a resolver is used, and
 .Fl mtu Cm 512
 makes it work.
+Between 513 and about 660, there is less room for data than with 512.
 Values above 4096 count as 4096, the largest response that clients accept.
 The smallest value depends on
 .Fl record-type :
@@ -395,8 +396,10 @@ on the length of
 instead of
 .Fl mtu .
 It is for queries with the longest possible name.
-Clients with shorter names get larger packets,
-as long as the responses have at most 1232 bytes.
+The responses to shorter names stay smaller than
+.Fl mtu .
+Only if that is 512 or less,
+clients with shorter names get larger packets.
 .
 .Dl effective MTU 932
 .

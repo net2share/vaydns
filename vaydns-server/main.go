@@ -1048,12 +1048,7 @@ func recvLoop(domain dns.Name, dnsConn survive.Reader, ttConn *turbotunnel.Queue
 			} else if ans, repeated = answers.get(question, now); repeated {
 				payload = nil // KCP has these packets already
 			}
-			// The size of a repeated query says nothing about the next ones. But if the
-			// question is new, the resolver may use several sizes in turns, and packets
-			// have to fit all of them.
-			if !isLate || ans != nil && !repeated {
-				paths.query(clientID, taken(query.Question[0].Name, size))
-			}
+			paths.query(clientID, nameLen(query.Question[0].Name))
 			if overTCP {
 				paths.overTCP(clientID, now, ans.truncated.Load())
 			}
@@ -1257,7 +1252,7 @@ func sendLoop(dnsConn net.PacketConn, paths *clientPaths, ttConn *turbotunnel.Qu
 			// section with downstream packets.
 			var payload bytes.Buffer
 			tooSmall := false // the response, even for one packet
-			room := sizes[taken(rec.Resp.Question[0].Name, rec.Size)]
+			room := sizes[nameLen(rec.Resp.Question[0].Name)]
 			// We loop and bundle as many packets from OutgoingQueue
 			// into the response as will fit. Any packet that would
 			// overflow the capacity of the DNS response, we stash
@@ -1455,11 +1450,9 @@ func sendResponse(dnsConn net.PacketConn, paths *clientPaths, rec *record, domai
 // maxNameLen is the most octets that a name can have.
 const maxNameLen = 255
 
-// safeSize is the size up to which responses use the room that short names leave, even
-// if -mtu is larger. Many resolvers ask the server for up to 4096 bytes, but pass only
-// 1232 on to their clients. A -mtu of up to about 1400 works behind them, at least for the
-// responses to polls, whose names are short: they stay about 150 bytes or more below it.
-const safeSize = 1232
+// classicSize is the limit of DNS over UDP without EDNS. A resolver cannot state a smaller one.
+// https://tools.ietf.org/html/rfc1035#section-4.2.1
+const classicSize = 512
 
 // nameLen returns how many octets a name has in a DNS message.
 func nameLen(name dns.Name) int {
@@ -1514,42 +1507,51 @@ func maxPayload(limit, octets int, domain dns.Name) int {
 	return max(size, 0)
 }
 
-// taken returns how many octets a query takes away from the bytes of a response, which
-// are maxUDPPayload or safeSize: the length of its name, and what is missing if its
-// resolver accepts only size bytes. It is at most maxNameLen, which even the smallest
-// packets of a full segment leave free. If the resolver accepts so little that those do
-// not fit beside any name, what is missing does not count: they have to go over TCP in
-// any case.
-func taken(name dns.Name, size int) int {
-	n := nameLen(name)
-	if missing := min(maxUDPPayload, safeSize) - size; 0 < missing && missing < maxNameLen {
-		n = min(n+missing, maxNameLen)
-	}
-	return n
-}
-
 // payloadSizes holds how many bytes of data to put into a response at most, for each
-// number of octets that the query has taken away.
+// length of the name in the query.
 //
-// Responses stay one byte below maxUDPPayload. BIND 9.16 repeats a query that got no
-// response with the size of the largest one so far, and only a query for less than
-// maxUDPPayload can count as late. A name of maxNameLen is the exception: sessions
-// start with packets for it, so it decides which -mtu is too small, and all other
-// responses have room for them.
+// It is what fits beside the longest name, whatever the name is, as in all servers up to
+// v0.2.9. So the responses to shorter names stay smaller than -mtu. With the room of short
+// names, downloads would be faster, but some networks lose larger responses without an
+// error. A tunnel that has worked there would still connect, and then downloads would stop.
+//
+// Only with a -mtu of up to classicSize do responses use all of it, because the longest
+// name would take half of that.
 type payloadSizes [maxNameLen + 1]int
 
 func newPayloadSizes(domain dns.Name) *payloadSizes {
 	var sizes payloadSizes
-	sizes[maxNameLen] = maxPayload(maxUDPPayload, maxNameLen, domain)
-	for n := 3; n < maxNameLen; n++ {
-		sizes[n] = max(maxPayload(min(maxUDPPayload, safeSize)-1, n, domain), sizes[maxNameLen])
+	for n := range sizes {
+		longest := maxNameLen
+		if maxUDPPayload <= classicSize {
+			longest = n
+		}
+		sizes[n] = maxPayload(maxUDPPayload, longest, domain)
 	}
 	return &sizes
 }
 
 // mtu returns the size of the largest packet that fits, with its length in 2 bytes, into
-// the response to a query that takes away so many octets.
-func (s *payloadSizes) mtu(taken int) int { return s[taken] - 2 }
+// the response to a query with a name of so many octets.
+func (s *payloadSizes) mtu(nameLen int) int { return s[nameLen] - 2 }
+
+// usualNameLen is the length of the names of a client with the default -max-qname-len.
+const usualNameLen = 102
+
+// log logs the size of packets, and warns if there would be more room with a smaller -mtu.
+func (s *payloadSizes) log(domain dns.Name) {
+	mtu, usual := s.mtu(maxNameLen), s.mtu(usualNameLen)
+	if usual == mtu {
+		log.Infof("effective MTU %d", mtu)
+	} else {
+		log.Infof("effective MTU %d, and %d for clients with the default -max-qname-len", mtu, usual)
+	}
+	classic := func(nameLen int) int { return maxPayload(classicSize, nameLen, domain) - 2 }
+	if maxUDPPayload > classicSize && classic(maxNameLen) >= minMTU && classic(usualNameLen) > usual {
+		log.Warnf("there is more room for data with -mtu %d (%d bytes for clients with the default -max-qname-len) than with -mtu %d (%d)",
+			classicSize, classic(usualNameLen), maxUDPPayload, usual)
+	}
+}
 
 // minMTU is the smallest packet size for KCP that is of any use.
 const minMTU = 80
@@ -1585,13 +1587,14 @@ func run(privkey []byte, domain dns.Name, upstream string, dnsConn net.PacketCon
 	// query's Question section, which is of variable length. But KCP cuts
 	// data into packets before we know which query they answer. So a session
 	// starts with packets that fit even in the worst case of a maximum-length
-	// name. They get larger once we know the longest name that its client sends.
+	// name. With a small -mtu, they get larger once we know the longest name that
+	// its client sends, see payloadSizes.
 	sizes := newPayloadSizes(domain)
 	mtu := sizes.mtu(maxNameLen)
 	if mtu < minMTU {
 		return tooSmallError(domain)
 	}
-	log.Infof("effective MTU %d", mtu)
+	sizes.log(domain)
 
 	// Start up the virtual PacketConn for turbotunnel.
 	ttConn := turbotunnel.NewQueuePacketConn(turbotunnel.DummyAddr{}, idleTimeout*2, queueSize, queueOverflowMode)
@@ -1606,7 +1609,7 @@ func run(privkey []byte, domain dns.Name, upstream string, dnsConn net.PacketCon
 		tcp = newTCPQueries(dnsListener, maxTCPConns, tcpTimeout)
 	}
 	answers, paths, names := newRecentAnswers(), newClientPaths(tcp), newShortNames()
-	sessions.mtu = func(id turbotunnel.ClientID) int { return sizes.mtu(paths.mostTaken(id)) }
+	sessions.mtu = func(id turbotunnel.ClientID) int { return sizes.mtu(paths.longestName(id)) }
 	go func() {
 		err := acceptSessions(ln, sessions, privkey, mtu, upstream, keepAlive, kcpWindowSize)
 		if err != nil {
