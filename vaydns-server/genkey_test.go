@@ -7,7 +7,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"runtime"
 	"slices"
 	"strings"
 	"syscall"
@@ -193,9 +192,6 @@ func TestForceFlag(t *testing.T) {
 
 // Devices cannot be truncated, and both keys may go to the same one.
 func TestGenerateKeypairDevice(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("no /dev/null")
-	}
 	if err := generateKeypair(os.DevNull, os.DevNull, false); err != nil {
 		t.Fatal(err)
 	}

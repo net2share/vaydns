@@ -138,8 +138,13 @@ func TestSessionWithStalledUploads(t *testing.T) {
 	c := newClientConn(t, srv, "gone")
 	sess := fastSession(t, c)
 	sent := make(chan int, 1024)
-	for i := 0; i < streams; i++ {
-		stream := open(t, sess)
+	// All of them first: on Windows, where the system keeps less of an upload, some of
+	// them are enough to block the session, and then no other can be opened.
+	uploads := make([]*smux.Stream, streams)
+	for i := range uploads {
+		uploads[i] = open(t, sess)
+	}
+	for _, stream := range uploads {
 		go func() {
 			chunk := make([]byte, 32*1024)
 			for {

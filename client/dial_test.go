@@ -384,8 +384,10 @@ func TestDialContextDoH(t *testing.T) {
 				openAll(t, conn)
 			}
 			exchange(t, conn, 100)
-			if dials, opened := dials.Load(), srv.opened.Load(); dials != opened || test.proto == "HTTP/2" && opened != 4 {
-				t.Errorf("%d connections, %d of them from DialContext", opened, dials)
+			// The server may take a moment to notice the last ones.
+			eventually(t, "not all connections are from DialContext", func() bool { return dials.Load() == srv.opened.Load() })
+			if opened := srv.opened.Load(); test.proto == "HTTP/2" && opened != 4 {
+				t.Errorf("%d connections", opened)
 			}
 			tunnel.Close()
 			eventually(t, "a connection is still open", func() bool { return open.Load() == 0 })

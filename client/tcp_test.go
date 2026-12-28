@@ -149,6 +149,7 @@ func TestConnectionWarnings(t *testing.T) {
 		{"no DNS", func(conn *net.TCPConn) {
 			readMessage(conn)
 			io.WriteString(conn, "HTTP/1.1 403 Forbidden\r\n\r\n")
+			io.Copy(io.Discard, conn) // Closing it at once can discard the text.
 		}, []string{"no answer to a query"}},
 		{"silent", func(conn *net.TCPConn) { io.Copy(io.Discard, conn) }, []string{"no answer from the resolver", "for 100ms"}},
 		{"reset after an answer", func(conn *net.TCPConn) {

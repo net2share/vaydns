@@ -108,6 +108,7 @@ func TestTCPQueriesIdle(t *testing.T) {
 	start := time.Now()
 	conns := []net.Conn{dial(), dial(), dial()}
 	for _, i := range []int{1, 2, 0} {
+		time.Sleep(20 * time.Millisecond) // The clock of Windows is coarse.
 		conns[i].Write([]byte("\x00\x01q"))
 		next(t, queries)
 	}
@@ -144,13 +145,16 @@ func (c *fakeConn) Close() error         { c.closed = true; return nil }
 func TestTCPQueriesPerNetwork(t *testing.T) {
 	queries, _ := newTestTCPQueries(t, 10, time.Minute)
 	conns := make(map[string]*fakeConn)
+	last := time.Now().Add(-time.Second)
 	add := func(addr string) {
 		t.Helper()
 		conns[addr] = &fakeConn{addr: netip.MustParseAddrPort(addr)}
 		conn := &tcpConn{Conn: conns[addr]}
 		queries.add(conn)
+		last = last.Add(time.Millisecond) // The clock of Windows is not that fine.
+		queries.conns[conn] = last
 		if !strings.HasPrefix(addr, "192.0.2.") { // the others are in use
-			queries.conns[conn] = time.Now().Add(-10 * time.Second)
+			queries.conns[conn] = last.Add(-10 * time.Second)
 		}
 	}
 	expectClosed := func(addrs ...string) {
@@ -200,7 +204,9 @@ func TestTCPQueriesStalled(t *testing.T) {
 	stop := time.AfterFunc(20*time.Second, func() { peer.Close() })
 	defer stop.Stop()
 	for {
-		peer.respond(make([]byte, 1000))
+		for range maxTCPResponses { // Every pause may last 16 ms on Windows.
+			peer.respond(make([]byte, 1000))
+		}
 		time.Sleep(time.Microsecond)
 		queries.mu.Lock()
 		n := len(queries.conns)
@@ -443,6 +449,7 @@ func TestTCPWorksFor(t *testing.T) {
 		}
 		queries.networks.Set(network, false, time.Nanosecond)
 	}
+	time.Sleep(20 * time.Millisecond) // The clock of Windows is coarse.
 	if logged.Len() > 0 {
 		t.Errorf("logged %q", logged.String())
 	}
@@ -579,24 +586,25 @@ func smallResolver(t *testing.T, server string, overTCP, tooLarge *atomic.Int32)
 	return front.LocalAddr().String()
 }
 
-// listenUDPAndTCP listens on the same port for both. A port that is free for UDP may
-// be in use for TCP, so it tries several.
+// listenUDPAndTCP listens on the same port for UDP and TCP. TCP is first, because Windows
+// reserves whole ranges of ports for it, which UDP does not notice.
 func listenUDPAndTCP(t *testing.T) (net.PacketConn, net.Listener) {
 	t.Helper()
-	for i := 0; ; i++ {
-		conn, err := net.ListenPacket("udp", "127.0.0.1:0")
-		if err != nil {
-			t.Fatal(err)
+	var err error
+	for range 20 { // the port may be in use for UDP
+		var ln net.Listener
+		if ln, err = net.Listen("tcp", "127.0.0.1:0"); err != nil {
+			break
 		}
-		ln, err := net.Listen("tcp", conn.LocalAddr().String())
-		if err == nil {
+		var conn net.PacketConn
+		if conn, err = net.ListenPacket("udp", ln.Addr().String()); err == nil {
+			t.Cleanup(func() { conn.Close(); ln.Close() })
 			return conn, ln
 		}
-		conn.Close()
-		if i == 20 {
-			t.Fatal(err)
-		}
+		ln.Close()
 	}
+	t.Fatal(err)
+	return nil, nil
 }
 
 // A tunnel works through a resolver that needs DNS over TCP.

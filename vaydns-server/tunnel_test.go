@@ -158,7 +158,8 @@ func TestStopClient(t *testing.T) {
 func blockedWrites() (n int) {
 	buf := make([]byte, 1<<22)
 	for _, g := range strings.Split(string(buf[:runtime.Stack(buf, true)]), "\n\n") {
-		if strings.Contains(g, "client.(*Tunnel).handleConn.") && strings.Contains(g, "waitWrite(") {
+		if strings.Contains(g, "client.(*Tunnel).handleConn.") && (strings.Contains(g, "waitWrite(") ||
+			strings.Contains(g, "poll.(*FD).Write(") && strings.Contains(g, "waitIO(")) { // on Windows
 			n++
 		}
 	}
@@ -168,9 +169,6 @@ func blockedWrites() (n int) {
 // Close must also close the connection of a program that has stopped reading, such as
 // a paused download.
 func TestClosePausedDownload(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("blockedWrites does not recognise blocked writes there")
-	}
 	resolverAddr, pubkey := newServer(t, func(conn net.Conn) {
 		for err := error(nil); err == nil; {
 			_, err = conn.Write(make([]byte, 1<<16))
@@ -291,10 +289,13 @@ func TestStepsAgain(t *testing.T) {
 	}{
 		{0, all, 0}, {0, all, 0}, {1, all, 0}, {2, all, 0},
 		{2, handshake + 1, 0}, {2, all, 0}, // the old Noise channel has no session
-		{2, handshake + 1, 1}, {2, all, 0}, // the old KCP connection has no Noise channel
+		{2, handshake + 1, 50 * time.Millisecond}, {2, all, 0}, // the old KCP connection has no Noise channel
 		{0, all, 0},
 	} {
-		tunnel.HandshakeTimeout = round.timeout
+		tunnel.HandshakeTimeout, tunnel.TunnelServer.PubKey = round.timeout, pubkey
+		if round.timeout > 0 {
+			tunnel.TunnelServer.PubKey = strings.Repeat("01", 32) // so the server does not answer
+		}
 		for j, step := range steps[round.first:round.end] {
 			if err := step(); (err != nil) != (round.timeout > 0 && round.first+j == handshake) {
 				t.Fatalf("round %d, step %d: %v", i, round.first+j, err)

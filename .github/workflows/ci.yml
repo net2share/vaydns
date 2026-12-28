@@ -13,6 +13,42 @@ jobs:
   test:
     uses: ./.github/workflows/test.yml
 
+  # Not in test.yml, so that no release waits for it: how reliable these systems
+  # are here is not known yet.
+  windows:
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-2025
+            arch: amd64
+          - os: windows-11-arm
+            arch: arm64
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: '1.27'
+          check-latest: true
+
+      # Go has no race detector for Windows on ARM. TestPrograms, which runs the
+      # real programs, must not be missing or skipped.
+      - name: Test
+        shell: bash # with pipefail
+        env:
+          CGO_ENABLED: '0' # as in the releases
+        run: |
+          go version | grep 'windows/${{ matrix.arch }}$'
+          go test -timeout 5m -v ./... | tee "$RUNNER_TEMP/test.log"
+          grep '^--- PASS: TestPrograms ' "$RUNNER_TEMP/test.log"
+
   build:
     runs-on: ubuntu-latest
     timeout-minutes: 15
