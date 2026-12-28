@@ -15,7 +15,7 @@ permissions:
 jobs:
   test:
     runs-on: ubuntu-26.04
-    timeout-minutes: 25
+    timeout-minutes: 20
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -32,30 +32,81 @@ jobs:
       - name: Build
         run: CGO_ENABLED=0 go build -v -ldflags="-X main.version=${GITHUB_SHA::7}" ./...
 
+      # Ubuntu restricts user namespaces. Without them, some tests skip themselves.
+      - name: Allow user namespaces
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
+
       - name: Test
         run: go test -race -v ./...
 
       # Go can change capabilities on all threads only without cgo, which -race
-      # needs. Ubuntu restricts user namespaces, and one test needs root.
+      # needs. One test needs root.
       - name: Test capabilities without cgo
         shell: bash # with pipefail
         env:
           CGO_ENABLED: '0'
         run: |
-          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
           go test -count=1 -v -run 'Raise|ListenOnLowPort|AsPID1' ./internal/process ./vaydns-client ./vaydns-server | tee "$RUNNER_TEMP/caps.log"
           go test -count=1 -v -exec sudo -run Traceback ./internal/process | tee -a "$RUNNER_TEMP/caps.log"
           ! grep -e '--- SKIP' "$RUNNER_TEMP/caps.log"
 
-      # Some releases are for 32-bit systems.
+      - name: Vet
+        run: go vet ./...
+
+  # Some releases are for 32-bit systems.
+  test-32-bit:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.ref }}
+          persist-credentials: false
+
+      - name: Setup Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: '1.27'
+          check-latest: true
+
+      # Ubuntu restricts user namespaces. Without them, some tests skip themselves.
+      - name: Allow user namespaces
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
+
       - name: Test on 32 bits
         env:
           CGO_ENABLED: '0'
           GOARCH: '386'
         run: go test ./client ./dns ./noise ./turbotunnel ./internal/kcpcheck ./internal/smux ./vaydns-server
 
-      # linux/mips, for routers, is the only big-endian release. QEMU is slow, so
-      # this runs only tests that read and write packets.
+  # linux/mips, for routers, is the only big-endian release. QEMU is slow, so
+  # this runs only tests that read and write packets.
+  test-mips:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 20
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.ref }}
+          persist-credentials: false
+
+      - name: Setup Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: '1.27'
+          check-latest: true
+
+      # Sometimes the servers for the packages do not answer.
+      - name: Install QEMU
+        run: |
+          install() {
+            sudo timeout 120 apt-get update -qq &&
+              sudo timeout 120 apt-get install -y -qq --no-install-recommends qemu-user
+          }
+          install || install || install
+
       - name: Test on MIPS
         shell: bash # with pipefail
         env:
@@ -63,8 +114,6 @@ jobs:
           GOARCH: mips
           GOMIPS: softfloat
         run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq --no-install-recommends qemu-user
           go test -exec qemu-mips ./dns ./noise ./turbotunnel ./internal/datagram ./internal/kcpcheck ./internal/smux
           # run PACKAGE TEST... fails also if one of the tests does not exist or is skipped.
           run() {
@@ -74,13 +123,9 @@ jobs:
           run ./client TestDataLength TestSegmentLengths TestRoundTripperGoTLS
           run ./vaydns-server TestClientPaths TestRoundTrip TestSendLoopsRoundTrip TestSegmentLengths TestTunnelOverTCP TestQueueKCP TestLeftoverPackets
 
-      - name: Vet
-        run: go vet ./...
-
   e2e:
     runs-on: ubuntu-26.04
     timeout-minutes: 30
-    needs: test
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
