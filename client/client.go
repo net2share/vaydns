@@ -692,7 +692,7 @@ func (r Resolver) connect(ctx context.Context, o connectOptions) (net.PacketConn
 			}
 		} else if id != nil {
 			dialTLSContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
-				return dialUTLS(ctx, dial, network, addr, nil, id)
+				return dialUTLS(ctx, dial, network, addr, nil, id, true)
 			}
 		} else {
 			dialTLSContext = func(ctx context.Context, network, addr string) (net.Conn, error) {

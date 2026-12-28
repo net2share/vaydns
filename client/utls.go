@@ -75,13 +75,15 @@ func UTLSLookup(label string) *utls.ClientHelloID {
 // UTLSDialContext connects to the given network address and initiates a TLS
 // handshake with the provided ClientHelloID, and returns the resulting TLS
 // connection. The TCP connection may take at most 30 seconds and the handshake 10,
-// or less if ctx ends earlier.
+// or less if ctx ends earlier. It offers HTTP like a browser, which some DoT resolvers
+// refuse: for those, use a Resolver with ResolverTypeDOT.
 func UTLSDialContext(ctx context.Context, network, addr string, config *utls.Config, id *utls.ClientHelloID) (*utls.UConn, error) {
-	return dialUTLS(ctx, directDial, network, addr, config, id)
+	return dialUTLS(ctx, directDial, network, addr, config, id, false)
 }
 
-// dialUTLS is like UTLSDialContext, but dial makes the TCP connection.
-func dialUTLS(ctx context.Context, dial dialFunc, network, addr string, config *utls.Config, id *utls.ClientHelloID) (*utls.UConn, error) {
+// dialUTLS is like UTLSDialContext, but dial makes the TCP connection. With forDoT, the
+// hello does not offer HTTP, see removeALPN.
+func dialUTLS(ctx context.Context, dial dialFunc, network, addr string, config *utls.Config, id *utls.ClientHelloID, forDoT bool) (*utls.UConn, error) {
 	// Set the SNI from addr, if not already set.
 	if config == nil {
 		config = &utls.Config{}
@@ -100,7 +102,11 @@ func dialUTLS(ctx context.Context, dial dialFunc, network, addr string, config *
 		return nil, err
 	}
 	uconn := utls.UClient(conn, config, *id)
-	if err := fixRandomHello(uconn); err != nil {
+	err = fixRandomHello(uconn)
+	if err == nil && forDoT {
+		err = removeALPN(uconn)
+	}
+	if err != nil {
 		uconn.Close()
 		return nil, err
 	}
@@ -165,6 +171,27 @@ func fixRandomHello(uconn *utls.UConn) error {
 	if has(utls.X25519) {
 		shares.KeyShares = slices.DeleteFunc(shares.KeyShares, func(s utls.KeyShare) bool { return s.Group == utls.CurveP256 })
 	}
+	return nil
+}
+
+// removeALPN takes the list of HTTP versions (ALPN) out of a hello, its predecessor (NPN) of
+// iOS 11 and 12, which uTLS cannot complete when the server chooses it, and the settings for
+// HTTP (ALPS), which browsers send only together with the list. Some DoT resolvers, such as
+// Knot Resolver, end the handshake if "dot" is not in the list. They do not need a list:
+// Android sends none either. A list with only "dot" would not work with a TLS proxy in
+// front of the resolver that knows only HTTP, such as Traefik with its default settings.
+func removeALPN(uconn *utls.UConn) error {
+	// Generate the hello now, so that it can be changed before it is sent.
+	if err := uconn.BuildHandshakeState(); err != nil {
+		return err
+	}
+	uconn.Extensions = slices.DeleteFunc(uconn.Extensions, func(ext utls.TLSExtension) bool {
+		switch ext.(type) {
+		case *utls.ALPNExtension, *utls.NPNExtension, *utls.ApplicationSettingsExtension, *utls.ApplicationSettingsExtensionNew:
+			return true
+		}
+		return false
+	})
 	return nil
 }
 
@@ -253,7 +280,7 @@ func (rt *utlsRoundTripper) dial(ctx context.Context, addr string) (*utls.UConn,
 	if id == nil {
 		return nil, errors.New("the connection had another TLS fingerprint")
 	}
-	uconn, err := dialUTLS(ctx, rt.dialContext, "tcp", addr, rt.config, id)
+	uconn, err := dialUTLS(ctx, rt.dialContext, "tcp", addr, rt.config, id, false)
 	if err != nil {
 		return nil, rt.hello.report(i, nil, err)
 	}

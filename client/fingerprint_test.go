@@ -6,6 +6,7 @@ import (
 	"crypto/tls"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"slices"
 	"strings"
@@ -484,5 +485,132 @@ func TestDoTAnotherFingerprint(t *testing.T) {
 	dial()
 	if f.String() == "Firefox 120" {
 		t.Error("no change after a long time")
+	}
+}
+
+// The hello for a DoT resolver offers no HTTP: Knot Resolver and others would end the
+// handshake. The rest is as for DoH.
+func TestDoTHello(t *testing.T) {
+	const alpn, padding, npn, alps, alpsNew = 16, 21, 13172, 17513, 17613 // extensions
+	extensions := func(hello *tls.ClientHelloInfo) (all, others []uint16) {
+		for _, ext := range hello.Extensions {
+			if ext&0x0f0f == 0x0a0a {
+				ext = 0x0a0a // GREASE
+			}
+			all = append(all, ext)
+			if !slices.Contains([]uint16{alpn, padding, npn, alps, alpsNew}, ext) {
+				others = append(others, ext)
+			}
+		}
+		slices.Sort(others) // Chrome shuffles them
+		return all, others
+	}
+	// connect returns the hello for the resolver.
+	connect := func(resolver Resolver, resolverType ResolverType) *tls.ClientHelloInfo {
+		t.Helper()
+		addr, hellos := helloServer(t)
+		if resolverType == ResolverTypeDOH {
+			addr = "https://" + addr + "/dns-query"
+		}
+		tunnel := withSettings(new(Tunnel))
+		defer tunnel.Close()
+		tunnel.Resolver = resolver
+		tunnel.Resolver.ResolverType, tunnel.Resolver.ResolverAddr = resolverType, addr
+		if err := tunnel.InitiateResolverConnection(); err == nil { // DoH
+			tunnel.resolverConn.WriteTo([]byte("query"), turbotunnel.DummyAddr{})
+		}
+		return nextHello(t, hellos)
+	}
+	for _, name := range FingerprintNames() {
+		resolvers := []Resolver{{Fingerprints: name}}
+		if name != noFingerprint {
+			resolvers = append(resolvers, Resolver{UTLSClientHelloID: UTLSLookup(name)})
+		}
+		repeat := 1
+		if name == "random" {
+			repeat = 20
+		}
+		for range repeat {
+			for _, resolver := range resolvers {
+				all, others := extensions(connect(resolver, ResolverTypeDOT))
+				for _, ext := range []uint16{alpn, npn, alps, alpsNew} {
+					if slices.Contains(all, ext) {
+						t.Errorf("%s: extension %d in the hello for DoT", name, ext)
+					}
+				}
+				doh := connect(resolver, ResolverTypeDOH)
+				if len(doh.SupportedProtos) == 0 || doh.SupportedProtos[0] != "h2" {
+					t.Errorf("%s: DoH with the protocols %q", name, doh.SupportedProtos)
+				}
+				if name == "random" || name == noFingerprint {
+					continue // each hello is another one, or that of net/http
+				}
+				if _, expected := extensions(doh); !slices.Equal(others, expected) {
+					t.Errorf("%s: the other extensions are %v, and %v for DoH", name, others, expected)
+				}
+			}
+		}
+	}
+}
+
+// UTLSDialContext is for HTTP too, so it still offers that.
+func TestUTLSDialContextOffersHTTP(t *testing.T) {
+	addr, hellos := helloServer(t)
+	if conn, err := UTLSDialContext(context.Background(), "tcp", addr, nil, UTLSLookup("Firefox_120")); err == nil {
+		conn.Close()
+	}
+	if protocols := nextHello(t, hellos).SupportedProtos; !slices.Contains(protocols, "h2") {
+		t.Errorf("the protocols are %q", protocols)
+	}
+}
+
+// Every fingerprint works with DoT resolvers and proxies that know only some protocols.
+func TestDoTHandshake(t *testing.T) {
+	certificates := newDoHServer(t, "HTTP/1.1", nil).TLS.Certificates
+	for name, config := range map[string]*tls.Config{
+		"resolver":            {NextProtos: []string{"dot"}},
+		"resolver, TLS 1.2":   {NextProtos: []string{"dot"}, MaxVersion: tls.VersionTLS12},
+		"HTTP proxy":          {NextProtos: []string{"h2", "http/1.1"}},
+		"HTTP proxy, TLS 1.2": {NextProtos: []string{"h2", "http/1.1"}, MaxVersion: tls.VersionTLS12},
+	} {
+		config.Certificates = certificates
+		ln, err := tls.Listen("tcp", "127.0.0.1:0", config)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer ln.Close()
+		go func() {
+			for {
+				conn, err := ln.Accept()
+				if err != nil {
+					return
+				}
+				go func() {
+					defer conn.Close()
+					io.Copy(conn, conn)
+				}()
+			}
+		}()
+		for _, entry := range utlsClientHelloIDMap {
+			for i := range 20 {
+				id := *entry.ID
+				if entry.Label == "random" {
+					id.Seed = &utls.PRNGSeed{byte(i)}
+				} else if i > 0 {
+					break
+				}
+				conn, err := dialUTLS(context.Background(), directDial, "tcp", ln.Addr().String(), &utls.Config{InsecureSkipVerify: true}, &id, true)
+				if err != nil {
+					t.Errorf("%s: %s: %v", name, entry.Label, err)
+					continue
+				}
+				got := make([]byte, 5)
+				conn.Write([]byte("query"))
+				if _, err := io.ReadFull(conn, got); string(got) != "query" {
+					t.Errorf("%s: %s: got %q, %v", name, entry.Label, got, err)
+				}
+				conn.Close()
+			}
+		}
 	}
 }

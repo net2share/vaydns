@@ -176,8 +176,8 @@ func (f *fingerprintList) worked(i int) {
 	}
 }
 
-// dial makes a TLS connection over one from dialTCP. If a fingerprint fails, it tries the
-// others at once.
+// dial makes a TLS connection to a DoT resolver over one from dialTCP. If a fingerprint
+// fails, it tries the others at once.
 func (f *fingerprintList) dial(ctx context.Context, dialTCP dialFunc, network, addr string) (net.Conn, error) {
 	for {
 		id, i := f.get()
@@ -185,7 +185,7 @@ func (f *fingerprintList) dial(ctx context.Context, dialTCP dialFunc, network, a
 		var err error
 		if id == nil {
 			conn, err = dialTLS(ctx, dialTCP, network, addr)
-		} else if uconn, uerr := dialUTLS(ctx, dialTCP, network, addr, nil, id); uerr != nil {
+		} else if uconn, uerr := dialUTLS(ctx, dialTCP, network, addr, nil, id, true); uerr != nil {
 			err = uerr
 		} else {
 			conn = uconn
