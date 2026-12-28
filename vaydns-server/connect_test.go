@@ -47,7 +47,7 @@ func newPath(t *testing.T, kind, serverAddr, pubkey string) *path {
 	start := func(addr string) string {
 		mu.Lock()
 		defer mu.Unlock()
-		conn, err := net.ListenPacket("udp", addr)
+		conn, err := listenAgain(func() (net.PacketConn, error) { return net.ListenPacket("udp", addr) })
 		if err != nil {
 			t.Error(err)
 			return ""
@@ -83,6 +83,17 @@ func newPath(t *testing.T, kind, serverAddr, pubkey string) *path {
 		p.resolver = client.Resolver{ResolverType: client.ResolverTypeDOH, ResolverAddr: "https://" + proxy.addr + "/dns-query"}
 	}
 	return p
+}
+
+// listenAgain calls listen until it works. If a port was free for a while, another socket can have
+// it, for example a client for a query, for up to 5 seconds.
+func listenAgain[T any](listen func() (T, error)) (T, error) {
+	for deadline := time.Now().Add(20 * time.Second); ; time.Sleep(10 * time.Millisecond) {
+		l, err := listen()
+		if err == nil || time.Now().After(deadline) {
+			return l, err
+		}
+	}
 }
 
 func (p *path) relay(conn net.PacketConn, serverAddr string) {
@@ -132,7 +143,7 @@ func newTCPProxy(t *testing.T, target string) *tcpProxy {
 func (p *tcpProxy) start() {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	ln, err := net.Listen("tcp", p.addr)
+	ln, err := listenAgain(func() (net.Listener, error) { return net.Listen("tcp", p.addr) })
 	if err != nil {
 		p.t.Error(err)
 		return
@@ -196,9 +207,32 @@ func (p *path) newTunnel(t *testing.T) *client.Tunnel {
 	if err != nil {
 		t.Fatal(err)
 	}
-	tunnel := &client.Tunnel{Resolver: p.resolver, TunnelServer: server, Logger: slog.New(slog.NewTextHandler(t.Output(), nil))}
-	t.Cleanup(func() { tunnel.Close() })
+	log := &testOutput{w: t.Output()}
+	tunnel := &client.Tunnel{Resolver: p.resolver, TunnelServer: server, Logger: slog.New(slog.NewTextHandler(log, nil))}
+	t.Cleanup(func() {
+		tunnel.Close()
+		log.end()
+	})
 	return tunnel
+}
+
+// testOutput is the output of a test until its end. The last goroutines of a tunnel can still
+// log for a moment after Close, which would be a data race then.
+type testOutput struct {
+	mu sync.Mutex
+	w  io.Writer
+}
+
+func (o *testOutput) Write(p []byte) (int, error) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	return o.w.Write(p)
+}
+
+func (o *testOutput) end() {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	o.w = io.Discard
 }
 
 // onEachPath runs a test over UDP, DoT and DoH.
