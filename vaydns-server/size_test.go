@@ -6,6 +6,9 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"os"
+	"os/exec"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -15,6 +18,7 @@ import (
 	"github.com/net2share/vaydns/dns"
 	"github.com/net2share/vaydns/noise"
 	"github.com/net2share/vaydns/turbotunnel"
+	log "github.com/sirupsen/logrus"
 	"github.com/xtaci/kcp-go/v5"
 )
 
@@ -56,6 +60,46 @@ var recordTypes = []struct {
 	{"srv", func(rr []dns.RR) ([]byte, error) { return dns.DecodeRDataSRV(rr[0].Data, testDomain) }},
 }
 
+// The log says how much room for data there is, and warns if a smaller -mtu has more.
+func TestLogSizes(t *testing.T) {
+	defer func(mtu int, rrType uint16) { maxUDPPayload, recordType = mtu, rrType }(maxUDPPayload, recordType)
+	hook := recordLog(t, log.InfoLevel)
+	domain, err := dns.ParseName("t.example.com")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, test := range []struct {
+		rrType uint16
+		mtu    int
+		size   string
+		warns  bool
+	}{
+		{dns.RRTypeTXT, 1232, "effective MTU 932", false},
+		{dns.RRTypeTXT, 512, "effective MTU 215, and 367 for clients with the default -max-qname-len", false},
+		{dns.RRTypeTXT, 513, "effective MTU 216", true},
+		{dns.RRTypeTXT, 660, "effective MTU 362", true},
+		{dns.RRTypeTXT, 670, "effective MTU 372", false},
+		{dns.RRTypeCNAME, 600, "effective MTU 145", false}, // -mtu does not matter
+		{dns.RRTypeA, 730, "effective MTU 80", false},      // 512 is too small
+	} {
+		hook.Reset()
+		recordType, maxUDPPayload = test.rrType, test.mtu
+		newPayloadSizes(domain).log(domain)
+		var sizes []string // without what is left of other tests
+		for _, entry := range hook.AllEntries() {
+			if strings.HasPrefix(entry.Message, "effective MTU") {
+				sizes = append(sizes, entry.Message)
+			}
+		}
+		if len(sizes) != 1 || sizes[0] != test.size {
+			t.Errorf("type %d, -mtu %d: %q, expected %q", test.rrType, test.mtu, sizes, test.size)
+		}
+		if n := logged(hook, "there is more room"); (n == 1) != test.warns {
+			t.Errorf("type %d, -mtu %d: %d warnings", test.rrType, test.mtu, n)
+		}
+	}
+}
+
 // The computed room is what a response really has: the data arrives whole, and with one
 // more byte the response is too large or cannot be built.
 func TestPayloadSizes(t *testing.T) {
@@ -65,14 +109,10 @@ func TestPayloadSizes(t *testing.T) {
 		if recordType, err = dns.ParseRecordType(test.name); err != nil {
 			t.Fatal(err)
 		}
-		sizes := newPayloadSizes(testDomain)
 		for _, limit := range []int{512, 1231, 1232, 1400, 4096} {
 			previous := 1 << 16
 			for n := 20; n <= maxNameLen; n++ {
 				size := maxPayload(limit, n, testDomain)
-				if n < maxNameLen && limit == maxUDPPayload-1 && sizes[n] != size || n == maxNameLen && limit == maxUDPPayload && sizes[n] != size {
-					t.Errorf("%s: room for %d bytes in the table, %d computed", test.name, sizes[n], size)
-				}
 				if size > previous {
 					t.Errorf("%s, %d bytes: a name of %d octets leaves more room than a shorter one", test.name, limit, n)
 				}
@@ -170,27 +210,10 @@ func rdata(rrs []dns.RR) (data [][]byte) {
 	return data
 }
 
-// The packets for a client have to leave room for its longest name, and for what its
-// resolver accepts less.
-func TestMostTaken(t *testing.T) {
+// The server knows the longest name of each client, whatever the size of the responses is that
+// a query allows.
+func TestLongestName(t *testing.T) {
 	const id, other = turbotunnel.ClientID("ab"), turbotunnel.ClientID("cd")
-	for _, test := range []struct{ nameLen, size, expected int }{
-		{105, maxUDPPayload, 105},
-		{105, 65535, 105}, // TCP
-		{105, maxUDPPayload - 12, 117},
-		{105, maxUDPPayload - 150, 255},
-		{105, maxUDPPayload - 151, 255}, // all packets fit beside shorter names only
-		{30, maxUDPPayload - 254, 255},
-		{30, maxUDPPayload - 255, 30}, // no packet fits, so TCP carries them
-		{30, 512, 30},
-		{255, maxUDPPayload, 255},
-	} {
-		if got := taken(nameOf(test.nameLen), test.size); got != test.expected {
-			t.Errorf("a name of %d octets, %d bytes: %d octets taken, expected %d", test.nameLen, test.size, got, test.expected)
-		}
-	}
-
-	// Through recvLoop, with several clients.
 	server, conn := udpPair(t)
 	ttConn := turbotunnel.NewQueuePacketConn(turbotunnel.DummyAddr{}, 0, 8, "")
 	defer ttConn.Close()
@@ -203,8 +226,8 @@ func TestMostTaken(t *testing.T) {
 		expected, other int
 	}{
 		{id, 40, 512, 40, 255}, // nothing is known about the other one
-		{id, 61, 1220, 73, 255},
-		{id, 60, 1220, 73, 255},
+		{id, 61, 1220, 61, 255},
+		{id, 60, 1220, 61, 255},
 		{id, 105, 4096, 105, 255},
 		{id, 105, 1220, 105, 255}, // late, see TestLateQuerySize
 		{other, 200, 4096, 105, 200},
@@ -221,8 +244,8 @@ func TestMostTaken(t *testing.T) {
 			t.Fatal(err)
 		}
 		<-ch
-		if a, b := paths.mostTaken(id), paths.mostTaken(other); a != test.expected || b != test.other {
-			t.Errorf("query %d: %d and %d octets taken, expected %d and %d", i, a, b, test.expected, test.other)
+		if a, b := paths.longestName(id), paths.longestName(other); a != test.expected || b != test.other {
+			t.Errorf("query %d: names of up to %d and %d octets, expected %d and %d", i, a, b, test.expected, test.other)
 		}
 	}
 }
@@ -240,7 +263,7 @@ func TestLateQuerySize(t *testing.T) {
 			t.Fatal(err)
 		}
 		sizes := newPayloadSizes(testDomain)
-		for _, n := range []int{30, 105, 160, 254} { // for 255, see payloadSizes
+		for _, n := range []int{30, 105, 160, 254} { // with 255, it is as large as -mtu, and cannot count as late
 			paths, answers := newClientPaths(nil), newRecentAnswers()
 			ttConn := turbotunnel.NewQueuePacketConn(turbotunnel.DummyAddr{}, 0, 8, "")
 			conn := &messages{}
@@ -274,16 +297,12 @@ func TestLateQuerySize(t *testing.T) {
 			if rec := ask(largest); rec.Answer != nil || rec.Size != 0 {
 				t.Errorf("%s, a name of %d octets: the repeated query for %d bytes does not count as late", name, n, largest)
 			}
-			if got := paths.mostTaken(id); got != n {
-				t.Errorf("%s, a name of %d octets: %d octets taken after the repeated query", name, n, got)
-			}
 		}
 	}
 }
 
 // A resolver can use a full and a smaller size in turns. If it can use TCP for what does
-// not fit, its smaller queries count all as late, but the packets still have to fit them.
-// A repeated query says nothing about the next ones.
+// not fit, its smaller queries count all as late, but the server answers them.
 func TestSizesInTurns(t *testing.T) {
 	const id = turbotunnel.ClientID("ab")
 	udp := &net.UDPAddr{IP: net.IPv4(192, 0, 2, 1), Port: 53}
@@ -292,17 +311,9 @@ func TestSizesInTurns(t *testing.T) {
 	ttConn := turbotunnel.NewQueuePacketConn(turbotunnel.DummyAddr{}, 0, 8, "")
 	defer ttConn.Close()
 	for i, test := range []struct {
-		question       byte
-		size, expected int
-	}{
-		{1, 4096, 105},
-		{1, 1100, 105},
-		{2, 4096, 105},
-		{3, 1220, 105 + 12},
-		{4, 4096, 105 + 12},
-		{4, 1100, 105 + 12},
-		{5, 1100, 105 + 132},
-	} {
+		question byte
+		size     int
+	}{{1, 4096}, {1, 1100}, {2, 4096}, {3, 1220}, {4, 4096}, {4, 1100}, {5, 1100}} {
 		query := queryWithName(t, []byte{id[0], id[1], 0xff, test.question}, 105)
 		query.Additional[0].Class = uint16(test.size)
 		buf, err := query.WireFormat()
@@ -317,50 +328,75 @@ func TestSizesInTurns(t *testing.T) {
 		if rec := <-ch; rec.Answer == nil || rec.Size != min(test.size, maxUDPPayload) {
 			t.Errorf("query %d is refused: %+v", i, rec)
 		}
-		if got := paths.mostTaken(id); got != test.expected {
-			t.Errorf("query %d: %d octets taken, expected %d", i, got, test.expected)
-		}
 	}
 }
 
-// With a larger -mtu, short names make packets larger only as long as the responses stay
-// below safeSize, but no packet is smaller than those for the longest name.
-func TestSizesWithMTU(t *testing.T) {
+// No response is larger than one of the server v0.2.9 with the same settings, because some
+// networks lose larger ones without an error. An -mtu of up to 512 is the exception.
+func TestResponsesAsSmallAsBefore(t *testing.T) {
 	defer func(saved int, savedType uint16) { maxUDPPayload, recordType = saved, savedType }(maxUDPPayload, recordType)
-	for _, test := range []struct {
-		mtu, size, taken int // of a query with a name of 105 octets for size bytes
-	}{
-		{1233, 1232, 105},
-		{1233, 1220, 117},
-		{1300, 1232, 105},
-		{1400, 4096, 105},
-		{1400, 1232, 105},
-		{1400, 1220, 117},
-		{4096, 1232, 105},
+	domain, err := dns.ParseName("t.example.com")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// largest returns the size of the largest response to a name of nameLen octets, and what
+	// it would be with one more byte of data, or 0 if that is not possible.
+	largest := func(sizes *payloadSizes, nameLen int) (size, more int) {
+		t.Helper()
+		resp, _ := responseFor(queryWithName(t, nil, nameLen), testDomain)
+		rec := &record{Resp: resp}
+		buf, err := rec.response(make([]byte, sizes[nameLen]), domain)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if buf, err := rec.response(make([]byte, sizes[nameLen]+1), domain); err == nil {
+			more = len(buf)
+		}
+		return len(buf), more
+	}
+
+	// These are from v0.2.9, for this domain and names of 101 octets.
+	mtus := []int{600, 730, 1000, 1232, 1400, 4096}
+	for name, expected := range map[string][]int{
+		"txt":   {446, 576, 846, 1078, 1246, 3942},
+		"null":  {446, 576, 846, 1078, 1246, 3942},
+		"caa":   {446, 576, 846, 1078, 1246, 3942},
+		"a":     {432, 576, 832, 1072, 1232, 3936},
+		"aaaa":  {436, 576, 828, 1052, 1220, 3936},
+		"cname": {395, 395, 395, 395, 395, 395},
+		"ns":    {395, 395, 395, 395, 395, 395},
+		"mx":    {397, 397, 397, 397, 397, 397},
+		"srv":   {401, 401, 401, 401, 401, 401},
 	} {
-		maxUDPPayload = test.mtu
-		if got := taken(nameOf(105), test.size); got != test.taken {
-			t.Errorf("-mtu %d: a query for %d bytes takes %d octets, expected %d", test.mtu, test.size, got, test.taken)
+		recordType, _ = dns.ParseRecordType(name)
+		for i, mtu := range mtus {
+			maxUDPPayload = mtu
+			size, _ := largest(newPayloadSizes(domain), 101)
+			if multi := recordType == dns.RRTypeA || recordType == dns.RRTypeAAAA; size > expected[i] || size < expected[i] && !(multi && mtu > 1232) {
+				t.Errorf("-mtu %d, %s: a response of %d bytes, expected %d", mtu, name, size, expected[i])
+			}
 		}
 	}
-	for _, maxUDPPayload = range []int{512, 1200, 1232, 1233, 1300, 1400, 4096} {
-		limit := min(maxUDPPayload, safeSize)
-		for _, name := range []string{"txt", "null", "caa", "a", "aaaa", "cname", "ns", "mx", "srv"} {
-			recordType, _ = dns.ParseRecordType(name)
-			sizes := newPayloadSizes(testDomain)
-			first := sizes[maxNameLen] // what sessions start with
-			if expected := maxPayload(maxUDPPayload, maxNameLen, testDomain); first != expected {
-				t.Errorf("-mtu %d, %s: sessions start with %d bytes, expected %d", maxUDPPayload, name, first, expected)
-			}
-			for n := 20; n < maxNameLen; n++ {
-				resp, _ := responseFor(queryWithName(t, nil, n), testDomain)
-				rec := &record{Resp: resp}
-				buf, err := rec.response(make([]byte, sizes[n]), testDomain)
-				if err != nil || sizes[n] < first || sizes[n] > first && len(buf) >= limit {
-					t.Errorf("-mtu %d, %s, a name of %d octets: a response of %d bytes with %d of data, which is %d for the longest name, %v", maxUDPPayload, name, n, len(buf), sizes[n], first, err)
+
+	// It was as much below -mtu as the name was shorter than the longest one.
+	for _, test := range recordTypes {
+		recordType, _ = dns.ParseRecordType(test.name)
+		for _, maxUDPPayload = range []int{513, 600, 1232, 1233, 1400, 4096} {
+			sizes := newPayloadSizes(domain)
+			for n := 20; n <= maxNameLen; n++ {
+				if size, _ := largest(sizes, n); sizes[n] != sizes[maxNameLen] || !nameBased(recordType) && size > maxUDPPayload-(maxNameLen-n) {
+					t.Errorf("-mtu %d, %s, a name of %d octets: a response of %d bytes with %d of data, which is %d for the longest name", maxUDPPayload, test.name, n, size, sizes[n], sizes[maxNameLen])
 				}
-				if buf, err := rec.response(make([]byte, sizes[n]+1), testDomain); err == nil && len(buf) < limit {
-					t.Errorf("-mtu %d, %s, a name of %d octets: more than %d bytes of data fit", maxUDPPayload, name, n, sizes[n])
+			}
+		}
+		for _, maxUDPPayload = range []int{400, 450, 512} {
+			sizes := newPayloadSizes(domain)
+			for n := 20; n <= maxNameLen; n++ {
+				if sizes[n] == 0 {
+					continue // even an empty response is too large
+				}
+				if size, more := largest(sizes, n); !nameBased(recordType) && (size > maxUDPPayload || more <= maxUDPPayload) {
+					t.Errorf("-mtu %d, %s, a name of %d octets: a response of %d bytes, and %d with one more byte of data", maxUDPPayload, test.name, n, size, more)
 				}
 			}
 		}
@@ -384,18 +420,23 @@ func packetLengths(t *testing.T, m *dns.Message) (lengths []int) {
 	return lengths
 }
 
-// Responses use the room beside the name in their query. A packet that has been made
-// for shorter names waits for one, and the query with a longer name gets an empty
-// response instead of an error.
+// With a -mtu of 512, responses use the room beside the name in their query. A packet that
+// has been made for shorter names waits for one, and the query with a longer name gets an
+// empty response instead of an error.
 func TestSendLoopNameLengths(t *testing.T) {
 	const id = turbotunnel.ClientID("ab")
+	defer func(saved int) { maxUDPPayload = saved }(maxUDPPayload)
+	maxUDPPayload = 512
 	server, conn := udpPair(t)
 	ttConn := turbotunnel.NewQueuePacketConn(turbotunnel.DummyAddr{}, 0, 64, "")
 	defer ttConn.Close()
-	ch := make(chan *record)
-	defer close(ch)
+	ch, done := make(chan *record), make(chan struct{})
+	defer func() { close(ch); <-done }()
 	sizes := newPayloadSizes(testDomain)
-	go sendLoop(server, newClientPaths(nil), ttConn, newSessionTable(time.Minute), ch, sizes, testDomain)
+	go func() {
+		defer close(done)
+		sendLoop(server, newClientPaths(nil), ttConn, newSessionTable(time.Minute), ch, sizes, testDomain)
+	}()
 	// ask returns the lengths of the packets in the response, and its size.
 	ask := func(nameLen, size int) ([]int, int) {
 		t.Helper()
@@ -426,13 +467,11 @@ func TestSendLoopNameLengths(t *testing.T) {
 	}
 
 	// One packet of the full size for each length.
-	full := maxUDPPayload - 1 // see payloadSizes
-	for _, n := range []int{105, 160, 254} {
+	full := maxUDPPayload
+	for _, n := range []int{105, 160, 254, 255} {
 		send(sizes.mtu(n))
 		expect(n, maxUDPPayload, full, sizes.mtu(n))
 	}
-	send(sizes.mtu(255))
-	expect(255, maxUDPPayload, maxUDPPayload, sizes.mtu(255))
 	// It goes with a shorter name as well, but not with a longer one.
 	large := sizes.mtu(105)
 	send(large, large, 10)
@@ -448,14 +487,6 @@ func TestSendLoopNameLengths(t *testing.T) {
 	send(100, 100, 100, rest-3)
 	expect(106, maxUDPPayload, 0, 1, 100, 100, 100)
 	expect(106, maxUDPPayload, 0, rest-3)
-	// They do not fill more than the resolver accepts, even if it can use TCP.
-	resp, _ := responseFor(queryWithName(t, []byte(id), 105), testDomain)
-	send(600, sizes[117]-604, sizes[105]-sizes[117]-2)
-	ch <- &record{Resp: resp, Addr: conn.LocalAddr(), ClientID: id, Answer: &answer{}, Size: maxUDPPayload - 12, OnlyTCP: true, TCP: true}
-	buf := make([]byte, 4096)
-	if n, err := conn.Read(buf); err != nil || n != full-12 || buf[2]&2 != 0 {
-		t.Errorf("a response of %d bytes, expected %d, truncated: %v, %v", n, full-12, buf[2]&2 != 0, err)
-	}
 }
 
 // sizedConn is a client that records the largest packet with new data from the server.
@@ -553,9 +584,25 @@ func TestSessionMTU(t *testing.T) {
 	}
 }
 
-// Clients with names of different lengths, at the same time, get packets that are as
-// large as their names allow. No response is too large for the resolver.
-func TestResponsesUseRoom(t *testing.T) {
+// Clients with names of different lengths, at the same time, all get the packets of the
+// longest name, so that no response is larger than one of v0.2.9. With a -mtu of 512, they
+// get packets that are as large as their names allow. No response is too large for the
+// resolver.
+func TestResponsesToClients(t *testing.T) {
+	const mtuName = "VAYDNS_TEST_MTU"
+	if mtu := os.Getenv(mtuName); mtu != "" {
+		var err error
+		if maxUDPPayload, err = strconv.Atoi(mtu); err != nil {
+			t.Fatal(err)
+		}
+	} else {
+		// In a process of its own, because the servers of other tests may still use it.
+		cmd := exec.Command(os.Args[0], "-test.run=^TestResponsesToClients$", "-test.v")
+		cmd.Env = append(os.Environ(), mtuName+"=512")
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Errorf("-mtu 512: %v\n%s", err, out)
+		}
+	}
 	serverAddr, pubkey := newServer(t, func(conn net.Conn) {
 		if _, err := io.ReadFull(conn, make([]byte, 100)); err == nil {
 			conn.Write(make([]byte, 200_000))
@@ -589,8 +636,12 @@ func TestResponsesUseRoom(t *testing.T) {
 				return query
 			}, func(response []byte) []byte {
 				m, err := dns.MessageFromWireFormat(response)
-				if err != nil || m.Flags != 0x8400 || len(response) > min(test.size, maxUDPPayload-1) {
-					t.Errorf("a response of %d bytes, flags %04x, %v", len(response), m.Flags, err)
+				limit := min(test.size, maxUDPPayload)
+				if err == nil && maxUDPPayload > classicSize {
+					limit = min(limit, maxUDPPayload-(maxNameLen-nameLen(m.Question[0].Name)))
+				}
+				if err != nil || m.Flags != 0x8400 || len(response) > limit {
+					t.Errorf("a response of %d bytes, expected at most %d, flags %04x, %v", len(response), limit, m.Flags, err)
 					return nil
 				}
 				mu.Lock()
@@ -617,7 +668,9 @@ func TestResponsesUseRoom(t *testing.T) {
 			}
 			mu.Lock()
 			defer mu.Unlock()
-			if expected := newPayloadSizes(testDomain).mtu(taken(longest, test.size)); largest != expected {
+			sizes := newPayloadSizes(testDomain)
+			expected := sizes.mtu(nameLen(longest))
+			if isDefault := maxUDPPayload > classicSize; largest != expected || isDefault != (expected == sizes.mtu(maxNameLen)) && test.maxQnameLen != 253 {
 				t.Errorf("names of up to %d octets: the largest packet has %d bytes, expected %d", nameLen(longest), largest, expected)
 			}
 		})

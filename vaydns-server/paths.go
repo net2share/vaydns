@@ -71,7 +71,7 @@ type clientPath struct {
 	sent      time.Time // when it was sent, or zero after the measurement
 	since     time.Time // the start of the last measurement
 
-	mostTaken int // the most octets that a query took away from the response, see taken
+	longestName int // of the client's queries, in octets
 }
 
 type clientPaths struct {
@@ -99,14 +99,14 @@ func (p *clientPaths) get(id turbotunnel.ClientID, f func(*clientPath)) {
 	f(path)
 }
 
-// query records how many octets a query has taken away from the response.
-func (p *clientPaths) query(id turbotunnel.ClientID, taken int) {
-	p.get(id, func(path *clientPath) { path.mostTaken = max(path.mostTaken, taken) })
+// query records the length of the name in a query.
+func (p *clientPaths) query(id turbotunnel.ClientID, nameLen int) {
+	p.get(id, func(path *clientPath) { path.longestName = max(path.longestName, nameLen) })
 }
 
-// mostTaken returns the most octets that a query of the client has taken away.
-func (p *clientPaths) mostTaken(id turbotunnel.ClientID) (n int) {
-	p.get(id, func(path *clientPath) { n = path.mostTaken })
+// longestName returns the length of the longest name that the client has sent.
+func (p *clientPaths) longestName(id turbotunnel.ClientID) (n int) {
+	p.get(id, func(path *clientPath) { n = path.longestName })
 	if n == 0 { // the client has been forgotten
 		return maxNameLen
 	}
