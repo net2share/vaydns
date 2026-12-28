@@ -581,14 +581,18 @@ func smallResolver(t *testing.T, server string, overTCP, tooLarge *atomic.Int32)
 }
 
 // listenUDPAndTCP listens on the same port for UDP and TCP. TCP is first, because Windows
-// reserves whole ranges of ports for it, which UDP does not notice.
+// reserves whole ranges of ports for it, which UDP does not notice. It also reserves ranges
+// for UDP and gives out ports in order, so that further attempts take a port from elsewhere.
 func listenUDPAndTCP(t *testing.T) (net.PacketConn, net.Listener) {
 	t.Helper()
 	var err error
+	port := 0
 	for range 20 { // the port may be in use for UDP
 		var ln net.Listener
-		if ln, err = net.Listen("tcp", "127.0.0.1:0"); err != nil {
-			break
+		ln, err = net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", port))
+		port = 10000 + rand.Intn(20000) // not from the range that the system gives out
+		if err != nil {
+			continue
 		}
 		var conn net.PacketConn
 		if conn, err = net.ListenPacket("udp", ln.Addr().String()); err == nil {
