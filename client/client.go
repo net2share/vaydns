@@ -101,7 +101,9 @@ type Resolver struct {
 	UTLSClientHelloID *utls.ClientHelloID
 
 	// RoundTripper overrides the HTTP transport for DoH. If set, Fingerprints and
-	// UTLSClientHelloID have no effect for DoH.
+	// UTLSClientHelloID have no effect for DoH. The client cannot replace its connections
+	// when they die without a reset, for example when a phone changes its network. Over
+	// HTTP/2, http.Transport does that only if SendPingTimeout is set in its field HTTP2.
 	RoundTripper http.RoundTripper
 
 	// DialerControl, if set, is called for every socket to the resolver before it is

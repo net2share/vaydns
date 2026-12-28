@@ -337,16 +337,50 @@ func TestDoHParallelRequests(t *testing.T) {
 	}
 }
 
+// connState is the state of a dohConn for a test.
+type connState struct {
+	underWay         int
+	answered, failed time.Duration // how long ago, or 0 for never
+	silent           time.Duration // how long the oldest request has been under way, or 0
+}
+
+// connsInState returns an HTTPPacketConn with connections in the given states.
+func connsInState(conns [4]connState, http2, refused bool) *HTTPPacketConn {
+	c := newHTTPPacketConn([]http.RoundTripper{new(http.Transport)}, new(dohLimit), 4, 8, 1, turbotunnel.QueueOverflowDrop)
+	c.newTransport = func() http.RoundTripper { return new(http.Transport) }
+	c.http2 = http2
+	if refused {
+		c.limit.refused(time.Now())
+	}
+	ago := func(d time.Duration) time.Time {
+		if d == 0 {
+			return time.Time{}
+		}
+		return time.Now().Add(-d)
+	}
+	for i, state := range conns {
+		conn := c.conns[i]
+		conn.underWay, conn.last, conn.failed = state.underWay, ago(state.answered), ago(state.failed)
+		if http2 {
+			conn.answered = conn.last
+		}
+		if state.silent != 0 {
+			conn.sent = []time.Time{ago(state.silent)}
+		}
+		if conn.last.After(c.waiting) {
+			c.waiting = conn.last // there was always something to send
+		}
+	}
+	return c
+}
+
 // next must prefer the first connection when there is little to do, distribute many
 // requests, and use connections that may not work for one request at a time only.
 func TestDoHNext(t *testing.T) {
-	const none = -1
-	type state struct {
-		underWay         int
-		answered, failed time.Duration // how long ago, or 0 for never
-	}
-	good := func(underWay int) state { return state{underWay, time.Second, 0} }
-	old := state{0, workingTime + time.Second, 0}
+	const none, s = -1, time.Second
+	type state = connState
+	good := func(underWay int) state { return state{underWay, time.Second, 0, 0} }
+	old := state{0, workingTime + time.Second, 0, 0}
 	for _, test := range []struct {
 		name    string
 		conns   [4]state
@@ -362,8 +396,8 @@ func TestDoHNext(t *testing.T) {
 		{"one is busy", [4]state{good(8)}, false, false, 1, true},
 		{"another is being opened", [4]state{good(8), {underWay: 1}}, false, false, 2, true},
 		{"all are being opened", [4]state{good(8), {underWay: 1}, {underWay: 1}, {underWay: 1}}, false, false, none, false},
-		{"one could not be opened", [4]state{good(8), {0, 0, time.Second}}, false, false, 2, true},
-		{"one could not be opened long ago", [4]state{good(8), {0, 0, retryConnTime}}, false, false, 1, true},
+		{"one could not be opened", [4]state{good(8), {0, 0, time.Second, 0}}, false, false, 2, true},
+		{"one could not be opened long ago", [4]state{good(8), {0, 0, retryConnTime, 0}}, false, false, 1, true},
 		{"idle", [4]state{good(0), good(0), good(0), good(0)}, false, false, 0, false},
 		{"not busy for some time", [4]state{good(7), good(0), good(0), good(0)}, false, false, 0, false},
 		{"not busy for some time, the first one was closed", [4]state{{}, good(7), good(0), good(0)}, false, false, 1, false},
@@ -372,7 +406,7 @@ func TestDoHNext(t *testing.T) {
 		{"all are busy", [4]state{good(8), good(8), good(8), good(8)}, false, false, none, false},
 		{"others not used for some time", [4]state{good(3), old, old, old}, false, false, 0, false},
 		{"others not used for some time, busy", [4]state{good(8), old, old, old}, false, false, 1, true},
-		{"the first one is dead", [4]state{{8, workingTime, 0}, good(5), good(4), good(8)}, false, false, 2, false},
+		{"the first one is dead", [4]state{{8, workingTime, 0, 0}, good(5), good(4), good(8)}, false, false, 2, false},
 		{"the first one was closed", [4]state{{}, good(5), good(4), good(8)}, false, false, 2, false},
 		{"the first one was closed, busy", [4]state{{}, good(8), good(8), good(8)}, false, false, 0, true},
 		{"none used for some time", [4]state{old, old, old, old}, false, false, 0, false},
@@ -382,30 +416,194 @@ func TestDoHNext(t *testing.T) {
 		{"refused, the first one was closed", [4]state{{}, good(1), good(0), good(0)}, false, true, 1, false},
 		{"refused, none works", [4]state{{underWay: 7}, old, old, old}, false, true, 0, false},
 		{"refused, none works, busy", [4]state{{underWay: 8}, old, old, old}, false, true, none, false},
+		{"one request is old, HTTP/1.1", [4]state{{8, s, 0, 12 * s}}, true, false, 0, false},
+		{"one request is old, HTTP/1.1, refused", [4]state{{8, s, 0, 12 * s}}, true, true, 0, false},
+		{"one request is old, but not enough, HTTP/1.1", [4]state{{8, s, 0, 10 * s}}, true, false, none, false},
+		{"one request is old because of a pause, HTTP/1.1", [4]state{{8, s, 0, 12 * s}}, true, false, none, false},
+		{"none answers, HTTP/1.1", [4]state{{8, 12 * s, 0, 12 * s}}, true, false, none, false},
+		{"the requests are old and none was sent since then, HTTP/2", [4]state{{8, 25 * s, 0, 12 * s}, old, old, old}, false, false, 1, true},
 	} {
-		c := newHTTPPacketConn([]http.RoundTripper{nil}, new(dohLimit), 4, 8, 1, turbotunnel.QueueOverflowDrop)
-		c.http2 = !test.http1
-		if test.refused {
-			c.limit.refused(time.Now())
+		c := connsInState(test.conns, !test.http1, test.refused)
+		if strings.Contains(test.name, "because of a pause") {
+			c.limit.notBefore = time.Now().Add(-10 * s)
+		}
+		if strings.Contains(test.name, "none was sent") {
+			c.waiting = time.Time{}
 		}
 		c.busy = time.Now().Add(-workingTime + time.Second)
 		if strings.HasPrefix(test.name, "not busy") || test.name == "busy again" {
 			c.busy = time.Now().Add(-workingTime)
-		}
-		for i, state := range test.conns {
-			c.conns[i].underWay = state.underWay
-			if state.answered != 0 {
-				c.conns[i].answered = time.Now().Add(-state.answered)
-			}
-			if state.failed != 0 {
-				c.conns[i].failed = time.Now().Add(-state.failed)
-			}
 		}
 		conn, opens := c.next()
 		if next := slices.Index(c.conns, conn); next != test.next || opens != test.opens {
 			t.Errorf("%s: connection %d, opens %v; expected %d, %v", test.name, next, opens, test.next, test.opens)
 		} else if conn != nil && conn.underWay != test.conns[next].underWay+1 {
 			t.Errorf("%s: the request is not counted", test.name)
+		}
+		c.Close()
+	}
+}
+
+// When a connection seems to have died, and the others are not enough, the client must try
+// another one in its place, but not again and again.
+func TestDoHProbeOne(t *testing.T) {
+	const none, s = -1, time.Second
+	type state = connState
+	good := func(underWay int) state { return state{underWay, time.Second, 0, 0} }
+	silent := func(d time.Duration) state { return state{8, d, 0, d} }
+	for _, test := range []struct {
+		name    string
+		conns   [4]state
+		http1   bool
+		refused bool
+		instead int
+	}{
+		{"one is silent", [4]state{good(8), silent(12 * s), good(8), good(8)}, false, false, 1},
+		{"two are silent", [4]state{good(8), good(8), silent(12 * s), silent(12 * s)}, false, false, 2},
+		{"not for long", [4]state{silent(10 * s), good(8), good(8), good(8)}, false, false, none},
+		{"because of a pause", [4]state{silent(12 * s), good(8), good(8), good(8)}, false, false, none},
+		{"not used for long before", [4]state{{8, 12 * s, 0, s}, good(8), good(8), good(8)}, false, false, none},
+		{"it goes on with others", [4]state{{8, s, 0, 12 * s}, good(8), good(8), good(8)}, false, false, none},
+		{"not busy", [4]state{{1, 25 * s, 0, 12 * s}, good(8), good(8), good(8)}, false, false, none},
+		{"another attempt before", [4]state{{8, 12 * s, s, 12 * s}, good(8), good(8), good(8)}, false, false, none},
+		{"refused", [4]state{silent(12 * s), good(8), good(8), good(8)}, false, true, none},
+		{"HTTP/1.1, the last request has failed", [4]state{{8, 2 * s, 0, s}}, true, false, none},
+		{"all are silent", [4]state{silent(5 * s), silent(12 * s), silent(12 * s), silent(12 * s)}, false, false, none},
+		{"one has died", [4]state{good(8), {4, 6 * s, 0, 5 * s}, good(8), good(8)}, false, false, 1},
+		{"one has died, but has no requests", [4]state{good(8), {0, 6 * s, 0, 0}, good(8), good(8)}, false, false, none},
+	} {
+		c := connsInState(test.conns, !test.http1, test.refused)
+		if strings.Contains(test.name, "because of a pause") {
+			c.limit.notBefore = time.Now().Add(-10 * s)
+		}
+		c.conns[0].broken = strings.HasSuffix(test.name, "has failed")
+		c.conns[1].broken = strings.HasPrefix(test.name, "one has died")
+		if conn := c.probe(true); conn != nil {
+			t.Errorf("%s: an attempt although a connection has room", test.name)
+		}
+		instead := none
+		if conn := c.probe(false); conn != nil {
+			instead = slices.Index(c.conns, conn.instead)
+		}
+		if instead != test.instead {
+			t.Errorf("%s: an attempt instead of connection %d, expected %d", test.name, instead, test.instead)
+		}
+		c.Close()
+	}
+}
+
+// The client must try a new connection when there is no answer for some time, but not too
+// often, and not because of a pause.
+func TestDoHProbe(t *testing.T) {
+	const s = time.Second
+	for _, test := range []struct {
+		name     string
+		silence  time.Duration // on conns, or 0 for none
+		patience time.Duration
+		probed   time.Duration // when the last attempt began, or 0 for never
+		probing  bool          // whether it is still under way
+		pause    time.Duration // when the last pause ended, or 0 without one
+		sent     bool
+		refusing bool
+		program  bool
+		probe    bool
+		next     time.Duration // the patience after that
+	}{
+		{"nothing sent", 0, 4 * s, 0, false, 0, true, false, false, false, 4 * s},
+		{"not for long", 3 * s, 4 * s, 0, false, 0, true, false, false, false, 4 * s},
+		{"no answer", 5 * s, 4 * s, 0, false, 0, true, false, false, true, 8 * s},
+		{"no connection for the request", 5 * s, 4 * s, 0, false, 0, false, false, false, true, 8 * s},
+		{"slow answers before", 5 * s, 6 * s, 0, false, 0, true, false, false, false, 6 * s},
+		{"very slow answers before", 12 * s, 11 * s, 0, false, 0, true, false, false, true, 11 * s},
+		{"an attempt under way", 11 * s, 8 * s, 7 * s, true, 0, true, false, false, false, 8 * s},
+		{"an attempt under way for long", 13 * s, 8 * s, 9 * s, true, 0, true, false, false, true, 11 * s},
+		{"an attempt just failed", 5 * s, 8 * s, s / 2, false, 0, true, false, false, false, 8 * s},
+		{"an attempt failed", 6 * s, 8 * s, 3 * s / 2, false, 0, true, false, false, true, 11 * s},
+		{"an attempt long ago", 3 * s, 4 * s, 60 * s, false, 0, true, false, false, false, 4 * s},
+		{"after a pause", 20 * s, 4 * s, 0, false, 3 * s, true, false, false, false, 4 * s},
+		{"after a pause and an attempt", 20 * s, 8 * s, 18 * s, false, s / 2, true, false, false, false, 8 * s},
+		{"no answer after a pause", 20 * s, 4 * s, 0, false, 5 * s, true, false, false, true, 8 * s},
+		{"another request is the first one after a pause", 20 * s, 4 * s, 0, false, 5 * s, false, true, false, false, 4 * s},
+		{"transport of the program", 20 * s, 4 * s, 0, false, 0, true, false, true, false, 4 * s},
+	} {
+		now := time.Now()
+		ago := func(d time.Duration) time.Time {
+			if d == 0 {
+				return time.Time{}
+			}
+			return now.Add(-d)
+		}
+		limit := &dohLimit{refusing: test.refusing, tried: now.Add(time.Hour), notBefore: ago(test.pause)}
+		c := newHTTPPacketConn([]http.RoundTripper{new(http.Transport)}, limit, 4, 8, 1, turbotunnel.QueueOverflowDrop)
+		if !test.program {
+			c.newTransport = func() http.RoundTripper { return new(http.Transport) }
+		}
+		c.waiting, c.patience, c.probed = ago(test.silence), test.patience, ago(test.probed)
+		if test.probing {
+			c.probing = new(dohConn)
+		}
+		conn := c.probe(test.sent)
+		if (conn != nil) != test.probe || c.patience != test.next || conn != nil && (c.probing != conn || conn.instead != nil || slices.Contains(c.conns, conn)) {
+			t.Errorf("%s: an attempt %v, then a patience of %v; expected %v, %v", test.name, conn != nil, c.patience, test.probe, test.next)
+		}
+		c.Close()
+	}
+}
+
+// The client waits twice as long for an answer as the last one took, within limits.
+func TestDoHPatience(t *testing.T) {
+	for _, test := range []struct{ took, expected time.Duration }{
+		{0, 4 * time.Second},
+		{time.Second, 4 * time.Second},
+		{3 * time.Second, 6 * time.Second},
+		{8 * time.Second, 11 * time.Second},
+	} {
+		c := newHTTPPacketConn([]http.RoundTripper{new(http.Transport)}, new(dohLimit), 1, 8, 1, turbotunnel.QueueOverflowDrop)
+		c.answered(c.conns[0], time.Now().Add(-test.took))
+		if c.patience.Round(time.Second) != test.expected {
+			t.Errorf("%v after an answer that took %v, expected %v", c.patience, test.took, test.expected)
+		}
+		c.Close()
+	}
+}
+
+// A new connection takes the place of what has died, unless that has had an answer first.
+func TestDoHTakeOver(t *testing.T) {
+	const none = -1
+	for _, test := range []struct {
+		name     string
+		instead  int // which one the new connection is to replace, or none for an attempt of probe
+		answered int // which one has had an answer since then, or none
+		place    int
+	}{
+		{"all have died", none, none, 0},
+		{"one still works", none, 2, none},
+		{"one has died", 2, 1, 2},
+		{"it was only slow", 2, 2, none},
+	} {
+		c := newHTTPPacketConn([]http.RoundTripper{new(http.Transport)}, new(dohLimit), 4, 8, 1, turbotunnel.QueueOverflowDrop)
+		start := time.Now().Add(-time.Second)
+		for i, conn := range c.conns {
+			conn.answered = start.Add(-5 * time.Second)
+			conn.last, conn.failed = conn.answered, conn.answered
+			if i == test.answered {
+				conn.answered = start.Add(time.Second / 2)
+				conn.last = conn.answered
+			}
+		}
+		conn := &dohConn{client: c.conns[0].client}
+		if test.instead != none {
+			conn.instead = c.conns[test.instead]
+		}
+		c.answered(conn, start)
+		if place := slices.Index(c.conns, conn); place != test.place {
+			t.Errorf("%s: the new one takes the place %d, expected %d", test.name, place, test.place)
+		}
+		for i, other := range c.conns {
+			died := test.place == 0 && i > 0
+			if other != conn && (other.broken != died || other.works(time.Now()) == died || other.failed.IsZero() != died) {
+				t.Errorf("%s: connection %d is broken: %v, works: %v, could not be opened: %v", test.name, i, other.broken, other.works(time.Now()), !other.failed.IsZero())
+			}
 		}
 		c.Close()
 	}
