@@ -414,9 +414,8 @@ func TestResponseSizesLater(t *testing.T) {
 
 // Resolvers are told to use TCP when that works, and once a minute otherwise.
 func TestTCPWorksFor(t *testing.T) {
-	var logged bytes.Buffer
-	log.SetOutput(&logged)
-	defer log.SetOutput(os.Stderr)
+	const warning = "no query has arrived over TCP"
+	hook := recordLog(t, log.WarnLevel)
 	queries, dial := newTestTCPQueries(t, 10, time.Minute)
 	expect := func(addr string, works, try bool) {
 		t.Helper()
@@ -445,8 +444,8 @@ func TestTCPWorksFor(t *testing.T) {
 		queries.networks.Set(network, false, time.Nanosecond)
 	}
 	time.Sleep(20 * time.Millisecond) // The clock of Windows is coarse.
-	if logged.Len() > 0 {
-		t.Errorf("logged %q", logged.String())
+	if logged(hook, warning) > 0 {
+		t.Error("a warning after a short time")
 	}
 	queries.firstTry = time.Now().Add(-time.Minute)
 	for range 2 {
@@ -454,8 +453,8 @@ func TestTCPWorksFor(t *testing.T) {
 		expect("192.0.2.1", false, false)
 		queries.networks.DeleteAll()
 	}
-	if n := bytes.Count(logged.Bytes(), []byte("no query has arrived over TCP")); n != 1 {
-		t.Errorf("%d warnings: %q", n, logged.String())
+	if n := logged(hook, warning); n != 1 {
+		t.Errorf("%d warnings", n)
 	}
 
 	// The sendLoops use this at the same time.
@@ -494,10 +493,10 @@ func TestTCPWorksFor(t *testing.T) {
 	}
 	queries.networks.DeleteAll()
 	queries.warn = sync.Once{}
-	logged.Reset()
+	hook.Reset()
 	expect("127.0.0.1", false, true)
-	if logged.Len() > 0 {
-		t.Errorf("logged %q although a query has come over TCP", logged.String())
+	if logged(hook, warning) > 0 {
+		t.Error("a warning although TCP works")
 	}
 
 	queries = nil // no listener

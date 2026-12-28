@@ -119,6 +119,23 @@ func TestConnectError(t *testing.T) {
 	}
 }
 
+// closedAddr returns an address where nobody listens. No other test can begin to, because the
+// port belongs to a connection.
+func closedAddr(t *testing.T) string {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { ln.Close() })
+	conn, err := net.Dial("tcp", ln.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { conn.Close() })
+	return conn.LocalAddr().String()
+}
+
 // So can one whose resolver refuses it, or cannot be reached.
 func TestConnectErrorOfResolver(t *testing.T) {
 	trustTestServers(t)
@@ -171,7 +188,7 @@ func TestConnectErrorOfResolver(t *testing.T) {
 	login := doh((*httptest.Server).StartTLS, func(w http.ResponseWriter, r *http.Request) {
 		http.Redirect(w, r, "http://127.0.0.1:9/login", http.StatusFound)
 	})
-	closed := client.Resolver{ResolverType: client.ResolverTypeDOH, ResolverAddr: "https://" + freeAddr(t) + "/dns-query"}
+	closed := client.Resolver{ResolverType: client.ResolverTypeDOH, ResolverAddr: "https://" + closedAddr(t) + "/dns-query"}
 
 	for _, test := range []struct {
 		name     string

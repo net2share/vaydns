@@ -9,6 +9,7 @@ import (
 	"math/rand"
 	"net"
 	"os"
+	"strings"
 	"testing"
 	"time"
 
@@ -264,6 +265,15 @@ func TestBothIDSizes(t *testing.T) {
 // can find the right one by themselves.
 func TestIDSizeWarning(t *testing.T) {
 	hook := recordLog(t, log.DebugLevel)
+	// Servers of earlier tests may still log something else.
+	messages := func() (own []*log.Entry) {
+		for _, entry := range hook.AllEntries() {
+			if strings.HasPrefix(entry.Message, "a client") || strings.HasPrefix(entry.Message, "a dnstt client") {
+				own = append(own, entry)
+			}
+		}
+		return own
+	}
 	packet := firstPacket(7)
 	check := func(idSize int, payload []byte) {
 		size := idSize
@@ -281,7 +291,7 @@ func TestIDSizeWarning(t *testing.T) {
 		{2, dataPayload("abcd", packet), "a client uses client IDs of 4 bytes, but the server accepts only 2 (see -clientid-size); clients since v0.3.0 find"},
 	} {
 		expectOne(t, hook, &otherDefaultInfo, test.text, func() { check(test.idSize, test.payload) })
-		for _, entry := range hook.AllEntries() {
+		for _, entry := range messages() {
 			if entry.Level < log.InfoLevel {
 				t.Errorf("a warning about something normal: %s", entry.Message)
 			}
@@ -294,14 +304,14 @@ func TestIDSizeWarning(t *testing.T) {
 		otherDefaultInfo.last = otherDefaultInfo.last.Add(-2 * warnInterval)
 		otherDefaultInfo.mu.Unlock()
 		check(test.idSize, test.payload)
-		if entries := hook.AllEntries(); len(entries) != 2 || entries[1].Level != log.DebugLevel {
+		if entries := messages(); len(entries) != 2 || entries[1].Level != log.DebugLevel {
 			t.Errorf("logged again after %v: %v", 2*warnInterval, entries)
 		}
 		// It does not hold back the warnings.
 		hook.Reset()
 		idSizeWarning.reset()
 		check(test.idSize, dataPayload("abcdefgh\xe3xyz", packet))
-		if entries := hook.AllEntries(); len(entries) != 1 || entries[0].Level != log.WarnLevel {
+		if entries := messages(); len(entries) != 1 || entries[0].Level != log.WarnLevel {
 			t.Errorf("no warning after that: %v", entries)
 		}
 		hook.Reset()
@@ -327,7 +337,7 @@ func TestIDSizeWarning(t *testing.T) {
 	} {
 		check(0, payload)
 	}
-	if n := len(hook.AllEntries()); n > 0 {
+	if n := len(messages()); n > 0 {
 		t.Errorf("%d warnings for other queries", n)
 	}
 }

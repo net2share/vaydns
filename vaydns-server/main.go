@@ -54,6 +54,7 @@ package main
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/base32"
 	"encoding/binary"
@@ -78,6 +79,7 @@ import (
 
 	"github.com/jellydator/ttlcache/v3"
 	"github.com/net2share/vaydns/dns"
+	"github.com/net2share/vaydns/internal/cut"
 	"github.com/net2share/vaydns/internal/datagram"
 	"github.com/net2share/vaydns/internal/process"
 	"github.com/net2share/vaydns/internal/smux"
@@ -369,7 +371,9 @@ func readKeyFromFile(filename string) ([]byte, error) {
 }
 
 // handleStream bidirectionally connects a client stream with a TCP socket
-// addressed by upstream. ctx ends with the session of the stream.
+// addressed by upstream. ctx ends with the session of the stream. If the session ends before
+// the client has finished, the upstream gets what has arrived and then a reset, so that it does
+// not take a part of an upload for all of it.
 func handleStream(ctx context.Context, sessions *sessionTable, stream *smux.Stream, upstream string, conv uint32) error {
 	dialer := net.Dialer{
 		Timeout: upstreamDialTimeout,
@@ -381,7 +385,8 @@ func handleStream(ctx context.Context, sessions *sessionTable, stream *smux.Stre
 		}
 		return fmt.Errorf("stream %08x:%d connect upstream: %v", conv, stream.ID(), err)
 	}
-	defer upstreamConn.Close()
+	guard := cut.NewGuard(upstreamConn)
+	defer guard.Close()
 	// Once the session has ended, nothing can reach the client. The upstream
 	// gets a moment to take what is left, and no more.
 	stop := context.AfterFunc(ctx, func() {
@@ -393,30 +398,42 @@ func handleStream(ctx context.Context, sessions *sessionTable, stream *smux.Stre
 	upstreamTCPConn := upstreamConn.(*net.TCPConn)
 
 	var wg sync.WaitGroup
+	var closed atomic.Bool // whether we have closed the stream
 	wg.Add(2)
 	go func() {
 		defer wg.Done()
-		_, err := io.Copy(stream, upstreamTCPConn)
+		src := &cut.Reader{R: upstreamTCPConn}
+		_, err := io.Copy(stream, src)
 		if err == io.EOF {
 			// smux Stream.Write may return io.EOF.
 			err = nil
 		}
-		if err != nil && !errors.Is(err, io.ErrClosedPipe) && !errors.Is(err, os.ErrDeadlineExceeded) {
+		// net.ErrClosed is from the other goroutine, when the session has ended.
+		if err != nil && !errors.Is(err, io.ErrClosedPipe) && !errors.Is(err, os.ErrDeadlineExceeded) && !errors.Is(err, net.ErrClosed) {
 			log.Warnf("stream %08x:%d copy stream←upstream: %v", conv, stream.ID(), err)
 		}
+		if err != nil && src.Err == nil {
+			return // the session is lost, but the upstream may not have got everything yet
+		}
+		closed.Store(true)
 		upstreamTCPConn.CloseRead()
 		stream.Close()
 	}()
 	go func() {
 		defer wg.Done()
-		_, err := io.Copy(upstreamTCPConn, stream)
-		if err == io.EOF {
-			// smux Stream.WriteTo may return io.EOF.
-			err = nil
-		}
+		upstreamErr, streamErr := cut.Copy(upstreamTCPConn, stream)
+		err := cmp.Or(upstreamErr, streamErr)
 		if err != nil && !errors.Is(err, io.ErrClosedPipe) && !errors.Is(err, os.ErrDeadlineExceeded) {
 			log.Warnf("stream %08x:%d copy upstream←stream: %v", conv, stream.ID(), err)
 		}
+		if streamErr != nil && !closed.Load() || errors.Is(upstreamErr, os.ErrDeadlineExceeded) {
+			ctx, cancel := context.WithTimeout(context.Background(), sessions.sessionEndTimeout)
+			defer cancel()
+			guard.WaitDelivered(ctx)
+			guard.Close()
+			return
+		}
+		guard.Finished()
 		upstreamTCPConn.CloseWrite()
 		if err == nil {
 			// The client has closed the stream, so it takes no answer
@@ -425,6 +442,7 @@ func handleStream(ctx context.Context, sessions *sessionTable, stream *smux.Stre
 		}
 	}()
 	wg.Wait()
+	stream.Close()
 
 	return nil
 }
