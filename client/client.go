@@ -785,9 +785,11 @@ func (t *Tunnel) openKCP(tr *transport, mtu int) (*kcp.UDPSession, *liveness, er
 	if err != nil {
 		return nil, nil, fmt.Errorf("opening KCP conn: %v", err)
 	}
+	// KCP reads already, so conv is last: before it is known, nothing counts as data.
+	live.setInterval = func(ms int) { conn.SetNoDelay(0, ms, 0, 1) }
+	live.setInterval(kcpInterval)
 	live.conv.Store(conn.GetConv())
 	conn.SetStreamMode(true)
-	conn.SetNoDelay(0, 0, 0, 1)
 	conn.SetWindowSize(t.effectiveKCPWindowSize(), t.effectiveKCPWindowSize())
 	if rc := conn.SetMtu(mtu); !rc {
 		conn.Close()

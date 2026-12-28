@@ -43,7 +43,7 @@ func newKCPConn(t *testing.T, window int) (*turbotunnel.QueuePacketConn, *kcp.UD
 	}
 	t.Cleanup(func() { conn.Close(); packetConn.Close() })
 	conn.SetStreamMode(true)
-	conn.SetNoDelay(0, 0, 0, 1) // as the client and the server do
+	conn.SetNoDelay(0, 10, 0, 1) // as the client and the server do
 	conn.SetWindowSize(window, window)
 	time.Sleep(50 * time.Millisecond) // kcp-go since v5.7.11 stops the timer of a quiet session
 	return packetConn, conn
@@ -137,7 +137,7 @@ func TestKCPCollectsAcknowledgements(t *testing.T) {
 	}
 	defer conn.Close()
 	conn.SetStreamMode(true)
-	conn.SetNoDelay(0, 0, 0, 1) // as the client and the server do
+	conn.SetNoDelay(0, 10, 0, 1) // as the client and the server do
 	conn.SetWindowSize(256, 256)
 
 	const packets = 50
@@ -166,6 +166,33 @@ func TestKCPCollectsAcknowledgements(t *testing.T) {
 	// The timer of a session runs every 10 ms, and in newer versions up to 5 ms early.
 	if most := 2 + int(time.Since(start)/(5*time.Millisecond)); sent > most {
 		t.Errorf("%d packets to acknowledge %d, expected at most %d", sent, packets, most)
+	}
+}
+
+// The interval of a tunnel must get to KCP. How often KCP runs shows in how often it
+// acknowledges what it gets.
+func TestKCPInterval(t *testing.T) {
+	packetConn := turbotunnel.NewQueuePacketConn(turbotunnel.DummyAddr{}, 0, 0, "")
+	defer packetConn.Close()
+	const packets = 40
+	tunnel := &Tunnel{transport: transport{remoteAddr: turbotunnel.DummyAddr{}, dnsPacketConn: &DNSPacketConn{QueuePacketConn: packetConn}}}
+	// KCP does not wait for its next run when the acknowledgements fill a packet.
+	conn, live, err := tunnel.openKCP(&tunnel.transport, 2*packets*kcp.IKCP_OVERHEAD)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	live.setInterval(1000) // the default of kcp-go is 100
+
+	start := time.Now()
+	for range packets {
+		packetConn.QueueIncoming(kcpPacket(conn.GetConv(), 0), turbotunnel.DummyAddr{})
+		time.Sleep(10 * time.Millisecond)
+	}
+	sent, took := len(packetConn.OutgoingQueue(turbotunnel.DummyAddr{})), time.Since(start)
+	// On a slow machine, KCP runs less often, never more often.
+	if most := 2 + int(took/time.Second); sent > most {
+		t.Errorf("KCP has acknowledged %d times in %v, expected at most %d", sent, took, most)
 	}
 }
 

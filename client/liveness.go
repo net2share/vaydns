@@ -23,23 +23,46 @@ const (
 	// resumeTime is how long to wait for data after the whole program was stopped for
 	// some time, for example by the system of a phone.
 	resumeTime = 3 * time.Second
+	// How often KCP runs, in ms: while the tunnel is in use, and when programs have
+	// neither sent nor got anything for idleAfter. Each run wakes the processor several
+	// times. But some acknowledgements wait for the next run, and the server needs the
+	// queries that carry them, or data arrives later. kcp-go would take 0 as 10, not as
+	// its default. Since v5.7.11 it stops its timer in a quiet session: with such a
+	// version, the idle interval is not needed any more.
+	kcpInterval     = 10
+	kcpIdleInterval = 50
+	idleAfter       = 10 * time.Second
+	// smuxHeader is the length of a frame without data, such as a keepalive. As a Noise
+	// message, it has 2 bytes more for the length and 16 for the tag.
+	smuxHeader      = 8
+	keepaliveLength = 2 + smuxHeader + 16
 )
 
 // liveness tells whether the server still sends data in a session. On a slow or
 // lossy path, it can take long until an smux frame is complete or lost data has
-// arrived again, so this looks at the single packets.
+// arrived again, so this looks at the single packets. It also makes KCP run less often
+// while the tunnel is idle.
 type liveness struct {
 	conv  atomic.Uint32 // KCP conversation
 	start time.Time
 	data  atomic.Int64 // when data arrived last; since start
 	wait  atomic.Int64 // when smux began to wait for data, or 0 if it does not; since start
+	used  atomic.Int64 // when a program sent or got data last; since start
+
+	setInterval func(ms int) // sets how often KCP runs
 }
 
 func newLiveness() *liveness {
-	return &liveness{start: time.Now()}
+	return &liveness{start: time.Now(), setInterval: func(int) {}}
 }
 
 func (l *liveness) now() int64 { return int64(time.Since(l.start)) }
+
+// use notes that a program sends or gets data.
+func (l *liveness) use() {
+	l.used.Store(l.now())
+	l.setInterval(kcpInterval)
+}
 
 // left returns how long the session may still go on if nothing changes, and otherwise
 // why it ends. late is by how much the timer of watch was too late.
@@ -116,30 +139,38 @@ func (c livePacketConn) ReadFrom(p []byte) (int, net.Addr, error) {
 	for err == nil && !kcpcheck.Valid(p[:n]) {
 		n, addr, err = c.PacketConn.ReadFrom(p)
 	}
-	if err == nil && hasData(p[:n], c.conv.Load()) {
-		c.data.Store(c.now())
+	if conv := c.conv.Load(); err == nil && conv != 0 {
+		length := dataLength(p[:n], conv)
+		if length >= 0 {
+			c.data.Store(c.now())
+		}
+		if length > keepaliveLength {
+			c.use()
+		}
 	}
 	return n, addr, err
 }
 
-// hasData reports whether a packet of a KCP conversation has a data segment. A
-// server that has been restarted only acknowledges what it gets.
-func hasData(p []byte, conv uint32) bool {
+// dataLength returns the length of the longest data segment in a packet of a KCP
+// conversation, or -1 if it has none. A server that has been restarted only
+// acknowledges what it gets.
+func dataLength(p []byte, conv uint32) int {
+	longest := -1
 	for len(p) >= kcp.IKCP_OVERHEAD && binary.LittleEndian.Uint32(p) == conv {
-		if p[4] == kcp.IKCP_CMD_PUSH {
-			return true
-		}
-		n := binary.LittleEndian.Uint32(p[20:])
+		cmd, n := p[4], binary.LittleEndian.Uint32(p[20:])
 		p = p[kcp.IKCP_OVERHEAD:]
 		if uint64(n) > uint64(len(p)) {
 			break
 		}
+		if cmd == kcp.IKCP_CMD_PUSH {
+			longest = max(longest, int(n))
+		}
 		p = p[n:]
 	}
-	return false
+	return longest
 }
 
-// liveChannel is what smux reads from.
+// liveChannel is what smux reads from and writes to.
 type liveChannel struct {
 	io.ReadWriteCloser
 	*liveness
@@ -150,4 +181,14 @@ func (c liveChannel) Read(p []byte) (int, error) {
 	n, err := c.ReadWriteCloser.Read(p)
 	c.wait.Store(0)
 	return n, err
+}
+
+// Write also notices when the tunnel is idle: then smux writes only keepalives.
+func (c liveChannel) Write(p []byte) (int, error) {
+	if len(p) > smuxHeader {
+		c.use()
+	} else if time.Duration(c.now()-c.used.Load()) > idleAfter {
+		c.setInterval(kcpIdleInterval)
+	}
+	return c.ReadWriteCloser.Write(p)
 }
