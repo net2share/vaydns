@@ -2,6 +2,7 @@ package client
 
 import (
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -10,7 +11,6 @@ import (
 
 	"github.com/net2share/vaydns/internal/kcpcheck"
 	"github.com/net2share/vaydns/internal/smux"
-	log "github.com/sirupsen/logrus"
 	"github.com/xtaci/kcp-go/v5"
 )
 
@@ -48,6 +48,7 @@ const (
 // arrived again, so this looks at the single packets. It also makes KCP run less often
 // while the tunnel is idle.
 type liveness struct {
+	log   logger        // nil means that of logrus
 	conv  atomic.Uint32 // KCP conversation
 	start time.Time
 	data  atomic.Int64 // when data arrived last; since start
@@ -55,6 +56,10 @@ type liveness struct {
 	used  atomic.Int64 // when a program sent or got data last; since start
 
 	setInterval func(ms int) // sets how often KCP runs
+
+	reached atomic.Bool                   // whether any packet of the conversation has arrived
+	next    atomic.Pointer[chan struct{}] // see nextPacket
+	ended   atomic.Pointer[error]         // see reason
 
 	sess     atomic.Pointer[smux.Session] // nil during the handshake
 	lost     atomic.Int64                 // when a server said that it does not have the session, or 0; since start
@@ -73,6 +78,56 @@ func (l *liveness) now() int64 { return int64(time.Since(l.start)) }
 func (l *liveness) use() {
 	l.used.Store(l.now())
 	l.setInterval(kcpInterval)
+}
+
+func (l *liveness) logger() logger {
+	if l.log == nil {
+		return logrusLogger
+	}
+	return l.log
+}
+
+// silence returns for how long smux has been waiting for data from the server without any.
+func (l *liveness) silence() time.Duration {
+	wait := l.wait.Load()
+	if wait == 0 {
+		return 0
+	}
+	return time.Duration(l.now() - max(wait, l.data.Load()))
+}
+
+// nextPacket returns a channel that is closed when the next packet of the server arrives. An
+// acknowledgement is enough.
+func (l *liveness) nextPacket() <-chan struct{} {
+	for {
+		if next := l.next.Load(); next != nil {
+			return *next
+		}
+		next := make(chan struct{})
+		if l.next.CompareAndSwap(nil, &next) {
+			return next
+		}
+	}
+}
+
+// received is called for every packet of the conversation.
+func (l *liveness) received() {
+	if !l.reached.Load() {
+		l.reached.Store(true)
+	}
+	if l.next.Load() != nil {
+		if next := l.next.Swap(nil); next != nil {
+			close(*next)
+		}
+	}
+}
+
+// reason returns why watch has ended the session.
+func (l *liveness) reason() error {
+	if err := l.ended.Load(); err != nil {
+		return *err
+	}
+	return errSessionClosed
 }
 
 // left returns how long the session may still go on if nothing changes, and otherwise
@@ -126,15 +181,20 @@ func (l *liveness) watch(sess *smux.Session, maxSilence time.Duration) {
 		case <-sess.CloseChan():
 			return
 		case err := <-failed:
-			if !sess.IsClosed() && shouldLogCopyError(err) {
-				log.Warnf("session %08x: %v", l.conv.Load(), err)
+			if !sess.IsClosed() {
+				if shouldLogCopyError(err) {
+					l.logger().Warnf("session %08x: %v", l.conv.Load(), err)
+				}
+				l.ended.Store(&err)
 			}
 			sess.Close()
 			return
 		case <-timer.C:
 			left, reason := l.left(maxSilence, time.Since(due))
 			if left <= 0 {
-				log.Warnf("session %08x: %s", l.conv.Load(), reason)
+				l.logger().Warnf("session %08x: %s", l.conv.Load(), reason)
+				err := errors.New(reason)
+				l.ended.Store(&err)
 				sess.Close()
 				return
 			}
@@ -170,9 +230,14 @@ func (c livePacketConn) ReadFrom(p []byte) (int, net.Addr, error) {
 		if length > keepaliveLength {
 			c.use()
 		}
+		if n >= kcp.IKCP_OVERHEAD && binary.LittleEndian.Uint32(p) == conv {
+			c.received()
+		}
 	}
 	return n, addr, err
 }
+
+var errLost = errors.New("the server does not have it any more")
 
 // serverLost is called when a server says that it does not have the session, for example
 // because it was started again. This ends the session, unless another packet of it
@@ -183,9 +248,13 @@ func (l *liveness) serverLost() {
 		return
 	}
 	time.AfterFunc(l.lostTime, func() {
+		if l.lost.Load() != now {
+			return
+		}
+		l.ended.CompareAndSwap(nil, &errLost) // for reason
 		// smux may have stopped reading, so it would not notice the end of the connection.
-		if l.lost.Load() == now && sess.Close() == nil {
-			log.Warnf("session %08x: the server does not have it any more", l.conv.Load())
+		if sess.Close() == nil {
+			l.logger().Warnf("session %08x: %v", l.conv.Load(), errLost)
 		}
 	})
 }

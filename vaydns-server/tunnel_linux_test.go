@@ -3,6 +3,7 @@ package main
 import (
 	"fmt"
 	"io"
+	"log/slog"
 	"net"
 	"os"
 	"os/exec"
@@ -25,7 +26,7 @@ const (
 
 // runClient is the client of TestClientWithoutFreeFiles. It has a process of its
 // own, because the limit of open files counts for a whole process.
-func runClient(t *testing.T, resolverAddr, pubkey, listenAddr string) {
+func runClient(t *testing.T, way, resolverAddr, pubkey, listenAddr string) {
 	log.SetLevel(log.DebugLevel)
 	resolver, err := client.NewResolver(client.ResolverTypeUDP, resolverAddr)
 	if err != nil {
@@ -51,7 +52,15 @@ func runClient(t *testing.T, resolverAddr, pubkey, listenAddr string) {
 			}
 		}
 	}()
-	t.Fatalf("client ended: %v", tunnel.ListenAndServe(listenAddr))
+	if way == "ListenAndServe" {
+		t.Fatalf("client ended: %v", tunnel.ListenAndServe(listenAddr))
+	}
+	tunnel.Logger = slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelDebug}))
+	ln, err := net.Listen("tcp", listenAddr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Fatalf("client ended: %v", tunnel.Serve(t.Context(), ln))
 }
 
 // acceptedLine is what the client logs for every connection it accepts.
@@ -59,10 +68,15 @@ var acceptedLine = regexp.MustCompile(`msg="stream [0-9a-f]+:[0-9]+ ready"`)
 
 func TestClientWithoutFreeFiles(t *testing.T) {
 	const env = "VAYDNS_TEST_CLIENT"
-	if args := strings.Fields(os.Getenv(env)); len(args) == 3 {
-		runClient(t, args[0], args[1], args[2])
+	if args := strings.Fields(os.Getenv(env)); len(args) == 4 {
+		runClient(t, args[0], args[1], args[2], args[3])
 	}
+	for _, way := range []string{"ListenAndServe", "Serve"} {
+		t.Run(way, func(t *testing.T) { testWithoutFreeFiles(t, env, way) })
+	}
+}
 
+func testWithoutFreeFiles(t *testing.T, env, way string) {
 	resolverAddr, pubkey := newEchoServer(t)
 
 	// The client. It listens on a port that was free a moment ago, on an
@@ -79,7 +93,7 @@ func TestClientWithoutFreeFiles(t *testing.T) {
 	}
 	defer logFile.Close()
 	cmd := exec.Command(os.Args[0], "-test.run=^TestClientWithoutFreeFiles$")
-	cmd.Env = append(os.Environ(), fmt.Sprintf("%s=%s %s %s", env, resolverAddr, pubkey, addr))
+	cmd.Env = append(os.Environ(), fmt.Sprintf("%s=%s %s %s %s", env, way, resolverAddr, pubkey, addr))
 	cmd.Stdout, cmd.Stderr = logFile, logFile
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
@@ -159,7 +173,7 @@ func TestClientWithoutFreeFiles(t *testing.T) {
 	for _, line := range strings.Split(clientLog(), "\n") {
 		if strings.Contains(line, "too many open files; retrying in") {
 			retries++
-			if strings.Contains(line, "level=warning") {
+			if strings.Contains(strings.ToLower(line), "level=warn") {
 				warnings++
 			}
 		}

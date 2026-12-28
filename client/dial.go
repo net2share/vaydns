@@ -210,7 +210,7 @@ func (c *dialedConn) WriteTo(p []byte, _ net.Addr) (int, error) {
 }
 
 // connectOptions is what a Tunnel sets for the connections to its resolver, and keeps
-// when it connects again. Resolver.Open gets it in its context, for Resolver.Connect. The
+// when it connects again. Resolver.Open gets it in its context, for Resolver.PacketConn. The
 // zero value has the defaults.
 type connectOptions struct {
 	queueSize    int
@@ -218,13 +218,13 @@ type connectOptions struct {
 	forgedStats  *ForgedStats
 	isAnswer     *answerFilter
 	dohLimit     func(urlString string) *dohLimit
-	fingerprints func(addr, spec string) (*fingerprintList, error)
+	fingerprints func(addr, spec string, log logger) (*fingerprintList, error)
 	opened       *openedResolvers // by the Open that has this in its context
 }
 
 type connectOptionsKey struct{}
 
-// Connect opens the connection to the resolver that r describes, without a tunnel. It is
+// PacketConn opens the connection to the resolver that r describes, without a tunnel. It is
 // for programs that combine several resolvers in an Open of their own. They should pass
 // on the context of that: it carries the queue settings of the tunnel, what an answer of
 // its server looks like, the time that a DoH resolver has told the client to wait, and the
@@ -242,7 +242,7 @@ type connectOptionsKey struct{}
 // With UDP, answers that cannot be from the tunnel server are ignored, as in a tunnel, so
 // other DNS queries may get none. The exceptions are the same: UDPSharedSocket, where the
 // tunnel above ignores them, and UDPAcceptErrors.
-func (r Resolver) Connect(ctx context.Context) (net.PacketConn, error) {
+func (r Resolver) PacketConn(ctx context.Context) (net.PacketConn, error) {
 	if err := r.checkConnection(); err != nil {
 		return nil, err
 	}
@@ -273,7 +273,7 @@ func (c *resolverConn) WriteTo(p []byte, _ net.Addr) (int, error) {
 	return c.PacketConn.WriteTo(p, c.addr)
 }
 
-// openedResolvers are those that a program has opened with Connect in its Open. nil is
+// openedResolvers are those that a program has opened with PacketConn in its Open. nil is
 // valid and has none.
 type openedResolvers struct {
 	mu     sync.Mutex

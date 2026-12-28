@@ -1,21 +1,22 @@
-// Package client provides a reusable DNS tunnel client library.
+// Package client is a DNS tunnel client. A Tunnel goes through a DNS resolver to a tunnel
+// server, and from there to the program behind it, such as a proxy.
 //
-// It provides configuration options for VayDNS features (DoH/DoT transports,
-// per-query UDP, forged response filtering, rate limiting, dnstt wire
-// compatibility, etc.).
+// Dial opens a connection to that program:
 //
-// Basic usage (xray-core compatible), without the handling of errors:
+//	server, err := client.NewTunnelServer("t.example.com", "the 64 hex digits of the public key")
+//	if err != nil {
+//		return err
+//	}
+//	tunnel := &client.Tunnel{
+//		Resolver:     client.Resolver{ResolverType: client.ResolverTypeUDP, ResolverAddr: "8.8.8.8:53"},
+//		TunnelServer: server,
+//	}
+//	defer tunnel.Close()
+//	conn, err := tunnel.Dial(ctx) // connects if necessary
 //
-//	r, _ := client.NewResolver(client.ResolverTypeUDP, "8.8.8.8:53")
-//	ts, _ := client.NewTunnelServer("t.example.com", "pubkey-hex")
-//	t, _ := client.NewTunnel(r, ts)
-//	t.InitiateResolverConnection()
-//	t.InitiateDNSPacketConn(ts.Addr)
-//	t.InitiateKCPConn(ts.MTU)
-//	t.InitiateNoiseChannel()
-//	t.InitiateSmuxSession()
-//	stream, _ := t.OpenStream() // returns net.Conn
-//	defer t.Close()
+// Serve does the same for every connection of a listener. Connect only connects, for example
+// to find out whether the tunnel works, and the session stays open for the others. The guide
+// is in docs/client-library.md.
 package client
 
 import (
@@ -23,13 +24,12 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"maps"
+	"log/slog"
 	"math"
 	"net"
 	"net/http"
 	"net/netip"
 	"net/url"
-	"os"
 	"slices"
 	"strings"
 	"sync"
@@ -96,7 +96,7 @@ type Resolver struct {
 	// if Fingerprints is set. nil means the default of Fingerprints, and
 	// &utls.HelloGolang the TLS of Go.
 	//
-	// Deprecated: Use Fingerprints.
+	// Deprecated: Use Fingerprints. It will go in the version after 0.3.
 	UTLSClientHelloID *utls.ClientHelloID
 
 	// RoundTripper overrides the HTTP transport for DoH. If set, Fingerprints and
@@ -127,7 +127,7 @@ type Resolver struct {
 	//
 	// The connection carries whole DNS messages: WriteTo sends a query to any resolver,
 	// without waiting for the answer, and ReadFrom returns the next answer. The
-	// addresses mean nothing. See Connect for how to use our transports in it.
+	// addresses mean nothing. See PacketConn for how to use our transports in it.
 	//
 	// ctx ends when the tunnel is closed, not when Open returns. The tunnel closes the
 	// connection, which must end a ReadFrom that waits. When it reconnects, it calls
@@ -154,7 +154,7 @@ func NewResolver(resolverType ResolverType, resolverAddr string) (Resolver, erro
 	switch resolverType {
 	case ResolverTypeUDP, ResolverTypeTCP, ResolverTypeDOT, ResolverTypeDOH:
 	default:
-		return Resolver{}, fmt.Errorf("unsupported resolver type: %s", resolverType)
+		return Resolver{}, fmt.Errorf("unsupported resolver type: %q (want udp, tcp, dot or doh)", resolverType)
 	}
 	return Resolver{
 		ResolverType: resolverType,
@@ -169,7 +169,17 @@ func (r *Resolver) checkAddr() error {
 		if strings.Contains(r.ResolverAddr, "@") {
 			return errors.New("invalid ResolverAddr, hidden because it may contain a password")
 		}
-		return fmt.Errorf("invalid ResolverAddr %q: %w", r.ResolverAddr, err)
+		addr := r.ResolverAddr
+		if r.ResolverType == ResolverTypeDOH { // the rest may identify the user
+			begin := 0
+			if i := strings.Index(addr, "://"); i >= 0 {
+				begin = i + len("://")
+			}
+			if i := strings.IndexAny(addr[begin:], "/?#"); i >= 0 {
+				addr = addr[:begin+i]
+			}
+		}
+		return fmt.Errorf("invalid ResolverAddr %q: %w", addr, err)
 	}
 	network, host, port := "tcp", "", ""
 	needHost := true // for TLS; otherwise an empty host is this computer
@@ -224,7 +234,7 @@ func (r *Resolver) checkAddr() error {
 // TunnelServer holds tunnel server configuration (domain + public key).
 type TunnelServer struct {
 	Addr               dns.Name
-	PubKey             string // hex digits
+	PubKey             string // the 64 hex digits that vaydns-server -gen-key prints
 	decodedNoisePubKey []byte // by NewTunnelServer, for programs that clear PubKey after it
 
 	// MTU is the most data that KCP may put into a query, at least 25 (default: 0 or
@@ -326,30 +336,76 @@ func (ts *TunnelServer) effectiveMaxQnameLen() int {
 	return DefaultMaxQnameLen
 }
 
-// Tunnel represents a DNS tunnel connection. Create with NewTunnel, then
-// either call the step-by-step Initiate* methods (for embedding in frameworks
-// like xray-core) or call ListenAndServe for a fully managed session.
+// Tunnel is a tunnel to a server. Set the fields, then call Dial for streams, Serve or
+// ListenAndServe for a local port, or Connect. All of them connect by themselves, and share
+// one session. When a tunnel is not needed any more, call Close.
+//
+// The first of these calls checks the settings and makes a copy of them. One that can never
+// work is an error with the name of the field; see also Check. After that call has begun, the
+// fields can be changed, but not by two goroutines at once, and it has no effect: the copy is
+// used until Close or, if neither Connect nor Dial was called, until the last Serve has
+// returned.
+//
+// The Initiate* steps are the old way to connect. They have a session of their own, which
+// does not come back when it is lost.
 type Tunnel struct {
 	Resolver     Resolver
 	TunnelServer TunnelServer
 
-	// Session configuration. Zero values use defaults. The four fields for
-	// ListenAndServe have no effect on the Initiate* steps.
+	// OnState, if set, is called when a session begins, with StateConnected and nil, and
+	// with StateDisconnected and the reason when it has ended and after each attempt to
+	// connect that has failed. For an attempt, the reason is the *ConnectError that Connect
+	// or Dial return. A tunnel that connects again is disconnected in between. The Initiate*
+	// steps do not call it.
+	//
+	// err is nil only with StateConnected. Later versions may have more states, so a program
+	// that counts failures should look at err.
+	//
+	// The calls come one after another, in the right order and from a goroutine of their
+	// own. So the function may take long, although it then learns of later states later,
+	// and it may use the tunnel. A panic in it is logged. Only when more than 100 calls
+	// wait, failures that follow one another become one.
+	//
+	// When the session ends because the last Serve returns, the reason is that of Serve.
+	// Close itself is not reported, and no call begins after it, except for one that was
+	// just about to. So one call can still be running when Close returns.
+	OnState func(state State, err error)
+
+	// Logger is for the messages of Connect, Dial and Serve; nil means slog.Default(). To
+	// turn them off, use slog.New(slog.DiscardHandler). Each has the attribute "tunnel" with
+	// the tunnel domain. The levels are: Info when a session begins, Warn when the tunnel
+	// does not work at the moment or a setting is bad, and Debug for single connections and
+	// for errors that Connect or Dial return. No message contains a key, a password, or more
+	// than the host of the URL of a DoH resolver, but addresses of resolvers can be in them.
+	//
+	// ListenAndServe uses it as well if it is set, and otherwise the standard logger of
+	// logrus. The Initiate* steps and the functions of this package always use that one.
+	Logger *slog.Logger
+
+	// Session configuration. Zero values use defaults. The Initiate* steps do not use
+	// MaxStreams and the three fields after it.
 	IdleTimeout          time.Duration                 // default: 10s (2m with DnsttCompat)
 	KeepAlive            time.Duration                 // default: 2s (10s with DnsttCompat); at most IdleTimeout
 	OpenStreamTimeout    time.Duration                 // default: 10s
-	MaxStreams           int                           // default: 0 or less (unlimited); for ListenAndServe
-	ReconnectMinDelay    time.Duration                 // default: 1s; for ListenAndServe
-	ReconnectMaxDelay    time.Duration                 // default: 30s, at least ReconnectMinDelay; for ListenAndServe
-	SessionCheckInterval time.Duration                 // default: 500ms; for ListenAndServe
+	MaxStreams           int                           // default: 0 or less (unlimited)
+	ReconnectMinDelay    time.Duration                 // default: 1s; the pause after a failure doubles from here
+	ReconnectMaxDelay    time.Duration                 // default: 30s, at least ReconnectMinDelay
+	SessionCheckInterval time.Duration                 // default: 500ms; the pause of Serve after a temporary error of the listener
 	HandshakeTimeout     time.Duration                 // default: 15s
 	PacketQueueSize      int                           // default: QueueSize (512)
 	KCPWindowSize        int                           // default: PacketQueueSize/2
 	QueueOverflowMode    turbotunnel.QueueOverflowMode // default: drop
 
-	mu           sync.Mutex                  // guards the fields below
-	listeners    map[*net.TCPListener]func() // of the running calls of ListenAndServe, and how to close them
-	transport                                // this and the next three are made by the Initiate methods
+	log      logger     // nil means that of logrus
+	original *Tunnel    // of a copy, see copySettings
+	states   stateQueue // of all links
+
+	lastAttempt atomic.Pointer[time.Time] // see link
+
+	mu           sync.Mutex // guards the fields below
+	link         *link      // the session of Connect, Dial, Serve and ListenAndServe, or nil
+	closed       bool       // whether Close was called
+	transport               // this and the next three are made by the Initiate methods
 	kcpConn      *kcp.UDPSession
 	live         *liveness // of kcpConn
 	noiseChannel io.ReadWriteCloser
@@ -379,9 +435,9 @@ var errClosed = fmt.Errorf("tunnel closed: %w", net.ErrClosed)
 // steps before it again. It is not net.ErrClosed, because the tunnel is still in use.
 var errReplaced = errors.New("the connection was replaced by a newer one")
 
-// NewTunnel creates a Tunnel with the given resolver and server configuration.
-// Zero-value fields use sensible defaults. Settings that can never work are an error
-// of the call that connects, because they can still be changed until then.
+// NewTunnel returns &Tunnel{Resolver: resolver, TunnelServer: tunnelServer}, and no error.
+// Settings that can never work are an error of the call that connects, because they can
+// still be changed until then.
 func NewTunnel(resolver Resolver, tunnelServer TunnelServer) (*Tunnel, error) {
 	return &Tunnel{
 		Resolver:     resolver,
@@ -468,9 +524,12 @@ func (t *Tunnel) effectiveKCPWindowSize() int {
 // InitiateResolverConnection creates the underlying transport connection
 // based on the Resolver configuration. When it is called again, it closes the
 // old connection and all layers above it, unless it fails.
+//
+// Deprecated: Use Connect, which does all steps, or Dial or Serve, which connect by
+// themselves. It will go in the version after 0.3.
 func (t *Tunnel) InitiateResolverConnection() error {
 	ctx := t.untilClosed()
-	if err := t.begin(false); err != nil {
+	if err := t.begin(); err != nil {
 		return err
 	}
 	var tr transport
@@ -540,7 +599,7 @@ func lookup[A any](ctx context.Context, resolve func(network, address string) (*
 // openResolver makes a new connection to the resolver and stores it in tr. An
 // attempt to connect ends with ctx.
 func (t *Tunnel) openResolver(ctx context.Context, tr *transport) error {
-	r, stats, isAnswer := t.Resolver, &ForgedStats{}, new(answerFilter)
+	r, stats, isAnswer := t.Resolver, &ForgedStats{log: t.logger(), path: new(pathStats)}, new(answerFilter)
 	conn, addr, err := r.connect(ctx, connectOptions{
 		queueSize:    t.effectivePacketQueueSize(),
 		overflowMode: t.effectiveQueueOverflowMode(),
@@ -561,6 +620,9 @@ func (t *Tunnel) openResolver(ctx context.Context, tr *transport) error {
 
 // dohLimit returns what the tunnel remembers about the DoH resolver.
 func (t *Tunnel) dohLimit(urlString string) *dohLimit {
+	if t.original != nil {
+		return t.original.dohLimit(urlString)
+	}
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	limit := t.dohLimits[urlString]
@@ -612,7 +674,9 @@ func (r Resolver) connect(ctx context.Context, o connectOptions) (net.PacketConn
 				return nil, nil, err
 			}
 			if r.DialContext != nil {
-				conn = newRedialingConn(ctx, conn, open)
+				redialing := newRedialingConn(ctx, conn, open)
+				redialing.stats = o.forgedStats
+				conn = redialing
 			} else if r.DialerControl != nil {
 				conn = &reopeningConn{PacketConn: conn, open: open, opened: time.Now()}
 			}
@@ -633,10 +697,10 @@ func (r Resolver) connect(ctx context.Context, o connectOptions) (net.PacketConn
 		}
 		life, cancel := context.WithCancel(context.WithoutCancel(ctx))
 		dial := r.dialer().within(life)
-		newPlain := func() http.RoundTripper { return newDoHTransport(nil) }
+		newPlain := func() http.RoundTripper { return newLoggingDoHTransport(nil, o.forgedStats.logger()) }
 		if r.DialContext != nil || r.DialerControl != nil {
 			newPlain = func() http.RoundTripper {
-				tr := newDoHTransport(dial)
+				tr := newLoggingDoHTransport(dial, o.forgedStats.logger())
 				if r.DialContext != nil {
 					tr.(*http.Transport).Proxy = nil // it is the way to the resolver
 				}
@@ -664,15 +728,16 @@ func (r Resolver) connect(ctx context.Context, o connectOptions) (net.PacketConn
 			limit = o.dohLimit(r.ResolverAddr)
 		}
 		if left, asked := limit.pause(); asked && left > 0 {
-			log.Warnf("%v (%v left)", errPaused, left.Round(time.Second))
+			o.forgedStats.logger().Warnf("%v (%v left)", errPaused, left.Round(time.Second))
 		}
 		conn := newHTTPPacketConn(rts, limit, numDoHConns, requestsPerConn, o.queueSize, o.overflowMode)
 		conn.newTransport = newTransport
+		conn.stats = o.forgedStats
 		conn.cancelDials = cancel
 		return conn, turbotunnel.DummyAddr{}, nil
 
 	case ResolverTypeTCP:
-		conn, err := newTLSPacketConn(ctx, r.ResolverAddr, r.dialer(), o.queueSize, o.overflowMode)
+		conn, err := newTLSPacketConn(ctx, r.ResolverAddr, r.dialer(), o.queueSize, o.overflowMode, o.forgedStats)
 		if err != nil {
 			if refusesTCP(err) {
 				err = fmt.Errorf("%w (does the resolver offer DNS over TCP?)", err)
@@ -699,7 +764,7 @@ func (r Resolver) connect(ctx context.Context, o connectOptions) (net.PacketConn
 				return dialTLS(ctx, dial, network, addr)
 			}
 		}
-		conn, err := newTLSPacketConn(ctx, r.ResolverAddr, dialTLSContext, o.queueSize, o.overflowMode)
+		conn, err := newTLSPacketConn(ctx, r.ResolverAddr, dialTLSContext, o.queueSize, o.overflowMode, o.forgedStats)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -712,6 +777,8 @@ func (r Resolver) connect(ctx context.Context, o connectOptions) (net.PacketConn
 
 // InitiateDNSPacketConn wraps the resolver connection with DNS encoding. When it is
 // called again, it closes the old layer and all above it.
+//
+// Deprecated: Use Connect. It will go in the version after 0.3.
 func (t *Tunnel) InitiateDNSPacketConn(domain dns.Name) error {
 	closeOld := func() {}
 	defer func() { closeOld() }() // after t.mu is unlocked
@@ -747,6 +814,9 @@ func (t *Tunnel) openDNS(tr *transport, domain dns.Name) {
 // InitiateKCPConn opens a KCP connection over the DNS packet connection.
 // mtu is an upper limit like TunnelServer.MTU, or 0 for none. When it is called again,
 // it closes the old connection and all layers above it, unless it fails.
+//
+// Deprecated: Use Connect, and TunnelServer.MTU for the limit. It will go in the version
+// after 0.3.
 func (t *Tunnel) InitiateKCPConn(mtu int) error {
 	mtu, err := t.initiateKCPConn(mtu)
 	if err == nil {
@@ -781,9 +851,10 @@ func (t *Tunnel) initiateKCPConn(mtu int) (int, error) {
 
 func (t *Tunnel) openKCP(tr *transport, mtu int) (*kcp.UDPSession, *liveness, error) {
 	live := newLiveness()
+	live.log = t.logger()
 	conn, err := kcp.NewConn2(tr.remoteAddr, nil, 0, 0, livePacketConn{tr.dnsPacketConn, live})
 	if err != nil {
-		return nil, nil, fmt.Errorf("opening KCP conn: %v", err)
+		return nil, nil, fmt.Errorf("opening KCP conn: %w", err)
 	}
 	// KCP reads already, so conv is last: before it is known, nothing counts as data.
 	live.setInterval = func(ms int) { conn.SetNoDelay(0, ms, 0, 1) }
@@ -801,6 +872,8 @@ func (t *Tunnel) openKCP(tr *transport, mtu int) (*kcp.UDPSession, *liveness, er
 // InitiateNoiseChannel performs the Noise protocol handshake with a timeout.
 // The timeout is controlled by HandshakeTimeout (default 15s). A KCP connection
 // can have only one Noise channel.
+//
+// Deprecated: Use Connect. It will go in the version after 0.3.
 func (t *Tunnel) InitiateNoiseChannel() error {
 	ctx := t.untilClosed()
 	t.mu.Lock()
@@ -837,25 +910,6 @@ func (t *Tunnel) InitiateNoiseChannel() error {
 	return nil
 }
 
-// noiseHandshake performs the Noise handshake on conn with a deadline.
-// It sets a deadline before the handshake and clears it after, so the
-// deadline does not affect subsequent reads/writes on the connection. The error
-// wraps errPaused while the client waits for a DoH resolver, that of resolverConn.
-func noiseHandshake(conn *kcp.UDPSession, resolverConn net.PacketConn, pubkey []byte, timeout time.Duration) (io.ReadWriteCloser, error) {
-	conn.SetDeadline(time.Now().Add(timeout))
-	rw, err := noise.NewClient(conn, pubkey)
-	conn.SetDeadline(time.Time{}) // clear deadline
-	if err != nil {
-		if c, ok := resolverConn.(interface{ pause() (time.Duration, bool) }); ok {
-			if left, asked := c.pause(); asked && left > 0 {
-				return nil, fmt.Errorf("noise handshake: %v; %w (%v left)", err, errPaused, left.Round(time.Second))
-			}
-		}
-		return nil, fmt.Errorf("noise handshake: %v", err)
-	}
-	return rw, nil
-}
-
 // smuxConfig returns the configuration for a new smux session.
 func (t *Tunnel) smuxConfig() *smux.Config {
 	config := smux.DefaultConfig()
@@ -877,6 +931,8 @@ func (t *Tunnel) smuxConfig() *smux.Config {
 
 // InitiateSmuxSession establishes a multiplexed session over the Noise channel,
 // which can have only one.
+//
+// Deprecated: Use Connect. It will go in the version after 0.3.
 func (t *Tunnel) InitiateSmuxSession() error {
 	t.mu.Lock()
 	defer t.mu.Unlock()
@@ -901,44 +957,11 @@ func (t *Tunnel) InitiateSmuxSession() error {
 func (t *Tunnel) openSmux(rw io.ReadWriteCloser, live *liveness) (*smux.Session, error) {
 	sess, err := smux.Client(liveChannel{rw, live}, t.smuxConfig())
 	if err != nil {
-		return nil, fmt.Errorf("opening smux session: %v", err)
+		return nil, fmt.Errorf("opening smux session: %w", err)
 	}
 	live.begin(sess, t.effectiveKeepAlive())
 	go live.watch(sess, t.maxSilence())
 	return sess, nil
-}
-
-// openStreamWithTimeout opens an smux stream with a timeout. If the open
-// succeeds after the timeout, the late stream is closed to avoid leaking
-// capacity.
-func openStreamWithTimeout(conv uint32, timeout time.Duration, open func() (*smux.Stream, error)) (*smux.Stream, error) {
-	type result struct {
-		stream *smux.Stream
-		err    error
-	}
-	ch := make(chan result, 1)
-	go func() {
-		s, err := open()
-		ch <- result{s, err}
-	}()
-
-	timer := time.NewTimer(timeout)
-	defer timer.Stop()
-
-	select {
-	case r := <-ch:
-		if r.err != nil {
-			return nil, fmt.Errorf("session %08x opening stream: %v", conv, r.err)
-		}
-		return r.stream, nil
-	case <-timer.C:
-		go func() {
-			if r, ok := <-ch; ok && r.stream != nil {
-				r.stream.Close()
-			}
-		}()
-		return nil, fmt.Errorf("session %08x opening stream: timed out after %v", conv, timeout)
-	}
 }
 
 // shouldLogCopyError returns true if the error from io.Copy is worth logging.
@@ -954,84 +977,46 @@ func shouldLogCopyError(err error) bool {
 	return true
 }
 
-// OpenStream opens a new multiplexed stream. Returns a net.Conn.
+// OpenStream opens a stream in the session of the Initiate* steps.
+//
+// Deprecated: Use Dial, which also connects. It will go in the version after 0.3.
 func (t *Tunnel) OpenStream() (net.Conn, error) {
+	stream, conv, err := t.openStream()
+	if err != nil {
+		return nil, err
+	}
+	return newStreamConn(stream, conv, t.TunnelServer.Addr), nil
+}
+
+func (t *Tunnel) openStream() (stream *smux.Stream, conv uint32, err error) {
 	t.mu.Lock()
 	sess, conn, timeout := t.smuxSession, t.kcpConn, t.OpenStreamTimeout
 	t.mu.Unlock()
 	if sess == nil {
-		return nil, fmt.Errorf("smux session is not initialized")
+		return nil, 0, fmt.Errorf("smux session is not initialized")
 	}
-
-	if timeout <= 0 {
-		timeout = DefaultOpenStreamTimeout
-	}
-
-	var conv uint32
 	if conn != nil {
 		conv = conn.GetConv()
 	}
-
-	stream, err := openStreamWithTimeout(conv, timeout, sess.OpenStream)
+	stream, err = openStream(context.Background(), conv, positiveOr(timeout, DefaultOpenStreamTimeout), sess.OpenStream)
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
-	log.Debugf("stream %08x:%d ready", conv, stream.ID())
-	return newStreamConn(stream, conv, t.TunnelServer.Addr), nil
+	log.Debugf("%s ready", streamName(conv, stream))
+	return stream, conv, nil
 }
 
 // Handle forwards data between a local TCP connection and a tunnel stream.
 // It does not close lconn.
+//
+// Deprecated: Use Serve, or Dial and io.Copy. It will go in the version after 0.3.
 func (t *Tunnel) Handle(lconn *net.TCPConn) error {
-	stream, err := t.OpenStream()
+	stream, _, err := t.openStream()
 	if err != nil {
 		return err
 	}
 	defer stream.Close()
-
-	var wg sync.WaitGroup
-	wg.Add(2)
-	go func() {
-		defer wg.Done()
-		_, err := io.Copy(stream, lconn)
-		if shouldLogCopyError(err) {
-			log.Warnf("copy stream←local: %v", err)
-		}
-		lconn.CloseRead()
-		stream.Close()
-	}()
-	go func() {
-		defer wg.Done()
-		_, err := io.Copy(lconn, stream)
-		if shouldLogCopyError(err) {
-			log.Warnf("copy local←stream: %v", err)
-		}
-		lconn.CloseWrite()
-		lconn.CloseRead()
-	}()
-	wg.Wait()
-
-	return nil
-}
-
-// Close tears down the tunnel and all its layers. It can be called at any time,
-// also from several goroutines, and ends calls that are still running: a running
-// ListenAndServe closes its listener and all connections and returns an error
-// that wraps net.ErrClosed. After Close, the tunnel can be started again.
-func (t *Tunnel) Close() error {
-	t.mu.Lock()
-	closeLayers := t.replace(transport{})
-	if t.cancel != nil {
-		t.cancel(errClosed)
-		t.ctx, t.cancel = nil, nil
-	}
-	listeners := slices.Collect(maps.Values(t.listeners)) // not those of calls that begin from now on
-	t.mu.Unlock()
-
-	for _, closeListener := range listeners {
-		closeListener()
-	}
-	closeLayers()
+	forward(lconn, lconn, stream, log.Warnf)
 	return nil
 }
 
@@ -1064,346 +1049,13 @@ func (tr *transport) close() {
 func (t *Tunnel) resetTransport(ctx context.Context, tr *transport) error {
 	tr.close()
 	if err := t.openResolver(ctx, tr); err != nil {
-		return fmt.Errorf("resolver connection: %w", err)
-	}
-	t.openDNS(tr, t.TunnelServer.Addr)
-	return nil
-}
-
-// ListenAndServe starts a TCP listener and forwards connections through the
-// tunnel with automatic session reconnection. This is the main entry point
-// for the CLI. listenAddr must not be empty; ":7000" listens on all networks. Close
-// ends it.
-func (t *Tunnel) ListenAndServe(listenAddr string) error {
-	return t.ListenAndServeContext(context.Background(), listenAddr)
-}
-
-// ListenAndServeContext is like ListenAndServe, but it also ends when ctx is
-// done, and then returns the reason (see context.Cause).
-func (t *Tunnel) ListenAndServeContext(ctx context.Context, listenAddr string) error {
-	ctx, cancel := context.WithCancelCause(ctx)
-	defer cancel(nil)
-	closed := t.untilClosed()
-	defer context.AfterFunc(closed, func() { cancel(errClosed) })()
-
-	if err := t.begin(true); err != nil {
 		return err
 	}
-	if listenAddr == "" { // net.Listen would take a random port on all networks
-		return errors.New("the listen address is empty")
-	}
-	t.mu.Lock()
-	maxStreams := t.MaxStreams
-	mtu, _ := t.mtu(t.TunnelServer.Addr, 0) // see check
-	t.mu.Unlock()
-
-	localAddr, err := lookup(ctx, net.ResolveTCPAddr, "tcp", listenAddr)
-	if ctx.Err() != nil {
+	if ctx.Err() != nil { // Open may have returned late; do not send anything any more
+		tr.close()
 		return context.Cause(ctx)
 	}
-	if err != nil {
-		return fmt.Errorf("invalid listen address: %v", err)
-	}
-	t.logSettings()
-	log.Infof("effective MTU %d", mtu)
-
-	t.mu.Lock()
-	if closed.Err() != nil { // Close would not see the listener any more
-		t.mu.Unlock()
-		return errClosed
-	}
-	tcpListener, err := net.ListenTCP("tcp", localAddr)
-	if err != nil {
-		t.mu.Unlock()
-		return fmt.Errorf("opening local listener: %v", err)
-	}
-	// Whoever closes the listener first, the others wait until it is closed.
-	closeListener := sync.OnceFunc(func() { tcpListener.Close() })
-	if t.listeners == nil {
-		t.listeners = make(map[*net.TCPListener]func())
-	}
-	t.listeners[tcpListener] = closeListener
-	t.mu.Unlock()
-	defer func() {
-		t.mu.Lock()
-		delete(t.listeners, tcpListener)
-		t.mu.Unlock()
-	}()
-	defer closeListener()
-	defer context.AfterFunc(ctx, closeListener)()
-	var tr transport // only for this call, so that others cannot interfere with it
-	defer tr.close()
-	log.Infof("listening on %v", tcpListener.Addr())
-
-	var sem chan struct{}
-	if maxStreams > 0 {
-		sem = make(chan struct{}, maxStreams)
-	}
-
-	var lastWarning time.Time // about an error of accept
-	var locals atomic.Int32   // open local connections
-	var connected time.Time   // when the latest session began
-	ln := newLocalListener(tcpListener, func() (net.Conn, error) {
-		return tr.accept(tcpListener, int(locals.Load()))
-	}, t.ReconnectMinDelay)
-	defer ln.closeWaiting()
-	for {
-		conn, sess, err := t.connect(ctx, &tr, mtu, ln, connected.IsZero())
-		if err != nil {
-			return err
-		}
-		connected = time.Now()
-		transportErrCh := tr.dnsPacketConn.TransportErrors()
-		sessDone := sess.CloseChan()
-		conv := conn.GetConv()
-
-		sessionAlive := true
-		ln.beginSession()
-		for sessionAlive {
-			local, waited, err := ln.next(t.SessionCheckInterval)
-			if err != nil {
-				if ne, ok := err.(net.Error); ok && ne.Temporary() {
-					if !ne.Timeout() {
-						// For example, too many open files. This
-						// can last long, so do not warn each time.
-						logf := log.Debugf
-						if time.Since(lastWarning) >= 10*time.Second {
-							logf = log.Warnf
-							lastWarning = time.Now()
-						}
-						logf("%v; retrying in %v", err, t.SessionCheckInterval)
-						pause(ctx, t.SessionCheckInterval)
-					}
-					select {
-					case <-ctx.Done():
-						sessionAlive = false
-					case <-sessDone:
-						sessionAlive = false
-					case tErr := <-transportErrCh:
-						log.Warnf("session %08x transport error: %v", conv, tErr)
-						sessionAlive = false
-					default:
-					}
-					continue
-				}
-				if errors.Is(err, net.ErrClosed) {
-					<-ctx.Done() // Close may still be on it
-					sessionAlive = false
-					continue
-				}
-				sess.Close()
-				conn.Close()
-				return err
-			}
-
-			select {
-			case <-sessDone:
-				sessionAlive = false
-			case tErr := <-transportErrCh:
-				log.Warnf("session %08x transport error: %v", conv, tErr)
-				sessionAlive = false
-			default:
-			}
-			if !sessionAlive {
-				ln.putBack(local)
-				continue
-			}
-
-			locals.Add(1)
-			go func(sess *smux.Session, conv uint32, waited bool) {
-				defer locals.Add(-1)
-				// The local program may have stopped reading, which would block
-				// the copy.
-				defer context.AfterFunc(ctx, func() { local.Close() })()
-				defer local.Close()
-				if waited {
-					// After an outage, many programs have given up.
-					if _, useful := local.state(); !useful {
-						return
-					}
-				}
-				if sem != nil {
-					sem <- struct{}{}
-					defer func() { <-sem }()
-				}
-				err := t.handleConn(local, sess, conv)
-				if err != nil {
-					log.Warnf("handle: %v", err)
-				}
-			}(sess, conv, waited)
-		}
-
-		if ctx.Err() == nil {
-			log.Warnf("session %08x closed, reconnecting", conv)
-		}
-		sess.Close()
-		conn.Close()
-		tr.close()
-		// If every session breaks at once, do not reconnect without a pause.
-		pause(ctx, t.ReconnectMinDelay-time.Since(connected))
-	}
-}
-
-// pause waits for the given time, but not longer than until ctx is done.
-func pause(ctx context.Context, d time.Duration) {
-	select {
-	case <-ctx.Done():
-	case <-time.After(d):
-	}
-}
-
-// reservedFiles returns how many more files must be left for the connection to
-// the resolver when there are the given number of local connections. By default,
-// each query has a socket of its own, so every UDP worker needs a file. If there
-// are too few for that, the workers get as many as the local connections.
-func (tr *transport) reservedFiles(locals int) int {
-	const least = 16
-	c, ok := tr.resolverConn.(*UDPPacketConn)
-	if !ok {
-		return least
-	}
-	return min(max(least, locals), c.numWorkers) - int(c.sockets.Load())
-}
-
-// accept is like ln.Accept, but it already returns an error about too many open
-// files when fewer than tr.reservedFiles(locals) more files can be opened. Sockets
-// that only wait for a late DNS answer, and those of idle workers, make room first.
-func (tr *transport) accept(ln *net.TCPListener, locals int) (net.Conn, error) {
-	conn, err := accept(ln, tr.reservedFiles(locals))
-	if c, ok := tr.resolverConn.(*UDPPacketConn); ok && (errors.Is(err, syscall.EMFILE) || errors.Is(err, syscall.ENFILE)) {
-		c.closeLate()
-		conn, err = accept(ln, tr.reservedFiles(locals))
-	}
-	return conn, err
-}
-
-func accept(ln *net.TCPListener, reserved int) (net.Conn, error) {
-	if err := checkFreeFiles(reserved); err != nil {
-		return nil, &net.OpError{Op: "accept", Net: "tcp", Addr: ln.Addr(), Err: err}
-	}
-	return ln.Accept()
-}
-
-// checkFreeFiles returns an error if fewer than n more files can be opened.
-func checkFreeFiles(n int) error {
-	for ; n > 0; n -= 2 {
-		r, w, err := os.Pipe()
-		if errors.Is(err, syscall.EMFILE) || errors.Is(err, syscall.ENFILE) {
-			return errors.Unwrap(err)
-		}
-		if err == nil {
-			defer r.Close()
-			defer w.Close()
-		}
-	}
-	return nil
-}
-
-// connect builds the transport stack and creates a session on it. It retries
-// with exponential backoff until it succeeds or ctx is done, and sooner when a
-// program is waiting at ln. If hint is set, the first failure also logs which
-// settings to check, unless a DoH resolver has asked for a pause.
-func (t *Tunnel) connect(ctx context.Context, tr *transport, mtu int, ln *localListener, hint bool) (*kcp.UDPSession, *smux.Session, error) {
-	sessionDelay, maxDelay := t.ReconnectMinDelay, t.effectiveReconnectMaxDelay()
-	for {
-		// Rebuild the transport stack from the resolver upward.
-		for delay := t.ReconnectMinDelay; ; delay = min(2*delay, maxDelay) {
-			if ctx.Err() != nil {
-				return nil, nil, context.Cause(ctx)
-			}
-			err := t.resetTransport(ctx, tr)
-			if err == nil {
-				break
-			}
-			if ctx.Err() == nil {
-				log.Warnf("transport rebuild failed: %v; retrying in at most %v", err, delay)
-			}
-			ln.pause(ctx, delay)
-		}
-
-		// A transport may be dead without any error, so build a new one
-		// after two failed attempts. One attempt is not enough for a slow
-		// DoH resolver: the connection to it is opened during the first.
-		for range 2 {
-			conn, sess, err := t.createSession(ctx, tr, mtu)
-			if err == nil {
-				return conn, sess, nil
-			}
-			if ctx.Err() != nil {
-				break
-			}
-			log.Warnf("session creation failed: %v; retrying in at most %v", err, sessionDelay)
-			if hint && !errors.Is(err, errPaused) {
-				log.Warnf("if this continues, %s, or try another resolver", t.TunnelServer.whatToCheck())
-				hint = false
-			}
-			ln.pause(ctx, sessionDelay)
-			sessionDelay = min(2*sessionDelay, maxDelay)
-		}
-	}
-}
-
-// createSession creates a KCP+Noise+smux session (used by ListenAndServe). It
-// gives up when ctx is done.
-func (t *Tunnel) createSession(ctx context.Context, tr *transport, mtu int) (*kcp.UDPSession, *smux.Session, error) {
-	conn, live, err := t.openKCP(tr, mtu)
-	if err != nil {
-		return nil, nil, err
-	}
-
-	stop := context.AfterFunc(ctx, func() { conn.Close() })
-	rw, err := noiseHandshake(conn, tr.resolverConn, t.TunnelServer.decodedPubKey(), t.HandshakeTimeout)
-	stop()
-	if err != nil {
-		conn.Close()
-		return nil, nil, err
-	}
-
-	sess, err := t.openSmux(rw, live)
-	if err != nil {
-		conn.Close()
-		return nil, nil, err
-	}
-	log.Infof("session %08x ready", conn.GetConv())
-
-	return conn, sess, nil
-}
-
-// handleConn forwards a single TCP connection through the tunnel session.
-func (t *Tunnel) handleConn(local *localConn, sess *smux.Session, conv uint32) error {
-	stream, err := openStreamWithTimeout(conv, t.OpenStreamTimeout, sess.OpenStream)
-	if err != nil {
-		return err
-	}
-
-	defer func() {
-		log.Debugf("stream %08x:%d closed", conv, stream.ID())
-		stream.Close()
-	}()
-	log.Debugf("stream %08x:%d ready", conv, stream.ID())
-
-	var wg sync.WaitGroup
-	wg.Add(2)
-	go func() {
-		defer wg.Done()
-		_, err := io.Copy(stream, local.r)
-		if shouldLogCopyError(err) {
-			log.Warnf("stream %08x:%d copy stream←local: %v", conv, stream.ID(), err)
-		}
-		local.CloseRead()
-		stream.Close()
-	}()
-	go func() {
-		defer wg.Done()
-		_, err := io.Copy(local.TCPConn, stream)
-		if shouldLogCopyError(err) {
-			log.Warnf("stream %08x:%d copy local←stream: %v", conv, stream.ID(), err)
-		}
-		local.CloseWrite()
-		local.CloseRead()
-	}()
-	wg.Wait()
-
+	t.openDNS(tr, t.TunnelServer.Addr)
 	return nil
 }
 
@@ -1443,7 +1095,8 @@ func DNSNameCapacity(domain dns.Name, maxQnameLen int, maxNumLabels int) int {
 // "3*Chrome,2*Firefox") and randomly selects a ClientHelloID. For "none", that is
 // &utls.HelloGolang, the TLS of Go.
 //
-// Deprecated: Use Resolver.Fingerprints, which takes the same text.
+// Deprecated: Use Resolver.Fingerprints, which takes the same text. It will go in the
+// version after 0.3.
 func SampleUTLSDistribution(spec string) (*utls.ClientHelloID, error) {
 	weights, labels, err := parseWeightedList(spec)
 	if err != nil {
@@ -1468,7 +1121,7 @@ func SampleUTLSDistribution(spec string) (*utls.ClientHelloID, error) {
 
 // UTLSClientHelloIDMap returns the list of supported uTLS fingerprint labels.
 //
-// Deprecated: Use FingerprintNames.
+// Deprecated: Use FingerprintNames. It will go in the version after 0.3.
 func UTLSClientHelloIDMap() []struct {
 	Label string
 	ID    *utls.ClientHelloID
@@ -1476,14 +1129,19 @@ func UTLSClientHelloIDMap() []struct {
 	return slices.Clone(utlsClientHelloIDMap)
 }
 
-// Outbound provides a high-level API that takes lists of resolvers and tunnel
-// servers. For now, Start uses only the first of each.
+// Outbound takes lists of resolvers and tunnel servers, but Start uses only the first of each,
+// and cannot be stopped.
+//
+// Deprecated: Use a Tunnel, and its method Serve or ListenAndServe. It will go in the
+// version after 0.3.
 type Outbound struct {
 	Resolvers     []Resolver
 	TunnelServers []TunnelServer
 }
 
 // NewOutbound creates an Outbound with the given resolvers and tunnel servers.
+//
+// Deprecated: Use a Tunnel. It will go in the version after 0.3.
 func NewOutbound(resolvers []Resolver, tunnelServers []TunnelServer) *Outbound {
 	return &Outbound{
 		Resolvers:     resolvers,
@@ -1493,6 +1151,9 @@ func NewOutbound(resolvers []Resolver, tunnelServers []TunnelServer) *Outbound {
 
 // Start begins accepting connections on bind and forwarding them through the
 // first resolver/server pair.
+//
+// Deprecated: Use Tunnel.ListenAndServe or Tunnel.Serve. It will go in the version after
+// 0.3.
 func (o *Outbound) Start(bind string) error {
 	if len(o.Resolvers) == 0 || len(o.TunnelServers) == 0 {
 		return errors.New("a resolver and a tunnel server are required")

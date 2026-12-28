@@ -173,7 +173,7 @@ Known TLS fingerprints for -utls are:
 	flag.StringVar(&keepAliveStr, "keepalive", client.DefaultKeepAlive.String(), "keepalive ping interval (e.g. 2s, 500ms); must be less than idle-timeout")
 	flag.StringVar(&reconnectMinStr, "reconnect-min", client.DefaultReconnectDelay.String(), "minimum delay before retrying session creation (e.g. 500ms, 1s)")
 	flag.StringVar(&reconnectMaxStr, "reconnect-max", client.DefaultReconnectMaxDelay.String(), "maximum delay before retrying session creation (e.g. 5s, 30s)")
-	flag.StringVar(&sessionCheckIntervalStr, "session-check-interval", client.DefaultSessionCheckInterval.String(), "interval for checking whether the current session is still alive (e.g. 100ms, 500ms)")
+	flag.StringVar(&sessionCheckIntervalStr, "session-check-interval", client.DefaultSessionCheckInterval.String(), "pause before the next local connection is accepted after an error such as too many open files (e.g. 100ms, 500ms)")
 	flag.StringVar(&openStreamTimeoutStr, "open-stream-timeout", client.DefaultOpenStreamTimeout.String(), "timeout for opening an smux stream (e.g. 500ms, 3s)")
 	flag.IntVar(&maxStreams, "max-streams", client.DefaultMaxStreams, "max concurrent streams per session (0 = unlimited)")
 	flag.IntVar(&udpWorkers, "udp-workers", client.DefaultUDPWorkers, "number of concurrent UDP worker goroutines")
@@ -357,20 +357,6 @@ Known TLS fingerprints for -utls are:
 	process.ExitOnSignal()
 	process.RaiseNetBindService()
 
-	// Build resolver.
-	resolver, err := client.NewResolver(resolverType, resolverAddr)
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "resolver: %v\n", err)
-		os.Exit(1)
-	}
-	resolver.Fingerprints = utlsDistribution
-	resolver.UDPWorkers = udpWorkers
-	resolver.UDPSharedSocket = udpSharedSocket
-	resolver.UDPTimeout = udpTimeout
-	resolver.UDPAcceptErrors = udpAcceptErrors
-	resolver.UDPQueriesPerSocket = udpQueriesPerSocket
-
-	// Build tunnel server config.
 	ts, err := client.NewTunnelServer(domainArg, pubkeyHex)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "%v\n", err)
@@ -383,22 +369,29 @@ Known TLS fingerprints for -utls are:
 	ts.RPS = rpsLimit
 	ts.RecordType = recordTypeStr
 
-	// Build tunnel.
-	tunnel, err := client.NewTunnel(resolver, ts)
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "%v\n", err)
-		os.Exit(1)
+	tunnel := &client.Tunnel{
+		Resolver: client.Resolver{
+			ResolverType:        resolverType,
+			ResolverAddr:        resolverAddr,
+			Fingerprints:        utlsDistribution,
+			UDPWorkers:          udpWorkers,
+			UDPSharedSocket:     udpSharedSocket,
+			UDPTimeout:          udpTimeout,
+			UDPAcceptErrors:     udpAcceptErrors,
+			UDPQueriesPerSocket: udpQueriesPerSocket,
+		},
+		TunnelServer:         ts,
+		IdleTimeout:          idleTimeout,
+		KeepAlive:            keepAlive,
+		OpenStreamTimeout:    openStreamTimeout,
+		MaxStreams:           maxStreams,
+		ReconnectMinDelay:    reconnectMinDelay,
+		ReconnectMaxDelay:    reconnectMaxDelay,
+		SessionCheckInterval: sessionCheckInterval,
+		PacketQueueSize:      queueSize,
+		KCPWindowSize:        kcpWindowSize,
+		QueueOverflowMode:    turbotunnel.QueueOverflowMode(queueOverflowStr),
 	}
-	tunnel.IdleTimeout = idleTimeout
-	tunnel.KeepAlive = keepAlive
-	tunnel.OpenStreamTimeout = openStreamTimeout
-	tunnel.MaxStreams = maxStreams
-	tunnel.ReconnectMinDelay = reconnectMinDelay
-	tunnel.ReconnectMaxDelay = reconnectMaxDelay
-	tunnel.SessionCheckInterval = sessionCheckInterval
-	tunnel.PacketQueueSize = queueSize
-	tunnel.KCPWindowSize = kcpWindowSize
-	tunnel.QueueOverflowMode = turbotunnel.QueueOverflowMode(queueOverflowStr)
 
 	// This checks all settings before it opens the port, and logs them.
 	err = tunnel.ListenAndServe(listenAddr)

@@ -47,30 +47,61 @@ func FingerprintNames() []string {
 	return names
 }
 
-// begin checks the settings, and logs which of them have no effect or a bad one. It is
-// the first thing that every way to connect does. serve is true for ListenAndServe, and
-// false for the first of the Initiate* steps, which each check what they use.
-func (t *Tunnel) begin(serve bool) error {
+// begin checks the settings for the first of the Initiate* steps, which each check what they
+// use, and logs which of them have no effect or a bad one. shareLink does the same for the
+// other ways to connect.
+func (t *Tunnel) begin() error {
 	t.mu.Lock()
 	t.applyDefaults()
-	check := t.checkResolver
-	if serve {
-		check = t.check
-	}
-	err := check()
+	err := t.checkResolver()
 	var warnings []string
 	if err == nil {
-		warnings = t.warnings(serve)
+		warnings = t.newWarnings(t.warnings(false))
 	}
-	logged := t.warned
-	t.warned = warnings
 	t.mu.Unlock() // a log hook of the program may use t
 	for _, w := range warnings {
-		if !slices.Contains(logged, w) {
-			log.Warn(w)
-		}
+		log.Warn(w)
 	}
 	return err
+}
+
+// newWarnings returns those of the warnings that were not logged when the tunnel connected
+// before. The caller holds t.mu.
+func (t *Tunnel) newWarnings(warnings []string) []string {
+	logged := t.warned
+	t.warned = warnings
+	return slices.DeleteFunc(slices.Clone(warnings), func(w string) bool { return slices.Contains(logged, w) })
+}
+
+// copySettings returns a tunnel with the same settings. What t has learned about resolvers
+// stays there, so that it is not forgotten when the tunnel starts again. The caller holds
+// t.mu.
+func (t *Tunnel) copySettings() *Tunnel {
+	c := &Tunnel{
+		Resolver:             t.Resolver,
+		TunnelServer:         t.TunnelServer,
+		OnState:              t.OnState,
+		Logger:               t.Logger,
+		IdleTimeout:          t.IdleTimeout,
+		KeepAlive:            t.KeepAlive,
+		OpenStreamTimeout:    t.OpenStreamTimeout,
+		MaxStreams:           t.MaxStreams,
+		ReconnectMinDelay:    t.ReconnectMinDelay,
+		ReconnectMaxDelay:    t.ReconnectMaxDelay,
+		SessionCheckInterval: t.SessionCheckInterval,
+		HandshakeTimeout:     t.HandshakeTimeout,
+		PacketQueueSize:      t.PacketQueueSize,
+		KCPWindowSize:        t.KCPWindowSize,
+		QueueOverflowMode:    t.QueueOverflowMode,
+		original:             t,
+	}
+	c.TunnelServer.MTU = t.mtuLimit()
+	return c
+}
+
+// slogLogger returns the logger for Connect, Dial and Serve.
+func (t *Tunnel) slogLogger() logger {
+	return slogLogger{t.Logger, t.TunnelServer.Addr.String()}
 }
 
 // check returns an error for a setting that can never work, or that would do something else
@@ -167,8 +198,8 @@ func (t *Tunnel) parseQueueOverflowMode() (turbotunnel.QueueOverflowMode, error)
 	return turbotunnel.ParseQueueOverflowMode(strings.TrimSpace(string(t.QueueOverflowMode)))
 }
 
-// warnings returns what the user should know about settings that are allowed. serve is for
-// ListenAndServe. The caller holds t.mu.
+// warnings returns what the user should know about settings that are allowed. serve is as for
+// check. The caller holds t.mu.
 func (t *Tunnel) warnings(serve bool) []string {
 	var list []string
 	r, ts := &t.Resolver, &t.TunnelServer
@@ -200,7 +231,7 @@ func (t *Tunnel) warnings(serve bool) []string {
 
 // logSettings logs the settings that are in use, with the defaults filled in. The address
 // of the resolver may contain a password, so it is not among them.
-func (t *Tunnel) logSettings() {
+func (t *Tunnel) logSettings(logf func(format string, args ...any)) {
 	t.mu.Lock() // another call may fill in the defaults
 	r, ts := t.Resolver, &t.TunnelServer
 	if r.Open == nil { // otherwise, the other fields are not used
@@ -227,7 +258,7 @@ func (t *Tunnel) logSettings() {
 		line += " Fingerprints=" + r.Fingerprints
 	}
 	t.mu.Unlock() // a log hook of the program may use t
-	log.Info(line)
+	logf("%s", line)
 }
 
 // withDefaults returns r with the defaults filled in. Fingerprints is empty in it only if
@@ -295,10 +326,10 @@ func (r Resolver) tlsFingerprint(o connectOptions) (*fingerprintList, *utls.Clie
 		return nil, r.UTLSClientHelloID, nil
 	}
 	listFor := o.fingerprints
-	if listFor == nil { // Connect outside of a tunnel
-		listFor = func(_, spec string) (*fingerprintList, error) { return newFingerprintList(spec) }
+	if listFor == nil { // PacketConn outside of a tunnel
+		listFor = func(_, spec string, _ logger) (*fingerprintList, error) { return newFingerprintList(spec) }
 	}
-	list, err := listFor(r.ResolverAddr, r.Fingerprints)
+	list, err := listFor(r.ResolverAddr, r.Fingerprints, o.forgedStats.logger())
 	if err != nil {
 		return nil, nil, fmt.Errorf("invalid Fingerprints: %w", err)
 	}
@@ -310,7 +341,10 @@ func (r Resolver) tlsFingerprint(o connectOptions) (*fingerprintList, *utls.Clie
 
 // fingerprintList returns the list for the resolver at addr. A new connection to the same
 // resolver keeps the name of the fingerprint that has worked.
-func (t *Tunnel) fingerprintList(addr, spec string) (*fingerprintList, error) {
+func (t *Tunnel) fingerprintList(addr, spec string, log logger) (*fingerprintList, error) {
+	if t.original != nil {
+		return t.original.fingerprintList(addr, spec, log)
+	}
 	key := [2]string{addr, spec}
 	t.mu.Lock()
 	list, known := t.fingerprints[key]
@@ -321,6 +355,7 @@ func (t *Tunnel) fingerprintList(addr, spec string) (*fingerprintList, error) {
 				t.fingerprints = make(map[[2]string]*fingerprintList)
 			}
 			t.fingerprints[key] = list
+			list.log = log
 		}
 	}
 	t.mu.Unlock()

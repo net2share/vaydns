@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"io"
+	"maps"
 	"net"
 	"runtime"
 	"strings"
@@ -75,10 +76,26 @@ func fastSession(t *testing.T, c *clientConn) *smux.Session {
 	return session(t, rw)
 }
 
-// handlers counts the running calls of handleStream.
-func handlers() int {
-	buf := make([]byte, 1<<22)
-	return strings.Count(string(buf[:runtime.Stack(buf, true)]), "vaydns-server.handleStream(")
+// countHandlers returns a function that counts the running calls of handleStream, without
+// those from before, which earlier tests may have left.
+func countHandlers() func() int {
+	running := func() map[string]bool {
+		buf := make([]byte, 1<<22)
+		goroutines := make(map[string]bool)
+		for stack := range strings.SplitSeq(string(buf[:runtime.Stack(buf, true)]), "\n\n") {
+			if strings.Contains(stack, "vaydns-server.handleStream(") {
+				goroutine, _, _ := strings.Cut(stack, " [")
+				goroutines[goroutine] = true
+			}
+		}
+		return goroutines
+	}
+	before := running()
+	return func() int {
+		now := running()
+		maps.DeleteFunc(now, func(goroutine string, _ bool) bool { return before[goroutine] })
+		return len(now)
+	}
 }
 
 func waitFor(t *testing.T, what string, done func() bool) {
@@ -114,6 +131,7 @@ func open(t *testing.T, sess *smux.Session) *smux.Stream {
 // An upstream that says nothing and does not close is let go once the session
 // has ended.
 func TestUpstreamClosedWithSession(t *testing.T) {
+	handlers := countHandlers()
 	sessions := newSessionTable(time.Second)
 	sessions.sessionEndTimeout = 100 * time.Millisecond
 	srv := startServer(t, time.Second, sessions, func(*net.TCPConn) {})
@@ -130,6 +148,7 @@ func TestUpstreamClosedWithSession(t *testing.T) {
 // With used-up receive buffers, smux does not read. The session stays as long
 // as its client sends packets, and ends when it stops.
 func TestSessionWithStalledUploads(t *testing.T) {
+	handlers := countHandlers()
 	const streams = 40
 	sessions := newSessionTable(time.Second)
 	sessions.maxStalledSilence = 3 * time.Second
@@ -303,6 +322,7 @@ func TestMaxStalledSilence(t *testing.T) {
 // Once the client has closed a stream, an upstream that keeps the connection
 // open is let go. The session goes on.
 func TestFinishedStreamClosed(t *testing.T) {
+	handlers := countHandlers()
 	sessions := newSessionTable(10 * time.Second)
 	sessions.finishedTimeout = 500 * time.Millisecond
 	upload := make(chan int64, 1)

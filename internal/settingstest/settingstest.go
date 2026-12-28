@@ -119,9 +119,9 @@ var Settings = []Setting{
 	{fields{"PubKey": PubKey + "\n"}, []string{"-pubkey", PubKey + "\n"}, "invalid hex key", Everywhere},
 
 	{fields{"ResolverAddr": "192.0.2.1"}, args("-udp 192.0.2.1"), `invalid ResolverAddr "192.0.2.1"`, Everywhere},
-	{fields{"ResolverType": "quic"}, nil, "ResolverType: unsupported resolver type: quic", Everywhere},
+	{fields{"ResolverType": "quic"}, nil, `ResolverType: unsupported resolver type: "quic" (want udp, tcp, dot or doh)`, Everywhere},
 	{fields{"ResolverType": "tcp", "ResolverAddr": "192.0.2.1"}, args("-udp= -tcp 192.0.2.1"), `invalid ResolverAddr "192.0.2.1"`, Everywhere},
-	{fields{"ResolverType": "doh", "ResolverAddr": "resolver.example/dns-query"}, args("-udp= -doh resolver.example/dns-query"), `invalid ResolverAddr "resolver.example/dns-query"`, Everywhere},
+	{fields{"ResolverType": "doh", "ResolverAddr": "resolver.example/dns-query"}, args("-udp= -doh resolver.example/dns-query"), `invalid ResolverAddr "resolver.example"`, Everywhere},
 	{fields{"ResolverType": "dot", "ResolverAddr": "resolver.example"}, args("-udp= -dot resolver.example"), `invalid ResolverAddr "resolver.example"`, Everywhere},
 	{fields{"UDPWorkers": -1}, args("-udp-workers -1"), "", Everywhere},
 	{fields{"UDPWorkers": 200}, args("-udp-workers 200"), "", Everywhere},

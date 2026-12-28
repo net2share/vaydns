@@ -1,0 +1,348 @@
+package client_test
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"log"
+	"log/slog"
+	"net"
+	"net/http"
+	"os"
+	"os/signal"
+	"sync"
+	"sync/atomic"
+	"syscall"
+	"time"
+
+	"github.com/net2share/vaydns/client"
+	"github.com/net2share/vaydns/turbotunnel"
+	"golang.org/x/net/proxy"
+)
+
+// These examples are in docs/client-library.md as well. TestGuide checks that.
+
+const publicKey = "0000111122223333444455556666777788889999aaaabbbbccccddddeeeeffff"
+
+// Requests over HTTP through a SOCKS5 proxy behind the tunnel server.
+func ExampleTunnel_Dial() {
+	server, err := client.NewTunnelServer("t.example.com", publicKey)
+	if err != nil {
+		log.Fatal(err)
+	}
+	tunnel := &client.Tunnel{
+		Resolver:     client.Resolver{ResolverType: client.ResolverTypeDOH, ResolverAddr: "https://8.8.8.8/dns-query"},
+		TunnelServer: server,
+	}
+	defer tunnel.Close()
+
+	// Every connection of the HTTP client is a stream of the tunnel. It connects by itself.
+	socks, err := proxy.SOCKS5("tcp", "behind the tunnel", nil, tunnelDialer{tunnel})
+	if err != nil {
+		log.Fatal(err)
+	}
+	browser := http.Client{Transport: &http.Transport{DialContext: socks.(proxy.ContextDialer).DialContext}}
+	resp, err := browser.Get("https://example.com/")
+	if err != nil {
+		log.Fatal(err)
+	}
+	defer resp.Body.Close()
+	io.Copy(os.Stdout, resp.Body)
+}
+
+// tunnelDialer opens a stream for each connection. All of them end at the same program behind
+// the server, so there is no address.
+type tunnelDialer struct{ tunnel *client.Tunnel }
+
+func (d tunnelDialer) DialContext(ctx context.Context, _, _ string) (net.Conn, error) {
+	return d.tunnel.Dial(ctx)
+}
+
+func (d tunnelDialer) Dial(network, address string) (net.Conn, error) {
+	return d.DialContext(context.Background(), network, address)
+}
+
+// dialAgain is like Dial, but it does not give up when the network or the resolver fails. An
+// error is about a setting, the end of the tunnel or that of ctx.
+func dialAgain(ctx context.Context, tunnel *client.Tunnel) (net.Conn, error) {
+	for {
+		conn, err := tunnel.Dial(ctx)
+		var failed *client.ConnectError
+		if err == nil || ctx.Err() != nil || !errors.As(err, &failed) {
+			return conn, err
+		}
+		select {
+		case <-time.After(time.Second): // Dial has a pause of its own, but then returns at once
+		case <-ctx.Done():
+		}
+	}
+}
+
+// A local port that forwards to the program behind the server, until Ctrl-C.
+func ExampleTunnel_Serve() {
+	server, err := client.NewTunnelServer("t.example.com", publicKey)
+	if err != nil {
+		log.Fatal(err)
+	}
+	tunnel := &client.Tunnel{
+		Resolver:     client.Resolver{ResolverType: client.ResolverTypeUDP, ResolverAddr: "8.8.8.8:53"},
+		TunnelServer: server,
+	}
+	defer tunnel.Close()
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+	defer stop()
+	ln, err := net.Listen("tcp", "127.0.0.1:0") // 0 means any free port
+	if err != nil {
+		log.Fatal(err)
+	}
+	fmt.Println("Set the proxy of your browser to", ln.Addr())
+	err = tunnel.Serve(ctx, ln)
+	if err != nil && ctx.Err() == nil {
+		log.Fatal(err)
+	}
+}
+
+// The first of several resolvers that works.
+func ExampleTunnel_Connect() {
+	server, err := client.NewTunnelServer("t.example.com", publicKey)
+	if err != nil {
+		log.Fatal(err)
+	}
+	for _, addr := range []string{"8.8.8.8:53", "1.1.1.1:53", "9.9.9.9:53"} {
+		if err := testResolver(server, addr); err != nil {
+			fmt.Printf("%s: %v\n", addr, err)
+			continue
+		}
+		fmt.Println(addr, "works")
+		break
+	}
+}
+
+func testResolver(server client.TunnelServer, addr string) error {
+	tunnel := &client.Tunnel{
+		Resolver:     client.Resolver{ResolverType: client.ResolverTypeUDP, ResolverAddr: addr, UDPWorkers: 16},
+		TunnelServer: server,
+		Logger:       slog.New(slog.DiscardHandler),
+	}
+	defer tunnel.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	return tunnel.Connect(ctx)
+}
+
+// What an app can tell its user.
+func ExampleConnectError() {
+	tunnel := &client.Tunnel{TunnelServer: server}
+	defer tunnel.Close()
+	err := tunnel.Connect(context.Background())
+	var failed *client.ConnectError
+	switch {
+	case err == nil:
+		fmt.Println("connected")
+	case !errors.As(err, &failed):
+		fmt.Println("wrong settings, or the tunnel was closed:", err)
+	case failed.Acknowledged:
+		fmt.Println("check the public key, or try again on a better network")
+	case failed.Answers > 0:
+		fmt.Println("check the client ID size")
+	case failed.NXDOMAIN > 0:
+		fmt.Println("check the domain and the record type")
+	default:
+		fmt.Println("try another resolver:", err)
+	}
+}
+
+// An app that shows whether the tunnel works, and takes the next resolver after three
+// failures.
+func ExampleTunnel_onState() {
+	resolvers := []client.Resolver{
+		{ResolverType: client.ResolverTypeUDP, ResolverAddr: "8.8.8.8:53"},
+		{ResolverType: client.ResolverTypeDOT, ResolverAddr: "1.1.1.1:853"},
+	}
+	var current atomic.Int64
+	failures := 0
+	tunnel := &client.Tunnel{
+		TunnelServer: server,
+		Resolver: client.Resolver{Open: func(ctx context.Context) (net.PacketConn, error) {
+			return resolvers[int(current.Load())%len(resolvers)].PacketConn(ctx)
+		}},
+		OnState: func(state client.State, err error) {
+			fmt.Println("the tunnel is", state, err)
+			if err == nil {
+				failures = 0
+			} else if failures++; failures%3 == 0 {
+				current.Add(1)
+			}
+		},
+	}
+	defer tunnel.Close()
+	fmt.Println(tunnel.ListenAndServe("127.0.0.1:7000"))
+}
+
+func ExampleTunnel_logger() {
+	tunnel := &client.Tunnel{TunnelServer: server}
+
+	// To a file of the app, with more details:
+	file, err := os.Create("tunnel.log")
+	if err != nil {
+		log.Fatal(err)
+	}
+	tunnel.Logger = slog.New(slog.NewTextHandler(file, &slog.HandlerOptions{Level: slog.LevelDebug}))
+
+	// Nowhere:
+	tunnel.Logger = slog.New(slog.DiscardHandler)
+}
+
+func ExampleResolver_fingerprints() {
+	r := client.Resolver{ResolverType: client.ResolverTypeDOH, ResolverAddr: "https://8.8.8.8/dns-query"}
+	r.Fingerprints = "3*Chrome,2*Firefox"
+	(&client.Tunnel{Resolver: r, TunnelServer: server}).ListenAndServe(listenAddr)
+}
+
+// Phone is a wrapper for apps that use gomobile.
+type Phone struct {
+	mu     sync.Mutex
+	tunnel *client.Tunnel
+	port   int
+}
+
+// Callbacks are implemented by the app, in Kotlin or Swift.
+type Callbacks interface {
+	Protect(fd int) bool // VpnService.protect; always true where it is not needed
+	State(connected bool, reason string)
+	Log(line string)
+}
+
+// Start opens a local port and connects, instead of an earlier tunnel. It returns an error if a
+// setting is wrong; then an earlier tunnel goes on. Everything else, the app learns with State.
+func (p *Phone) Start(resolver, domain, publicKey string, app Callbacks) error {
+	server, err := client.NewTunnelServer(domain, publicKey)
+	if err != nil {
+		return err
+	}
+	tunnel := &client.Tunnel{
+		TunnelServer: server,
+		Resolver: client.Resolver{
+			ResolverType: client.ResolverTypeDOT,
+			ResolverAddr: resolver, // an IP address and a port
+			DialerControl: func(_, _ string, c syscall.RawConn) error {
+				protected := false
+				if err := c.Control(func(fd uintptr) { protected = app.Protect(int(fd)) }); err != nil {
+					return err
+				}
+				if !protected {
+					return errors.New("the socket is not protected")
+				}
+				return nil
+			},
+		},
+		Logger: slog.New(slog.NewTextHandler(logLines{app}, nil)),
+		OnState: func(state client.State, err error) {
+			reason := ""
+			if err != nil {
+				reason = err.Error()
+			}
+			app.State(state == client.StateConnected, reason)
+		},
+	}
+	if err := tunnel.Check(); err != nil { // a wrong setting
+		return err
+	}
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		return err
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.stop()
+	p.tunnel, p.port = tunnel, ln.Addr().(*net.TCPAddr).Port
+	go func() {
+		if err := tunnel.Serve(context.Background(), ln); !errors.Is(err, net.ErrClosed) {
+			app.State(false, err.Error()) // the system has taken the port away
+		}
+	}()
+	return nil
+}
+
+// Port returns the port on 127.0.0.1 that leads to the program behind the server.
+func (p *Phone) Port() int {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.port
+}
+
+// Stop ends the tunnel, if there is one.
+func (p *Phone) Stop() {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.stop()
+}
+
+func (p *Phone) stop() {
+	if p.tunnel != nil {
+		p.tunnel.Close()
+		p.tunnel = nil
+	}
+}
+
+type logLines struct{ app Callbacks }
+
+func (l logLines) Write(p []byte) (int, error) {
+	l.app.Log(string(p))
+	return len(p), nil
+}
+
+var (
+	customTransport http.RoundTripper
+	socketControl   func(network, address string, c syscall.RawConn) error
+	dialFunction    func(ctx context.Context, network, address string) (net.Conn, error)
+	stateFunc       func(state client.State, err error)
+	logger          *slog.Logger
+)
+
+func ExampleTunnel_settings() {
+	var r client.Resolver
+	var ts client.TunnelServer
+	var t client.Tunnel
+
+	// Resolver options
+	r.Fingerprints = "Firefox"            // TLS fingerprints for DoT and DoH, see "TLS fingerprint"
+	r.RoundTripper = customTransport      // custom HTTP transport for DoH (then Fingerprints has no effect)
+	r.DialerControl = socketControl       // called for every socket to the resolver (SO_MARK, SO_BINDTODEVICE, etc.)
+	r.DialContext = dialFunction          // opens every connection to the resolver, instead of DialerControl
+	r.UDPWorkers = 200                    // concurrent UDP workers, see "Speed and traffic"
+	r.UDPSharedSocket = true              // single socket mode
+	r.UDPQueriesPerSocket = 10            // queries from one socket and source port (0 = 1, -1 = keep the socket)
+	r.UDPTimeout = 500 * time.Millisecond // per-query timeout
+	r.UDPAcceptErrors = true              // accept the first response, also an error or an empty one (disables forged filtering)
+
+	// Tunnel server options
+	ts.DnsttCompat = true   // original dnstt wire format; the record type is then always txt
+	ts.ClientIDSize = 2     // must be the same as on the server; leave it 0 (the default, 4) unless the server uses another size, such as 2 before v0.3.0
+	ts.MaxQnameLen = 105    // QNAME length constraint; leave it 0 for the default
+	ts.MaxNumLabels = 2     // label count constraint
+	ts.RPS = 200            // rate limit queries/second
+	ts.MTU = 40             // most data in a query, if less than fits (at least 25)
+	ts.RecordType = "cname" // DNS record type for downstream data: txt, null, cname, a, aaaa, mx, ns, srv, caa (default: "txt")
+
+	// Session options
+	t.IdleTimeout = 10 * time.Second // the same as on the server
+	t.KeepAlive = 2 * time.Second    // the same as on the server, see below
+	t.HandshakeTimeout = 15 * time.Second
+	t.OpenStreamTimeout = 10 * time.Second
+	t.MaxStreams = 256                              // open at the same time; more have to wait
+	t.ReconnectMinDelay = 1 * time.Second           // the pause after the first failure
+	t.ReconnectMaxDelay = 30 * time.Second          // the longest pause, at least ReconnectMinDelay
+	t.SessionCheckInterval = 500 * time.Millisecond // the pause of Serve after a temporary error of the listener
+	t.OnState = stateFunc                           // see "States"
+	t.Logger = logger                               // see "Logging"
+
+	// Transport queue options
+	t.PacketQueueSize = 512                             // queue capacity
+	t.KCPWindowSize = 256                               // KCP window, at most PacketQueueSize (0 = half of it)
+	t.QueueOverflowMode = turbotunnel.QueueOverflowDrop // "drop" or "block"
+
+	t.Resolver, t.TunnelServer = r, ts
+}

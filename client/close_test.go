@@ -3,6 +3,7 @@ package client
 import (
 	"context"
 	"errors"
+	"log/slog"
 	"net"
 	"net/http"
 	"runtime"
@@ -43,6 +44,15 @@ func logged(text string) <-chan struct{} {
 	return ch
 }
 
+// logrusHandler passes on the messages of a Tunnel.Logger to logrus.
+type logrusHandler struct{ slog.Handler }
+
+func (logrusHandler) Enabled(context.Context, slog.Level) bool { return true }
+func (logrusHandler) Handle(_ context.Context, r slog.Record) error {
+	log.Info(r.Message)
+	return nil
+}
+
 // unreachableServer is a tunnel whose client cannot get further than a certain
 // step, because the resolver is silent or refuses connections.
 type unreachableServer struct {
@@ -52,6 +62,7 @@ type unreachableServer struct {
 }
 
 func unreachableServers(t *testing.T) []unreachableServer {
+	t.Helper()
 	newTunnel := func(resolverType ResolverType, addr string) *Tunnel {
 		resolver, err := NewResolver(resolverType, addr)
 		if err != nil {
@@ -65,6 +76,7 @@ func unreachableServers(t *testing.T) []unreachableServer {
 		if err != nil {
 			t.Fatal(err)
 		}
+		tunnel.Logger = slog.New(logrusHandler{}) // for logged
 		tunnel.HandshakeTimeout = time.Hour
 		tunnel.ReconnectMinDelay = time.Hour
 		tunnel.ReconnectMaxDelay = time.Hour
@@ -136,6 +148,17 @@ func mustWait(t *testing.T, waiting <-chan struct{}) {
 	}
 }
 
+// mustListen returns a listener on this computer.
+func mustListen(t *testing.T) net.Listener {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { ln.Close() })
+	return ln
+}
+
 // freeAddr returns an address that was free a moment ago.
 func freeAddr(t *testing.T) string {
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
@@ -174,8 +197,8 @@ func TestCloseEndsListenAndServe(t *testing.T) {
 			closeOften(test.tunnel)
 			mustEndWith(t, again, net.ErrClosed)
 			eventually(t, "UDP workers are left", func() bool { return udpWorkers() <= workers })
-			if n := len(test.tunnel.listeners); n > 0 {
-				t.Errorf("%d listeners are left", n)
+			if test.tunnel.link != nil {
+				t.Error("something is left")
 			}
 		})
 	}
@@ -249,6 +272,9 @@ func TestCloseDuringRestart(t *testing.T) {
 
 // Close does not wait for a DNS server that does not answer.
 func TestCloseDuringLookup(t *testing.T) {
+	if !inOwnProcess(t) {
+		return
+	}
 	for _, test := range []struct{ name, resolver, listen string }{
 		{"resolver", "resolver.example:53", "127.0.0.1:0"},
 		{"local address", "127.0.0.1:53", "listen.example:0"},
@@ -275,17 +301,17 @@ func TestCloseDuringLookup(t *testing.T) {
 	}
 }
 
-func TestListenAndServeContext(t *testing.T) {
+func TestServeContext(t *testing.T) {
 	stop := errors.New("stop")
 	for _, test := range unreachableServers(t) {
 		t.Run(test.name, func(t *testing.T) {
 			ctx, cancel := context.WithCancelCause(context.Background())
 			done := make(chan error, 1)
-			go func() { done <- test.tunnel.ListenAndServeContext(ctx, "127.0.0.1:0") }()
+			go func() { done <- test.tunnel.Serve(ctx, mustListen(t)) }()
 			mustWait(t, test.waiting)
 			cancel(stop)
 			mustEndWith(t, done, stop)
-			go func() { done <- test.tunnel.ListenAndServeContext(ctx, "127.0.0.1:0") }()
+			go func() { done <- test.tunnel.Serve(ctx, mustListen(t)) }()
 			mustEndWith(t, done, stop)
 		})
 	}

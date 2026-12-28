@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/rand"
 	"crypto/tls"
@@ -49,7 +50,8 @@ type resolverServer struct {
 	serverAddr     string
 	addr           string // of the resolver
 	opened, closed atomic.Int32
-	dead           atomic.Bool // whether it does not answer
+	dead           atomic.Bool  // whether it does not answer
+	patience       atomic.Int64 // how long it waits for the server, or 0 for 5 seconds
 }
 
 func (r *resolverServer) exchange(query []byte) []byte {
@@ -59,7 +61,7 @@ func (r *resolverServer) exchange(query []byte) []byte {
 	}
 	defer conn.Close()
 	conn.Write(query)
-	conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+	conn.SetReadDeadline(time.Now().Add(cmp.Or(time.Duration(r.patience.Load()), 5*time.Second)))
 	answer := make([]byte, 4096)
 	n, err := conn.Read(answer)
 	if err != nil || r.dead.Load() {
@@ -267,7 +269,7 @@ func TestResolverConnections(t *testing.T) {
 						used.Add(1)
 						ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
 						defer cancel()
-						return inner.Connect(ctx)
+						return inner.PacketConn(ctx)
 					}}
 				}
 
@@ -332,7 +334,7 @@ type member struct {
 // openAll returns as soon as one resolver is connected. The others are added when they are.
 func openAll(ctx context.Context, resolvers []client.Resolver) (net.PacketConn, error) {
 	c := &roundRobin{answers: make(chan []byte)}
-	c.ctx, c.cancel = context.WithCancel(ctx) // with what Connect needs from the tunnel
+	c.ctx, c.cancel = context.WithCancel(ctx) // with what PacketConn needs from the tunnel
 	connected := make(chan net.PacketConn, len(resolvers))
 	for _, r := range resolvers {
 		go c.use(r, connected)
@@ -349,13 +351,13 @@ func openAll(ctx context.Context, resolvers []client.Resolver) (net.PacketConn, 
 
 // use connects to a resolver, sooner or later, and passes on its answers.
 func (c *roundRobin) use(r client.Resolver, connected chan<- net.PacketConn) {
-	conn, err := r.Connect(c.ctx)
+	conn, err := r.PacketConn(c.ctx)
 	for err != nil {
 		select {
 		case <-c.ctx.Done():
 			return
 		case <-time.After(5 * time.Second):
-			conn, err = r.Connect(c.ctx)
+			conn, err = r.PacketConn(c.ctx)
 		}
 	}
 	context.AfterFunc(c.ctx, func() { conn.Close() }) // also ends ReadFrom
@@ -681,7 +683,7 @@ func TestOpenAfterFailure(t *testing.T) {
 	}
 	conns := make(chan net.PacketConn, 100)
 	tunnel, err := client.NewTunnel(client.Resolver{Open: func(ctx context.Context) (net.PacketConn, error) {
-		conn, err := udp.Connect(ctx)
+		conn, err := udp.PacketConn(ctx)
 		if err == nil {
 			conns <- conn
 		}

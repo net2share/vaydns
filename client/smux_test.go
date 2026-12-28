@@ -18,9 +18,12 @@ import (
 // the frames must be small. This holds for both ways to make a session.
 func TestSmuxFrameSize(t *testing.T) {
 	for name, open := range map[string]func(*Tunnel) error{
-		"ListenAndServe": func(tunnel *Tunnel) (err error) {
+		"Connect, Dial, Serve": func(tunnel *Tunnel) error {
 			tunnel.applyDefaults()
-			tunnel.kcpConn, tunnel.smuxSession, err = tunnel.createSession(context.Background(), &tunnel.transport, 1000)
+			s, err := tunnel.createSession(context.Background(), &tunnel.transport, 1000, func(*pathStats, *liveness) {})
+			if err == nil {
+				tunnel.kcpConn, tunnel.smuxSession = s.conn, s.Session
+			}
 			return err
 		},
 		"step by step": func(tunnel *Tunnel) error {

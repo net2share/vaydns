@@ -10,6 +10,9 @@ import (
 	"github.com/net2share/vaydns/internal/smux"
 	log "github.com/sirupsen/logrus"
 	"github.com/sirupsen/logrus/hooks/test"
+	"github.com/xtaci/kcp-go/v5"
+
+	"github.com/net2share/vaydns/turbotunnel"
 )
 
 // A line for every connection through the tunnel is only for debugging.
@@ -60,9 +63,15 @@ func TestStreamReadyLevel(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer local.Close()
-	if err := (&Tunnel{OpenStreamTimeout: time.Minute}).handleConn(&localConn{TCPConn: local, r: local}, sess, 1); err != nil {
+	conn, err := kcp.NewConn2(turbotunnel.DummyAddr{}, nil, 0, 0, turbotunnel.NewQueuePacketConn(turbotunnel.DummyAddr{}, 0, 0, ""))
+	if err != nil {
 		t.Fatal(err)
 	}
+	defer conn.Close()
+	l := &link{settings: &Tunnel{OpenStreamTimeout: time.Minute}, session: &session{Session: sess, conn: conn, live: newLiveness()}}
+	f := &forwarder{link: l, log: logrusLogger, room: make(chan struct{}, 1)}
+	f.room <- struct{}{}
+	f.handle(t.Context(), local, false)
 
 	var levels []log.Level
 	for _, entry := range recorded.AllEntries() {
