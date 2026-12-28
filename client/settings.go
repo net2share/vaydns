@@ -23,9 +23,10 @@ const (
 	DefaultFingerprints = "4*random,4*Chrome_133,2*Chrome_131,3*Firefox_120"
 
 	// DefaultMaxQnameLen is the default of TunnelServer.MaxQnameLen, but 253 with
-	// DnsttCompat. It leaves as much room for data as 101 did with ClientIDs of two
-	// bytes, for every length of the tunnel domain.
-	DefaultMaxQnameLen = 105
+	// DnsttCompat. Do not make it larger: many resolvers drop queries with names of more
+	// than 101 characters, and then the client does not work at all. The names have at
+	// most 100, because this also counts the length of the first label.
+	DefaultMaxQnameLen = 101
 
 	// DefaultClientIDSize is the size that the client tries first if
 	// TunnelServer.ClientIDSize is not set. A server that does not understand it answers

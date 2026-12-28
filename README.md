@@ -303,14 +303,14 @@ These flags apply to all transports (UDP, TCP, DoH, DoT) on the client side. The
 
 #### QNAME constraints
 
-Some resolvers reject queries with long QNAMEs or too many labels.
+Many resolvers drop queries with names of more than 101 characters, and answer with an error or not at all. With the default, no name is longer. Some need even shorter names: if the client does not connect through a resolver that otherwise works, try `-max-qname-len 80`, and then `60`, which needs a tunnel domain of at most 10 characters.
 
 | Flag                | Description                                                                 | Default |
 | ------------------- | --------------------------------------------------------------------------- | ------- |
-| `-max-qname-len N`  | Max total QNAME length in wire format (0 = default)                         | `105`   |
+| `-max-qname-len N`  | Max total QNAME length in wire format (0 = default)                         | `101`   |
 | `-max-num-labels N` | Max data labels before the tunnel domain (0 = unlimited, 1 = most DNS-like) | `0`     |
 
-These reduce upstream throughput but improve compatibility. The minimum effective MTU is 25 bytes — below that the client exits with an error. Below 48 bytes, a query has room for only one acknowledgement, which makes downloads slower.
+These reduce upstream throughput but improve compatibility. The minimum effective MTU is 25 bytes — below that the client exits with an error. Below 48 bytes, a query has room for only one acknowledgement, which makes downloads slower. With the default, a tunnel domain of up to 13 characters leaves room for 48.
 
 > **How these interact:** The client computes the upstream MTU from the tunnel domain length, `max-qname-len`, and `max-num-labels`. The relationship is:
 >
@@ -318,7 +318,7 @@ These reduce upstream throughput but improve compatibility. The minimum effectiv
 > maxQnameLen >= dataLabelWireBytes + domainWireLen
 > ```
 >
-> Where `domainWireLen` is the wire-format length of the tunnel domain (`1 + len` per label — e.g. `t.example.com` = 14 bytes), and `dataLabelWireBytes` must leave enough room for the MTU and the framing overhead (5 bytes in default mode, 13 bytes with `-dnstt-compat`) after base32 encoding. The default `max-qname-len=105` gives an MTU of 50 bytes with a domain like `t.example.com`. With `-dnstt-compat`, the default is raised to 253 to accommodate the larger overhead. The client will exit with an error if the combination produces an MTU below 25 bytes.
+> Where `domainWireLen` is the wire-format length of the tunnel domain (`1 + len` per label — e.g. `t.example.com` = 14 bytes), and `dataLabelWireBytes` must leave enough room for the MTU and the framing overhead (5 bytes in default mode, 13 bytes with `-dnstt-compat`) after base32 encoding. The default `max-qname-len=101` gives an MTU of 48 bytes with a domain like `t.example.com`. With `-dnstt-compat`, the default is raised to 253 to accommodate the larger overhead. The client will exit with an error if the combination produces an MTU below 25 bytes.
 
 #### Other
 
@@ -506,7 +506,7 @@ The smallest `-mtu` is 730 for `a`, 450 for `aaaa`, and about 380 for `txt`, `nu
 
 A resolver that accepts less gets the larger responses over TCP, which is slower. If TCP port 53 cannot be opened, use `-mtu 512` for clients behind such resolvers.
 
-Both client and server log their effective MTU at startup. Every response repeats the name of its query, so the server's effective MTU is the one for the longest possible name. Clients with shorter names get larger packets, except with `cname`, `ns`, `mx` and `srv`: with the default `-max-qname-len` of 105, the MTU is about 1080 instead of 932. Packets grow only as long as the responses stay within 1232 bytes, even with a larger `-mtu`. With a `-max-qname-len` above about 140, the packets get larger once the client has sent a larger request.
+Both client and server log their effective MTU at startup. Every response repeats the name of its query, so the server's effective MTU is the one for the longest possible name. Clients with shorter names get larger packets, except with `cname`, `ns`, `mx` and `srv`: with the default `-max-qname-len` of 101, the MTU is about 1080 instead of 932. Packets grow only as long as the responses stay within 1232 bytes, even with a larger `-mtu`. With a `-max-qname-len` above about 140, the packets get larger once the client has sent a larger request.
 
 ## dnstt compatibility
 
@@ -532,7 +532,7 @@ On both client and server, `-dnstt-compat` switches to the original dnstt wire f
 
 | Setting | VayDNS default | With `-dnstt-compat` | Applies to |
 | ------- | -------------- | -------------------- | ---------- |
-| `-max-qname-len` | `105` | `253` | client |
+| `-max-qname-len` | `101` | `253` | client |
 | `-idle-timeout` | `10s` | `2m` | client and server |
 | `-keepalive` | `2s` | `10s` | client and server |
 

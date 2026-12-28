@@ -257,7 +257,9 @@ type TunnelServer struct {
 	ClientIDSize int
 
 	// MaxQnameLen is the maximum QNAME wire length (default: DefaultMaxQnameLen, or 253
-	// with DnsttCompat). There is no difference between 253 and more.
+	// with DnsttCompat). There is no difference between 253 and more. Many resolvers
+	// drop queries with longer names than the default, and some need even shorter ones,
+	// such as 80 or 60.
 	MaxQnameLen int
 
 	// MaxNumLabels is the maximum number of data labels (default: 0 or less =
