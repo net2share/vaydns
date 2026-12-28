@@ -11,67 +11,7 @@ permissions:
 
 jobs:
   test:
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    steps:
-      - name: Checkout
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
-      - name: Setup Go
-        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
-        with:
-          go-version: '1.27'
-          check-latest: true
-
-      - name: Build
-        run: CGO_ENABLED=0 go build -v -ldflags="-X main.version=${GITHUB_SHA::7}" ./...
-
-      - name: Test
-        run: go test -race -v ./...
-
-      # Go can change capabilities on all threads only without cgo, which -race
-      # needs. Ubuntu restricts user namespaces, and one test needs root.
-      - name: Test capabilities without cgo
-        shell: bash # with pipefail
-        env:
-          CGO_ENABLED: '0'
-        run: |
-          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
-          go test -count=1 -v -run 'Raise|ListenOnLowPort|AsPID1' ./internal/process ./vaydns-client ./vaydns-server | tee "$RUNNER_TEMP/caps.log"
-          go test -count=1 -v -exec sudo -run Traceback ./internal/process | tee -a "$RUNNER_TEMP/caps.log"
-          ! grep -e '--- SKIP' "$RUNNER_TEMP/caps.log"
-
-      # Some releases are for 32-bit systems.
-      - name: Test on 32 bits
-        env:
-          CGO_ENABLED: '0'
-          GOARCH: '386'
-        run: go test ./client ./dns ./noise ./turbotunnel ./internal/kcpcheck ./internal/smux ./vaydns-server
-
-      # linux/mips, for routers, is the only big-endian release. QEMU is slow, so
-      # this runs only tests that read and write packets.
-      - name: Test on MIPS
-        shell: bash # with pipefail
-        env:
-          CGO_ENABLED: '0'
-          GOARCH: mips
-          GOMIPS: softfloat
-        run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq --no-install-recommends qemu-user
-          go test -exec qemu-mips ./dns ./noise ./turbotunnel ./internal/datagram ./internal/kcpcheck ./internal/smux
-          # run PACKAGE TEST... fails also if one of the tests does not exist or is skipped.
-          run() {
-            go test -v -exec qemu-mips -run "^($(IFS='|'; echo "${*:2}"))\$" "$1" | tee "$RUNNER_TEMP/mips.log"
-            for t in "${@:2}"; do grep -q "^--- PASS: $t " "$RUNNER_TEMP/mips.log"; done
-          }
-          run ./client TestDataLength TestSegmentLengths TestRoundTripperGoTLS
-          run ./vaydns-server TestClientPaths TestRoundTrip TestSendLoopsRoundTrip TestSegmentLengths TestTunnelOverTCP TestQueueKCP TestLeftoverPackets
-
-      - name: Vet
-        run: go vet ./...
+    uses: ./.github/workflows/test.yml
 
   build:
     runs-on: ubuntu-latest
@@ -141,23 +81,10 @@ jobs:
             vaydns-server-*
           retention-days: 90
 
-  e2e:
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
-    needs: test
-    steps:
-      - name: Checkout
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
-      - name: Run e2e tests
-        run: bash e2e/run-test.sh
-
   docker-dev:
     if: github.ref == 'refs/heads/dev'
     runs-on: ubuntu-latest
-    needs: [test, e2e]
+    needs: test
     permissions:
       contents: read
       packages: write
