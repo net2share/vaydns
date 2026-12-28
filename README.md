@@ -40,7 +40,19 @@ cd bin
 
 Building needs Go 1.27 or later. Run the commands below in this directory.
 
-Binaries for Linux, macOS and Windows are on the [releases page](https://github.com/net2share/vaydns/releases). Rename them to `vaydns-server` and `vaydns-client`, and make them executable. On macOS, building and the released binaries from v0.3.0 on need macOS 13 or later.
+Binaries for Linux, macOS and Windows are on the [releases page](https://github.com/net2share/vaydns/releases). `amd64` is for most PCs and servers, `386` for 32-bit ones, `arm64` for 64-bit ARM, such as Macs with Apple silicon, and `armv7` for 32-bit ARM from version 7 on, with a floating point unit. Rename the files to `vaydns-server` and `vaydns-client`, and make them executable. On macOS, building and the released binaries from v0.3.0 on need macOS 13 or later.
+
+For a router with OpenWrt, `grep ARCH /etc/openwrt_release` shows which file it needs:
+
+| Architecture | File |
+|---|---|
+| `mipsel_…` | `linux-mipsle` (from v0.3.0 on) |
+| `mips_…` | `linux-mips` (from v0.3.0 on) |
+| `aarch64_…` | `linux-arm64` |
+| `arm_cortex-…` with `neon` or `vfp` in the name | `linux-armv7` |
+| `x86_64` | `linux-amd64` |
+
+There is no file for others, such as `mips64_…`. The client has about 10 MB, more than many routers have left in their flash. It can also run from `/tmp`, which is in memory and empty after a restart.
 
 ### 2. Generate keys
 

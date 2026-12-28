@@ -39,8 +39,15 @@ jobs:
             goarm: 7
           - goos: linux
             goarch: 386
+          - goos: linux
+            goarch: mips
+          - goos: linux
+            goarch: mipsle
           - goos: windows
             goarch: amd64
+            suffix: .exe
+          - goos: windows
+            goarch: arm64
             suffix: .exe
           - goos: darwin
             goarch: amd64
@@ -65,6 +72,7 @@ jobs:
           GOOS: ${{ matrix.goos }}
           GOARCH: ${{ matrix.goarch }}
           GOARM: ${{ matrix.goarm }}
+          GOMIPS: softfloat # most routers have no floating point unit
           # Outside the checkout: a new file there marks the next build as modified.
           DIST: ${{ runner.temp }}/dist
         run: |
