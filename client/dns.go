@@ -17,6 +17,7 @@ import (
 
 	"github.com/net2share/vaydns/dns"
 	"github.com/net2share/vaydns/internal/datagram"
+	"github.com/net2share/vaydns/internal/survive"
 	"github.com/net2share/vaydns/turbotunnel"
 )
 
@@ -217,6 +218,9 @@ type DNSPacketConn struct {
 	forgedStats *ForgedStats
 	// Transport error reporting for session health monitoring
 	transportErr chan error
+	// Only recvLoop uses these. A panic in it does not reset them.
+	readWarning, parseWarning rarely
+	oldServer                 bool // whether we know that the server is too old
 	// QueuePacketConn is the direct receiver of ReadFrom and WriteTo calls.
 	// recvLoop and sendLoop take the messages out of the receive and send
 	// queues and actually put them on the network.
@@ -267,7 +271,10 @@ func newDNSPacketConn(transport net.PacketConn, addr net.Addr, domain dns.Name, 
 		QueuePacketConn: turbotunnel.NewQueuePacketConn(clientID, 0, queueSize, overflowMode),
 	}
 	go func() {
-		err := c.recvLoop(transport, addr)
+		onPanic := func(v any) { logAnswerPanic(c.forgedStats.logger(), v) }
+		err := survive.Loop(transport, onPanic, func(transport survive.Reader) error {
+			return c.recvLoop(transport, addr)
+		})
 		select {
 		case <-c.QueuePacketConn.Closed():
 			return
@@ -437,11 +444,8 @@ func nextPacket(r *bytes.Reader) ([]byte, error) {
 // A resolver may answer from another address than addr, the one that queries are
 // sent to. The packets are queued as coming from addr anyway, because KCP drops
 // packets whose source address changes.
-func (c *DNSPacketConn) recvLoop(transport net.PacketConn, addr net.Addr) error {
+func (c *DNSPacketConn) recvLoop(transport survive.Reader, addr net.Addr) error {
 	log, path := c.forgedStats.logger(), c.forgedStats.pathStats()
-	oldServer := false // whether we know that the server is too old
-	var lastWarning time.Time
-	var lastParseWarning time.Time // for messages that do not parse
 	for {
 		var buf [4096]byte
 		n, _, err := datagram.ReadFrom(transport, buf[:])
@@ -450,9 +454,8 @@ func (c *DNSPacketConn) recvLoop(transport net.PacketConn, addr net.Addr) error 
 				return err
 			}
 			path.failed(err)
-			if time.Since(lastWarning) >= networkErrorWarnInterval {
+			if c.readWarning.ok() {
 				log.Warnf("ReadFrom: %v", err)
-				lastWarning = time.Now()
 			}
 			// Do not spin while the error lasts.
 			select {
@@ -471,9 +474,8 @@ func (c *DNSPacketConn) recvLoop(transport net.PacketConn, addr net.Addr) error 
 		// Got a response. Try to parse it as a DNS message.
 		resp, err := dns.MessageFromWireFormat(buf[:n])
 		if err != nil {
-			if time.Since(lastParseWarning) >= networkErrorWarnInterval {
+			if c.parseWarning.ok() {
 				log.Warnf("MessageFromWireFormat: %v", err)
-				lastParseWarning = time.Now()
 			} else {
 				log.Debugf("MessageFromWireFormat: %v", err)
 			}
@@ -490,8 +492,8 @@ func (c *DNSPacketConn) recvLoop(transport net.PacketConn, addr net.Addr) error 
 		} else {
 			path.unusable(dns.RcodeNoError)
 		}
-		if payload == nil && !oldServer && fromOldServer(&resp, c.rrType) {
-			oldServer = true
+		if payload == nil && !c.oldServer && fromOldServer(&resp, c.rrType) {
+			c.oldServer = true
 			log.Warnf("the server is too old for the record types a and aaaa; it must be v0.3.0 or later")
 		}
 

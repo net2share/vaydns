@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"maps"
 	"net"
+	"runtime/debug"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -378,7 +379,7 @@ func (q *stateQueue) next() (more bool) {
 			return
 		}
 		if v := recover(); v != nil {
-			logPanic(change.from.log, "OnState", v)
+			logPanic(change.from.log, "OnState", v, string(debug.Stack()))
 			more = true
 		} else { // runtime.Goexit ends this goroutine, as testing.T.FailNow does
 			go q.run()

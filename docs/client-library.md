@@ -276,7 +276,7 @@ Each message has the attribute `tunnel` with the tunnel domain. Use `Logger.With
 
 | Level | What |
 |---|---|
-| Error | nothing of the tunnel, only a panic in your `OnState` |
+| Error | only a panic: in your `OnState`, or a mistake in this library when it reads an answer, which is dropped then |
 | Warn | the tunnel does not work at the moment, or a setting is bad |
 | Info | a session begins, or something else that happens seldom |
 | Debug | single connections, errors that `Connect` or `Dial` return, and all settings |

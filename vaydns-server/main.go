@@ -83,6 +83,7 @@ import (
 	"github.com/net2share/vaydns/internal/datagram"
 	"github.com/net2share/vaydns/internal/process"
 	"github.com/net2share/vaydns/internal/smux"
+	"github.com/net2share/vaydns/internal/survive"
 	"github.com/net2share/vaydns/noise"
 	"github.com/net2share/vaydns/turbotunnel"
 	"github.com/xtaci/kcp-go/v5"
@@ -957,18 +958,13 @@ func (m *FallbackManager) forwardReplies(proxyConn net.PacketConn, clientAddr ne
 	}
 }
 
-// packetReader is what recvLoop needs of a net.PacketConn.
-type packetReader interface {
-	ReadFrom(p []byte) (n int, addr net.Addr, err error)
-}
-
 // recvLoop repeatedly calls dnsConn.ReadFrom, extracts the packets contained in
 // the incoming DNS queries, and puts them on ttConn's incoming queue. Whenever
 // a query calls for a response, constructs a partial response and passes it to
 // sendLoop over ch. Invalid DNS packets are passed to the FallbackManager.
 //
 // If wireConfig.ClientIDSize is 0, each client can have a ClientID of 4 or 2 bytes.
-func recvLoop(domain dns.Name, dnsConn packetReader, ttConn *turbotunnel.QueuePacketConn, answers *recentAnswers, paths *clientPaths, names *shortNames, ch chan<- *record, fallbackMgr *FallbackManager, stats *ServerStats, wireConfig turbotunnel.WireConfig) error {
+func recvLoop(domain dns.Name, dnsConn survive.Reader, ttConn *turbotunnel.QueuePacketConn, answers *recentAnswers, paths *clientPaths, names *shortNames, ch chan<- *record, fallbackMgr *FallbackManager, stats *ServerStats, wireConfig turbotunnel.WireConfig) error {
 	var pause time.Duration // after the next temporary error
 
 	for {
@@ -1636,7 +1632,9 @@ func run(privkey []byte, domain dns.Name, upstream string, dnsConn net.PacketCon
 		defer func() { tcp.Close(); <-tcpDone }()
 		go func() {
 			defer close(tcpDone)
-			recvLoop(domain, tcp, ttConn, answers, paths, names, ch, nil, stats, wireConfig)
+			survive.Loop(tcp, logPanic, func(tcp survive.Reader) error {
+				return recvLoop(domain, tcp, ttConn, answers, paths, names, ch, nil, stats, wireConfig)
+			})
 		}()
 	}
 
@@ -1647,7 +1645,9 @@ func run(privkey []byte, domain dns.Name, upstream string, dnsConn net.PacketCon
 		}
 	}()
 
-	return recvLoop(domain, dnsConn, ttConn, answers, paths, names, ch, fallbackMgr, stats, wireConfig)
+	return survive.Loop(dnsConn, logPanic, func(dnsConn survive.Reader) error {
+		return recvLoop(domain, dnsConn, ttConn, answers, paths, names, ch, fallbackMgr, stats, wireConfig)
+	})
 }
 
 var version = "dev"

@@ -7,6 +7,7 @@ import (
 	"os/exec"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -19,8 +20,19 @@ func TestMain(m *testing.M) {
 		main()
 		return
 	}
+	// A panic in the receiving loop has to end the test, not only a query.
+	original := logPanic
+	logPanic = func(v any) {
+		if !panicExpected.Load() {
+			panic(v)
+		}
+		original(v)
+	}
 	os.Exit(m.Run())
 }
+
+// panicExpected is for tests that cause panics.
+var panicExpected atomic.Bool
 
 func TestStart(t *testing.T) {
 	const started = "effective MTU" // logged after all checks

@@ -290,31 +290,41 @@ func (c *UDPPacketConn) recv(conn net.PacketConn, timeout time.Duration, answere
 			return err
 		}
 
-		resp, err := dns.MessageFromWireFormat(buf[:n])
-		if err != nil {
-			c.forgedStats.logger().Debugf("udp worker: MessageFromWireFormat: %v", err)
-			continue
+		if _, ok := c.usable(buf[:n]); ok {
+			// Queue the raw wire-format response for the upper layer (dns.go recvLoop).
+			answered.Store(true)
+			c.QueueIncoming(buf[:n], c.remoteAddr)
+			return nil
 		}
-
-		// Check RCODE. Non-NOERROR usually means a forged/injected response.
-		if resp.Flags&0x000f != dns.RcodeNoError {
-			rcode := resp.Flags & 0x000f
-			if c.ignoreErrors {
-				c.forgedStats.Record(rcode)
-				continue
-			}
-			// Pass it through — dns.go recvLoop will drop it as a safety net.
-			c.forgedStats.logger().Debugf("udp worker: passing through error response (rcode=%d)", rcode)
-		} else if isAnswer := c.isAnswer.Load(); c.ignoreErrors && isAnswer != nil && !(*isAnswer)(&resp) {
-			c.forgedStats.Record(dns.RcodeNoError)
-			continue
-		}
-
-		// Queue the raw wire-format response for the upper layer (dns.go recvLoop).
-		answered.Store(true)
-		c.QueueIncoming(buf[:n], c.remoteAddr)
-		return nil
 	}
+}
+
+// usable returns whether to pass a response on, and its ID.
+func (c *UDPPacketConn) usable(p []byte) (id uint16, ok bool) {
+	defer func() {
+		if v := recover(); v != nil { // see package survive
+			logAnswerPanic(c.forgedStats.logger(), v)
+			ok = false
+		}
+	}()
+	resp, err := dns.MessageFromWireFormat(p)
+	if err != nil {
+		c.forgedStats.logger().Debugf("udp worker: MessageFromWireFormat: %v", err)
+		return 0, false
+	}
+	// Check RCODE. Non-NOERROR usually means a forged/injected response.
+	if rcode := resp.Flags & 0x000f; rcode != dns.RcodeNoError {
+		if c.ignoreErrors {
+			c.forgedStats.Record(rcode)
+			return resp.ID, false
+		}
+		// Pass it through — dns.go recvLoop will drop it as a safety net.
+		c.forgedStats.logger().Debugf("udp worker: passing through error response (rcode=%d)", rcode)
+	} else if isAnswer := c.isAnswer.Load(); c.ignoreErrors && isAnswer != nil && !(*isAnswer)(&resp) {
+		c.forgedStats.Record(dns.RcodeNoError)
+		return resp.ID, false
+	}
+	return resp.ID, true
 }
 
 // reopeningConn is a UDP socket that is replaced when sending fails, at most once
