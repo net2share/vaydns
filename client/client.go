@@ -132,10 +132,12 @@ type Resolver struct {
 	// without waiting for the answer, and ReadFrom returns the next answer. The
 	// addresses mean nothing. See PacketConn for how to use our transports in it.
 	//
-	// ctx ends when the tunnel is closed, not when Open returns. The tunnel closes the
-	// connection, which must end a ReadFrom that waits. When it reconnects, it calls
-	// Open again. An error of ReadFrom or WriteTo ends the session, except for a
-	// timeout or a syscall.Errno such as ENETUNREACH: these can pass.
+	// ctx ends when the tunnel has closed the connection, or when the tunnel is closed,
+	// not when Open returns. Closing the connection must end a ReadFrom that waits. When
+	// the tunnel reconnects, it calls Open again. Reset does that as well, while the last
+	// connection stays open for a few more seconds. An error of ReadFrom or WriteTo ends
+	// the session, except for a timeout or a syscall.Errno such as ENETUNREACH: these can
+	// pass.
 	Open func(ctx context.Context) (net.PacketConn, error)
 
 	// UDP transport settings (only apply to ResolverTypeUDP).
@@ -440,6 +442,7 @@ type transport struct {
 	isAnswer      *answerFilter // for resolverConn, set by openDNS
 	resolverConn  net.PacketConn
 	dnsPacketConn *DNSPacketConn
+	cancel        context.CancelFunc // ends the context of resolverConn, or nil
 }
 
 // errClosed is the error of calls that Close has ended.
@@ -613,7 +616,10 @@ func lookup[A any](ctx context.Context, resolve func(network, address string) (*
 // openResolver makes a new connection to the resolver and stores it in tr. An
 // attempt to connect ends with ctx.
 func (t *Tunnel) openResolver(ctx context.Context, tr *transport) error {
-	r, stats, isAnswer := t.Resolver, &ForgedStats{log: t.logger(), path: new(pathStats)}, new(answerFilter)
+	r, stats, isAnswer := t.Resolver, tr.forgedStats, tr.isAnswer
+	if stats == nil {
+		stats, isAnswer = &ForgedStats{log: t.logger(), path: new(pathStats)}, new(answerFilter)
+	}
 	conn, addr, err := r.connect(ctx, connectOptions{
 		queueSize:    t.effectivePacketQueueSize(),
 		overflowMode: t.effectiveQueueOverflowMode(),
@@ -1062,6 +1068,10 @@ func (tr *transport) close() {
 	if tr.resolverConn != nil {
 		tr.resolverConn.Close()
 		tr.resolverConn = nil
+	}
+	if tr.cancel != nil {
+		tr.cancel()
+		tr.cancel = nil
 	}
 	tr.forgedStats = nil
 }

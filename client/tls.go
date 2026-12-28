@@ -101,8 +101,9 @@ type TLSPacketConn struct {
 	addr        string // of the resolver, for the log
 	connMu      sync.Mutex
 	conn        net.Conn
-	cancel      context.CancelFunc        // ends an attempt to connect, or the pause before it
+	cancel      context.CancelFunc        // ends an attempt to connect, or the pause before it, and all later ones
 	waiting     atomic.Pointer[time.Time] // when the first message after the last answer was sent
+	retired     atomic.Bool               // see retire
 	lastWarning time.Time                 // about the end of a connection
 	stats       *ForgedStats              // has the logger, and counts errors; may be nil
 }
@@ -163,6 +164,9 @@ func newTLSPacketConn(connecting context.Context, addr string, dialContext func(
 				delay = 0
 			}
 			c.clearConn(conn)
+			if ctx.Err() != nil { // also after retire
+				return
+			}
 
 			// Whenever the connection dies, redial a new one, but only
 			// when there is something to send. Many resolvers soon end a
@@ -269,7 +273,7 @@ func (c *TLSPacketConn) isSilent(limit, late time.Duration) bool {
 func (c *TLSPacketConn) logEnd(err error, silent, received bool) {
 	var message string
 	switch {
-	case c.isClosed():
+	case c.isClosed(), c.retired.Load(): // that may be the reason, or nobody needs it any more
 		return
 	case silent:
 		message = fmt.Sprintf("no answer from the resolver at %s for %v, connecting again", c.addr, time.Duration(answerTimeout.Load()))
@@ -304,6 +308,12 @@ func (c *TLSPacketConn) isClosed() bool {
 	default:
 		return false
 	}
+}
+
+// retire makes c read the answers that are still to come, but not connect again.
+func (c *TLSPacketConn) retire() {
+	c.retired.Store(true)
+	c.cancel()
 }
 
 func (c *TLSPacketConn) setConn(conn net.Conn) {

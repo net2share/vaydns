@@ -297,6 +297,18 @@ func noiseHandshake(conn *kcp.UDPSession, resolverConn net.PacketConn, pubkey []
 	return nil, err
 }
 
+// untilDone calls f, which uses conn, and closes conn when ctx is done. Then it returns the
+// cause, even if f was just in time: Reset can end an attempt in the moment in which it
+// succeeds, and conn is of no use any more.
+func untilDone(ctx context.Context, conn io.Closer, f func() error) error {
+	stop := context.AfterFunc(ctx, func() { conn.Close() })
+	err := f()
+	if !stop() {
+		return context.Cause(ctx)
+	}
+	return err
+}
+
 // createSession creates a session over tr. It gives up when ctx is done. started is called
 // when the handshake begins.
 func (t *Tunnel) createSession(ctx context.Context, tr *transport, mtu int, started func(*pathStats, *liveness)) (*session, error) {
@@ -310,9 +322,11 @@ func (t *Tunnel) createSession(ctx context.Context, tr *transport, mtu int, star
 		return nil, err
 	}
 	started(path, live)
-	stop := context.AfterFunc(ctx, func() { conn.Close() })
-	rw, err := noiseHandshake(conn, tr.resolverConn, t.TunnelServer.decodedPubKey(), t.HandshakeTimeout)
-	stop()
+	var rw io.ReadWriteCloser
+	err = untilDone(ctx, conn, func() (err error) {
+		rw, err = noiseHandshake(conn, tr.resolverConn, t.TunnelServer.decodedPubKey(), t.HandshakeTimeout)
+		return err
+	})
 	if err != nil {
 		err = newConnectError(path, live, err)
 		conn.Close()

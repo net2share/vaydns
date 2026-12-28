@@ -17,6 +17,7 @@ import (
 
 	"github.com/net2share/vaydns/dns"
 	"github.com/net2share/vaydns/internal/datagram"
+	"github.com/net2share/vaydns/internal/kcpcheck"
 	"github.com/net2share/vaydns/internal/survive"
 	"github.com/net2share/vaydns/turbotunnel"
 )
@@ -208,6 +209,8 @@ type DNSPacketConn struct {
 	// Sending on pollChan permits sendLoop to send an empty polling query.
 	// sendLoop also does its own polling according to a time schedule.
 	pollChan chan struct{}
+	// urgent has a packet that sendLoop sends before all others.
+	urgent chan []byte
 	// rateLimiter throttles outgoing DNS queries (nil = unlimited).
 	rateLimiter *RateLimiter
 	// maxQnameLen is the maximum total QNAME length in wire format (0 = 253 per RFC).
@@ -218,13 +221,35 @@ type DNSPacketConn struct {
 	forgedStats *ForgedStats
 	// Transport error reporting for session health monitoring
 	transportErr chan error
-	// Only recvLoop uses these. A panic in it does not reset them.
+	// Only recvLoop uses these, after Reset for two transports at the same time. A panic in it
+	// does not reset them.
 	readWarning, parseWarning rarely
-	oldServer                 bool // whether we know that the server is too old
+	oldServer                 atomic.Bool // whether we know that the server is too old
+	addr                      net.Addr    // of all packets in the queues, whatever the transport is
+	// current is what sendLoop sends with, and replaced is closed when it changes.
+	// The lock is also held while an error of current is reported.
+	currentLock sync.Mutex
+	current     *dnsTransport
+	replaced    chan struct{}
 	// QueuePacketConn is the direct receiver of ReadFrom and WriteTo calls.
 	// recvLoop and sendLoop take the messages out of the receive and send
 	// queues and actually put them on the network.
 	*turbotunnel.QueuePacketConn
+}
+
+// dnsTransport exchanges the DNS messages with the resolver at addr.
+type dnsTransport struct {
+	net.PacketConn
+	addr    net.Addr
+	answers atomic.Int64 // of the tunnel server, for Reset
+	known   *knownSession
+}
+
+// knownSession is whether an answer has shown that the server has the session with this
+// number. Another client can have the same ClientID, above all if that has only 2 bytes.
+type knownSession struct {
+	conv uint32
+	yes  atomic.Bool
 }
 
 // NewDNSPacketConn creates a new DNSPacketConn. transport, through its WriteTo
@@ -263,49 +288,82 @@ func newDNSPacketConn(transport net.PacketConn, addr net.Addr, domain dns.Name, 
 		domain:          domain,
 		rrType:          rrType,
 		pollChan:        make(chan struct{}, pollLimit),
+		urgent:          make(chan []byte, 1),
 		rateLimiter:     rateLimiter,
 		maxQnameLen:     maxQnameLen,
 		maxNumLabels:    maxNumLabels,
 		forgedStats:     forgedStats,
 		transportErr:    make(chan error, 2),
+		addr:            addr,
+		current:         &dnsTransport{PacketConn: transport, addr: addr, known: new(knownSession)},
+		replaced:        make(chan struct{}),
 		QueuePacketConn: turbotunnel.NewQueuePacketConn(clientID, 0, queueSize, overflowMode),
 	}
-	go func() {
-		onPanic := func(v any) { logAnswerPanic(c.forgedStats.logger(), v) }
-		err := survive.Loop(transport, onPanic, func(transport survive.Reader) error {
-			return c.recvLoop(transport, addr)
-		})
-		select {
-		case <-c.QueuePacketConn.Closed():
-			return
-		default:
-		}
-		if err != nil {
-			c.forgedStats.pathStats().failed(err)
-			c.forgedStats.logger().Errorf("recvLoop: %v", err)
-			select {
-			case c.transportErr <- fmt.Errorf("recvLoop: %w", err):
-			default:
-			}
-		}
-	}()
-	go func() {
-		err := c.sendLoop(transport, addr)
-		select {
-		case <-c.QueuePacketConn.Closed():
-			return
-		default:
-		}
-		if err != nil {
-			c.forgedStats.pathStats().failed(err)
-			c.forgedStats.logger().Errorf("sendLoop: %v", err)
-			select {
-			case c.transportErr <- fmt.Errorf("sendLoop: %w", err):
-			default:
-			}
-		}
-	}()
+	go c.receive(c.current)
+	go c.sendLoop()
 	return c
+}
+
+// receive calls recvLoop for tr.
+func (c *DNSPacketConn) receive(tr *dnsTransport) {
+	onPanic := func(v any) { logAnswerPanic(c.forgedStats.logger(), v) }
+	err := survive.Loop(tr, onPanic, func(transport survive.Reader) error { return c.recvLoop(transport, tr, c.addr) })
+	if err != nil {
+		c.failed(tr, "recvLoop", err)
+	}
+}
+
+// failed reports an error of tr, unless tr has been replaced or c is closed.
+func (c *DNSPacketConn) failed(tr *dnsTransport, what string, err error) {
+	c.currentLock.Lock()
+	report := tr == c.current
+	select {
+	case <-c.QueuePacketConn.Closed():
+		report = false
+	default:
+	}
+	if report {
+		select {
+		case c.transportErr <- fmt.Errorf("%s: %w", what, err):
+		default:
+		}
+	}
+	c.currentLock.Unlock()
+	if report {
+		c.forgedStats.pathStats().failed(err)
+		c.forgedStats.logger().Errorf("%s: %v", what, err)
+	}
+}
+
+// replace makes c send with transport, to addr, from now on. Answers that arrive with the
+// old transport still count until that is closed, but its errors do not. Answers over the new
+// one set known.
+func (c *DNSPacketConn) replace(transport net.PacketConn, addr net.Addr, known *knownSession) {
+	tr := &dnsTransport{PacketConn: transport, addr: addr, known: known}
+	c.currentLock.Lock()
+	c.current = tr
+	close(c.replaced)
+	c.replaced = make(chan struct{})
+	for len(c.transportErr) > 0 {
+		<-c.transportErr
+	}
+	c.currentLock.Unlock()
+	go c.receive(tr)
+}
+
+// sendFirst sends p before the packets in the queue, however full that is, and does not
+// wait. If there is such a packet already, p is dropped.
+func (c *DNSPacketConn) sendFirst(p []byte) {
+	select {
+	case c.urgent <- p:
+	default:
+	}
+}
+
+func (c *DNSPacketConn) currentTransport() (tr *dnsTransport, replaced <-chan struct{}) {
+	c.currentLock.Lock()
+	defer c.currentLock.Unlock()
+	return c.current, c.replaced
 }
 
 // TransportErrors returns a channel that receives errors from the
@@ -444,7 +502,9 @@ func nextPacket(r *bytes.Reader) ([]byte, error) {
 // A resolver may answer from another address than addr, the one that queries are
 // sent to. The packets are queued as coming from addr anyway, because KCP drops
 // packets whose source address changes.
-func (c *DNSPacketConn) recvLoop(transport survive.Reader, addr net.Addr) error {
+//
+// The answers count for tr. After Reset, there is another recvLoop for some seconds.
+func (c *DNSPacketConn) recvLoop(transport survive.Reader, tr *dnsTransport, addr net.Addr) error {
 	log, path := c.forgedStats.logger(), c.forgedStats.pathStats()
 	for {
 		var buf [4096]byte
@@ -489,11 +549,11 @@ func (c *DNSPacketConn) recvLoop(transport survive.Reader, addr net.Addr) error 
 		payload, err := tunnelPayload(&resp, c.domain, c.rrType)
 		if err == nil {
 			path.answer()
+			tr.answers.Add(1)
 		} else {
 			path.unusable(dns.RcodeNoError)
 		}
-		if payload == nil && !c.oldServer && fromOldServer(&resp, c.rrType) {
-			c.oldServer = true
+		if payload == nil && !c.oldServer.Load() && fromOldServer(&resp, c.rrType) && !c.oldServer.Swap(true) {
 			log.Warnf("the server is too old for the record types a and aaaa; it must be v0.3.0 or later")
 		}
 
@@ -512,6 +572,12 @@ func (c *DNSPacketConn) recvLoop(transport survive.Reader, addr net.Addr) error 
 				break
 			}
 			any = true
+			// The server has all segments before this one, so at least those of the handshake. If
+			// it has forgotten the session, it may begin a new one with the same number, and has
+			// nothing.
+			if kcpcheck.Valid(p) && binary.LittleEndian.Uint32(p) == tr.known.conv && binary.LittleEndian.Uint32(p[16:]) > 0 {
+				tr.known.yes.Store(true)
+			}
 			c.QueuePacketConn.QueueIncoming(p, addr)
 		}
 
@@ -711,11 +777,11 @@ func (c *DNSPacketConn) sendAs(id turbotunnel.ClientID, transport net.PacketConn
 // sendLoop takes packets that have been written using c.WriteTo, and sends them
 // on the network using send. It also does polling with empty packets when
 // requested by pollChan or after a timeout.
-func (c *DNSPacketConn) sendLoop(transport net.PacketConn, addr net.Addr) error {
+func (c *DNSPacketConn) sendLoop() {
 	pollDelay := initPollDelay
 	pollTimer := time.NewTimer(pollDelay)
 	defer pollTimer.Stop()
-	outgoing := c.QueuePacketConn.OutgoingQueue(addr)
+	outgoing := c.QueuePacketConn.OutgoingQueue(c.addr)
 	closed := c.QueuePacketConn.Closed()
 	log := c.forgedStats.logger()
 	var searchAgain chan struct{}
@@ -732,7 +798,8 @@ func (c *DNSPacketConn) sendLoop(transport net.PacketConn, addr net.Addr) error 
 		case <-searchAgain:
 			packets, id := c.search.again()
 			for _, p := range packets {
-				c.sendAs(id, transport, p, addr)
+				tr, _ := c.currentTransport()
+				c.sendAs(id, tr, p, tr.addr)
 			}
 			continue
 		default:
@@ -741,12 +808,23 @@ func (c *DNSPacketConn) sendLoop(transport net.PacketConn, addr net.Addr) error 
 		// consider a poll when outgoing is empty.
 		select {
 		case <-closed:
-			return nil
-		case p = <-outgoing:
+			return
+		case p = <-c.urgent:
 		default:
+		}
+		if p == nil {
 			select {
 			case <-closed:
-				return nil
+				return
+			case p = <-outgoing:
+			default:
+			}
+		}
+		if p == nil {
+			select {
+			case <-closed:
+				return
+			case p = <-c.urgent:
 			case p = <-outgoing:
 			case <-searchAgain:
 				c.search.wakeUp() // for the select above
@@ -788,7 +866,8 @@ func (c *DNSPacketConn) sendLoop(transport net.PacketConn, addr net.Addr) error 
 			id, other := c.search.next(p)
 			c.clientID = id
 			if other != "" {
-				c.sendAs(other, transport, p, addr)
+				tr, _ := c.currentTransport()
+				c.sendAs(other, tr, p, tr.addr)
 			}
 		}
 
@@ -798,13 +877,20 @@ func (c *DNSPacketConn) sendLoop(transport net.PacketConn, addr net.Addr) error 
 		c.rateLimiter.wait(closed)
 		select {
 		case <-closed:
-			return nil
+			return
 		default:
 		}
-		err := c.send(transport, p, addr)
+		tr, replaced := c.currentTransport()
+		err := c.send(tr, p, tr.addr)
 		if err != nil {
 			if !isNetworkError(err) {
-				return err
+				c.failed(tr, "sendLoop", err)
+				select { // the end, unless there is another transport
+				case <-closed:
+					return
+				case <-replaced:
+				}
+				continue
 			}
 			c.forgedStats.pathStats().failed(err)
 			if time.Since(lastWarning) >= networkErrorWarnInterval {

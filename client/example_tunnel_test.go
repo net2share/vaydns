@@ -195,6 +195,39 @@ func ExampleTunnel_logger() {
 	tunnel.Logger = slog.New(slog.DiscardHandler)
 }
 
+// A program on a computer that goes on when the network changes, or after a sleep.
+func ExampleTunnel_Reset() {
+	server, err := client.NewTunnelServer("t.example.com", publicKey)
+	if err != nil {
+		log.Fatal(err)
+	}
+	tunnel := &client.Tunnel{
+		Resolver:     client.Resolver{ResolverType: client.ResolverTypeDOH, ResolverAddr: "https://8.8.8.8/dns-query"},
+		TunnelServer: server,
+	}
+	defer tunnel.Close()
+	go watchNetwork(context.Background(), tunnel)
+	fmt.Println(tunnel.ListenAndServe("127.0.0.1:7000"))
+}
+
+// watchNetwork calls Reset when the addresses of the computer have changed, or when it was
+// asleep.
+func watchNetwork(ctx context.Context, tunnel *client.Tunnel) {
+	look := func() (addresses string, now time.Time) {
+		all, _ := net.InterfaceAddrs()
+		return fmt.Sprint(all), time.Now().Round(0) // the time of the day: the other clock can stop in a sleep
+	}
+	last, lastTime := look()
+	for ctx.Err() == nil {
+		time.Sleep(time.Second)
+		addresses, now := look()
+		if addresses != last || now.Sub(lastTime) > 5*time.Second {
+			tunnel.Reset()
+		}
+		last, lastTime = addresses, now
+	}
+}
+
 func ExampleResolver_fingerprints() {
 	r := client.Resolver{ResolverType: client.ResolverTypeDOH, ResolverAddr: "https://8.8.8.8/dns-query"}
 	r.Fingerprints = "3*Chrome,2*Firefox"
@@ -280,6 +313,15 @@ func (p *Phone) Port() int {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	return p.port
+}
+
+// NetworkChanged tells the tunnel that the phone has another network, or was asleep.
+func (p *Phone) NetworkChanged() {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.tunnel != nil {
+		p.tunnel.Reset()
+	}
 }
 
 // Stop ends the tunnel, if there is one.

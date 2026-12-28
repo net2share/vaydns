@@ -97,13 +97,14 @@ func TestRateLimiterBelowOne(t *testing.T) {
 func TestRateLimiterClosed(t *testing.T) {
 	addr := turbotunnel.DummyAddr{}
 	c := &DNSPacketConn{
+		addr:            addr,
 		rateLimiter:     NewRateLimiter(0.001),
 		QueuePacketConn: turbotunnel.NewQueuePacketConn(addr, 0, 8, ""),
 	}
 	c.rateLimiter.tokens = 0
 	c.WriteTo([]byte{0}, addr)
-	done := make(chan error, 1)
-	go func() { done <- c.sendLoop(nil, addr) }()
+	done := make(chan struct{})
+	go func() { c.sendLoop(); close(done) }()
 	for len(c.OutgoingQueue(addr)) > 0 {
 		time.Sleep(time.Millisecond)
 	}

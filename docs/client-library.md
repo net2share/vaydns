@@ -14,6 +14,7 @@ import "github.com/net2share/vaydns/client"
 | a local port that other programs connect to | [`Serve`](#serve-a-local-port), or its short form `ListenAndServe` |
 | to know whether a resolver, a key or a domain works | [`Connect`](#connect-try-a-resolver) |
 | to show the state of the tunnel, or to change the resolver after failures | [`OnState`](#states) |
+| connections that go on when the network changes, or after a sleep | [`Reset`](#a-changed-network) |
 | to protect or open the sockets yourself, as in a VPN app | [`DialerControl`, `DialContext` or `Open`](#vpn-apps-and-other-cores) |
 | an app for Android or iOS | [a small wrapper](#phone-apps-with-gomobile) |
 
@@ -92,7 +93,7 @@ func dialAgain(ctx context.Context, tunnel *client.Tunnel) (net.Conn, error) {
 
 Always close the connection. Unlike one over TCP, it has no `CloseWrite`, so one direction cannot be closed alone. Its addresses are only names: `RemoteAddr()` is the tunnel domain with port 0, and `LocalAddr()` the session and the number of the stream, as in the log.
 
-**When a session is lost**, for example because the network is gone, the tunnel notices it after 1.5 times `IdleTimeout`, so after 15 seconds by default. When the server was restarted, it says so, and the tunnel notices it after about 3 seconds (15 with servers up to v0.2.9). Connections that were opened before fail then. `Dial` helps in one point: if the server has been silent for 2.5 times `KeepAlive` (5 seconds), it waits for a sign of life, or for a new session, before it returns a connection. `Connect` does so, too.
+**When a session is lost**, for example because the network is gone, the tunnel notices it after 1.5 times `IdleTimeout`, so after 15 seconds by default. When the server was restarted, it says so, and the tunnel notices it after about 3 seconds (15 with servers up to v0.2.9). Connections that were opened before fail then. If your program learns that the network has changed, [`Reset`](#a-changed-network) saves that time and the connections. `Dial` helps in one point: if the server has been silent for 2.5 times `KeepAlive` (5 seconds), it waits for a sign of life, or for a new session, before it returns a connection. `Connect` does so, too.
 
 ## Serve: a local port
 
@@ -250,9 +251,42 @@ fmt.Println(tunnel.ListenAndServe("127.0.0.1:7000"))
 - `err` is nil when there is a session, and only then. Later versions may have more states, so count the errors, as here, and not everything that is not `StateConnected`.
 - With `Open`, the example gets the next resolver with the next attempt: `Open` is called for each. A program that calls `Connect` in a loop does not need `OnState` for that: it can count the errors of `Connect` instead.
 - The calls come one after another and in the right order, from a goroutine of their own. So the function may take long, and it may use the tunnel, also `Close`.
-- `Dial` and `Connect` connect only when they are called. So after `disconnected`, nothing happens until the next call. `Serve` and `ListenAndServe` try again by themselves.
+- `Dial` and `Connect` connect only when they are called. So after `disconnected`, nothing happens until the next call. Only after [`Reset`](#a-changed-network), the tunnel connects once by itself. `Serve` and `ListenAndServe` always try again.
 - When the last `Serve` returns, the session ends, and `OnState` gets the reason. After the end of a context, that is its cause.
 - `Close` is not reported. One call can still be running when it returns, and then no more follow.
+
+## A changed network
+
+When a phone goes from Wi-Fi to mobile data, a VPN goes on or off, or a computer wakes up, old connections often die without an error. Over TCP and DoT, nothing works for about 12 seconds then, and over DoH for about 5. `Tunnel.Reset` shortens that to about a second: it connects to the resolver again and keeps the session, so the streams go on.
+
+A phone tells its apps about a change: [When to call NetworkChanged](#when-to-call-networkchanged) has the details. A program on a computer can look at the addresses, and at the clock for a sleep:
+
+```go
+// watchNetwork calls Reset when the addresses of the computer have changed, or when it was
+// asleep.
+func watchNetwork(ctx context.Context, tunnel *client.Tunnel) {
+	look := func() (addresses string, now time.Time) {
+		all, _ := net.InterfaceAddrs()
+		return fmt.Sprint(all), time.Now().Round(0) // the time of the day: the other clock can stop in a sleep
+	}
+	last, lastTime := look()
+	for ctx.Err() == nil {
+		time.Sleep(time.Second)
+		addresses, now := look()
+		if addresses != last || now.Sub(lastTime) > 5*time.Second {
+			tunnel.Reset()
+		}
+		last, lastTime = addresses, now
+	}
+}
+```
+
+- A call too many does no harm up to a round trip of a second: downloads go on, several calls within a short time count as one, and if the calls do not stop, they take effect less and less often. So call `Reset` for every change rather than find out what exactly has happened, but not in a loop without a reason: over a very slow DoH path (a round trip of 2 seconds), no connection would have the time to work.
+- Call it when the new network is there. A call when the old address goes is harmless, but there has to be another one then. If a call comes up to half a second too early, the tunnel tries again after about 3 seconds. An earlier one does not help, so call it again when the new network is there.
+- If the server does not know the session any more, for example after a long sleep, the open streams are lost, and there is a new session after about 2.5 seconds.
+- Without a session, for example after an outage, `Reset` ends the pause before the next attempt, or lets one that hangs begin again.
+- If a DoH resolver has asked for a pause, `Reset` does not shorten that. Only another resolver helps.
+- `Reset` cannot replace the connections of a `RoundTripper` of your own. Let its `RoundTrip` use an `atomic.Pointer[http.Transport]`, and store a new `http.Transport` there before you call `Reset`.
 
 ## Logging
 
@@ -470,9 +504,9 @@ resolver := client.Resolver{
 
 - `WriteTo` gets a DNS query. It should send it to a resolver and return without waiting for the answer. `ReadFrom` returns the next answer, in any order. Neither address means anything, so ignore the one of `WriteTo`. The tunnel does not use deadlines. This also means that a plain socket is not enough: wrap one from `net.ListenPacket` so that `WriteTo` sends to your resolver, and one from `net.DialUDP` so that it calls `Write`.
 - Lost messages are sent again. Pass on all answers: the tunnel ignores those with an error, and those that are not from its server, and waits for the right one.
-- `Open` is called for every attempt to connect. Return a new connection each time, because the tunnel closes the old one. `Close` must end a `ReadFrom` that waits.
+- `Open` is called for every attempt to connect, and after `Reset`. Return a new connection each time, because the tunnel closes the old one: after `Reset` at least 3 seconds later, because answers may still arrive with it. `Close` must end a `ReadFrom` that waits.
 - An error of `ReadFrom` or `WriteTo` ends the session, and the tunnel then opens a new one, as after any other loss. An error that can pass only costs the message: a timeout, or a `syscall.Errno` such as `ENETUNREACH`. A core that has other errors for this should not return them.
-- `ctx` ends when the tunnel is closed. `Open` must return then: a call of `Serve` or `ListenAndServe` that ends waits for it. Unlike that of `DialContext`, it does not end when `Open` returns, so you can keep it to open a replacement later.
+- `ctx` ends when the tunnel has closed the connection, or when the tunnel is closed. `Open` must return then: a call of `Serve` or `ListenAndServe` that ends waits for it. Unlike that of `DialContext`, it does not end when `Open` returns, so you can keep it to open a replacement later.
 
 ### PacketConn: several resolvers
 
@@ -672,6 +706,15 @@ func (p *Phone) Port() int {
 	return p.port
 }
 
+// NetworkChanged tells the tunnel that the phone has another network, or was asleep.
+func (p *Phone) NetworkChanged() {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.tunnel != nil {
+		p.tunnel.Reset()
+	}
+}
+
 // Stop ends the tunnel, if there is one.
 func (p *Phone) Stop() {
 	p.mu.Lock()
@@ -693,6 +736,16 @@ func (l logLines) Write(p []byte) (int, error) {
 	return len(p), nil
 }
 ```
+
+### When to call NetworkChanged
+
+An app has to say when the network has changed, or connections stay dead for a while (see [A changed network](#a-changed-network)). It should call `NetworkChanged` for every report of the system:
+
+- **Android:** in `onAvailable` of a `ConnectivityManager.NetworkCallback`. An ordinary app registers it with `registerDefaultNetworkCallback`. For a VPN app, the default network can be its own VPN, which does not change. It uses `registerBestMatchingNetworkCallback` (Android 12) with a `NetworkRequest` that has `NET_CAPABILITY_INTERNET`: that leaves out VPNs. On older versions, `requestNetwork` with the same request does it, with the permission `CHANGE_NETWORK_STATE`.
+- **Android after a sleep:** the network can be the same as before, so `onAvailable` is not called, but the old connections may be dead. Register a receiver for `PowerManager.ACTION_DEVICE_IDLE_MODE_CHANGED`, and call `NetworkChanged` when `isDeviceIdleMode` is false.
+- **iOS:** in `pathUpdateHandler` of an `NWPathMonitor` when `status` is `.satisfied`, and in `wake()` of a packet tunnel provider.
+
+### Sockets outside of the VPN
 
 After `Stop`, `Protect` and `Log` can still get a few calls, `Protect` up to about a hundred over UDP. So do not release what they need in the same moment. `State` gets at most one.
 

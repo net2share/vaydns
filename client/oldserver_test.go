@@ -48,7 +48,7 @@ func TestOldServer(t *testing.T) {
 		var out bytes.Buffer
 		old := log.StandardLogger().Out
 		log.SetOutput(&out)
-		(&DNSPacketConn{rrType: test.rrType, QueuePacketConn: queue}).recvLoop(&responses{list: [][]byte{msg, msg}}, nil)
+		(&DNSPacketConn{rrType: test.rrType, QueuePacketConn: queue}).recvLoop(&responses{list: [][]byte{msg, msg}}, &dnsTransport{known: new(knownSession)}, nil)
 		log.SetOutput(old)
 		// Over UDP, the client must not take them for forged ones before that.
 		resp, err := dns.MessageFromWireFormat(msg)

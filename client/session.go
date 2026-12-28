@@ -22,19 +22,6 @@ type session struct {
 	began  time.Time
 }
 
-// wait waits until the session or ctx has ended, and returns the reason.
-func (s *session) wait(ctx context.Context, log logger) error {
-	select {
-	case <-ctx.Done():
-		return context.Cause(ctx)
-	case <-s.CloseChan():
-		return s.live.reason()
-	case err := <-s.broken:
-		log.Warnf("session %08x transport error: %v", s.conn.GetConv(), err)
-		return fmt.Errorf("the connection to the resolver has failed: %w", err)
-	}
-}
-
 func (s *session) close() {
 	s.Session.Close()
 	s.conn.Close()

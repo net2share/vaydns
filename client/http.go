@@ -387,6 +387,10 @@ type HTTPPacketConn struct {
 	running      sync.WaitGroup
 
 	cancelDials context.CancelFunc // ends attempts to connect, or nil
+	retired     atomic.Bool        // see retire
+
+	requests    context.Context // of all requests; ends with Close after retire
+	endRequests context.CancelFunc
 
 	stats *ForgedStats // has the logger, and counts errors; may be nil
 
@@ -470,6 +474,7 @@ func newHTTPPacketConn(rts []http.RoundTripper, limit *dohLimit, numConns, perCo
 		patience:        time.Duration(answerTimeout.Load()),
 		QueuePacketConn: turbotunnel.NewQueuePacketConn(turbotunnel.DummyAddr{}, 0, queueSize, overflowMode),
 	}
+	c.requests, c.endRequests = context.WithCancel(context.Background())
 	for i := 0; i < numConns; i++ {
 		c.conns = append(c.conns, &dohConn{client: &http.Client{
 			Transport:     rts[i%len(rts)],
@@ -487,12 +492,16 @@ func newHTTPPacketConn(rts []http.RoundTripper, limit *dohLimit, numConns, perCo
 // requests that are under way have ended.
 func (c *HTTPPacketConn) Close() error {
 	err := c.QueuePacketConn.Close()
+	if c.retired.Load() { // on a dead connection, the last requests would take a minute to fail
+		c.endRequests()
+	}
 	if c.cancelDials != nil {
 		c.cancelDials()
 	}
 	if c.newTransport != nil {
 		go func() {
 			c.running.Wait()
+			c.endRequests()
 			// A connection counts as idle only a moment after the end of
 			// a request that got no answer.
 			for _, wait := range []time.Duration{0, time.Second, c.oldConnTime} {
@@ -509,12 +518,16 @@ func (c *HTTPPacketConn) Close() error {
 // pause is like dohLimit.pause.
 func (c *HTTPPacketConn) pause() (left time.Duration, asked bool) { return c.limit.pause() }
 
+// retire makes c wait for the answers that are still to come, also to an attempt of probe, but
+// send nothing any more.
+func (c *HTTPPacketConn) retire() { c.retired.Store(true) }
+
 // send sends a message in an HTTP request on conn, and queues the body HTTP
 // response to be returned from a future call to ReadFrom. It returns the major
 // version of HTTP, or 0 without a response.
 func (c *HTTPPacketConn) send(conn *dohConn, p []byte) (int, error) {
 	log := c.stats.logger()
-	req, err := http.NewRequest("POST", c.urlString, bytes.NewReader(p))
+	req, err := http.NewRequestWithContext(c.requests, "POST", c.urlString, bytes.NewReader(p))
 	if err != nil {
 		return 0, hideURL(err)
 	}
@@ -838,9 +851,10 @@ func (c *HTTPPacketConn) exchange(conn *dohConn, opens bool, p []byte) {
 	c.connsLock.Lock()
 	if err != nil {
 		// When a request ends that got no answer on an old connection, the log has
-		// already said that the client has opened another one.
+		// already said that the client has opened another one. After retire, nobody needs
+		// the connections any more.
 		var timeout net.Error
-		known := errors.As(err, &timeout) && timeout.Timeout() && !slices.Contains(c.conns, conn)
+		known := errors.As(err, &timeout) && timeout.Timeout() && !slices.Contains(c.conns, conn) || c.retired.Load()
 		c.connsLock.Unlock()
 		now, last := time.Now().UnixNano(), c.lastError.Load()
 		select {
@@ -902,6 +916,9 @@ func (c *HTTPPacketConn) sendLoop() {
 			case <-closed:
 				return
 			default:
+			}
+			if c.retired.Load() {
+				break // drop it
 			}
 			// Stop sending while we are rate-limiting ourselves (as a
 			// result of a Retry-After response header, for example).
