@@ -35,7 +35,8 @@ type ConnectError struct {
 	// Acknowledged is whether the server has confirmed the first message of the handshake,
 	// although its answer has not arrived. Then PubKey is most likely not the key of the
 	// server, unless many packets are lost. If it is false in spite of Answers,
-	// ClientIDSize or DnsttCompat do not fit the server, or packets are lost.
+	// ClientIDSize or DnsttCompat do not fit the server, or packets are lost. The default
+	// of ClientIDSize fits servers with 4 and with 2 bytes.
 	Acknowledged bool
 
 	// The number of DNS answers with an error. SERVFAIL often means that the resolver gets
@@ -82,7 +83,7 @@ func (e *ConnectError) text() string {
 	case e.Acknowledged:
 		reason = "the server has received the handshake, but its answer has not arrived; the public key is wrong, or too many packets are lost"
 	case e.Answers > 0:
-		reason = fmt.Sprintf("the server answers (%d times), but not to the handshake; the client ID size or dnstt compatibility is wrong, or too many packets are lost", e.Answers)
+		reason = fmt.Sprintf("the server answers (%d times), but not to the handshake; it uses another client ID size or dnstt compatibility, or too many packets are lost", e.Answers)
 	case errors.Is(e.Err, errPaused): // it says for how long
 		return e.Err.Error()
 	case e.HTTPErrors > 0:

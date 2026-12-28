@@ -13,7 +13,8 @@ func TestDefaultClientIDSize(t *testing.T) {
 		wireConfig turbotunnel.WireConfig
 		hint       string
 	}{
-		{TunnelServer{}, turbotunnel.WireConfig{ClientIDSize: 4}, "client ID size 4 "},
+		{TunnelServer{}, turbotunnel.WireConfig{ClientIDSize: 4}, "client ID size 4 (or 2, as before v0.3.0; the client tries both)"},
+		{TunnelServer{ClientIDSize: 4}, turbotunnel.WireConfig{ClientIDSize: 4}, "client ID size 4 (the default is 4,"},
 		{TunnelServer{ClientIDSize: 2}, turbotunnel.WireConfig{ClientIDSize: 2}, "client ID size 2 "},
 		{TunnelServer{ClientIDSize: 2, DnsttCompat: true}, turbotunnel.WireConfig{ClientIDSize: 8, Compat: true}, "dnstt"},
 	} {

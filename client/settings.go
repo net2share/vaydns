@@ -27,8 +27,10 @@ const (
 	// bytes, for every length of the tunnel domain.
 	DefaultMaxQnameLen = 105
 
-	// DefaultClientIDSize is the default of TunnelServer.ClientIDSize. Before v0.3.0,
-	// it was 2.
+	// DefaultClientIDSize is the size that the client tries first if
+	// TunnelServer.ClientIDSize is not set. A server that does not understand it answers
+	// without data. Then the client uses 2 bytes, the default before v0.3.0. After two
+	// connections in a row with 2 bytes, the tunnel begins with them.
 	DefaultClientIDSize = turbotunnel.DefaultClientIDSize
 )
 
@@ -241,12 +243,16 @@ func (t *Tunnel) logSettings(logf func(format string, args ...any)) {
 	if ts.DnsttCompat || recordType == "" {
 		recordType = "txt"
 	}
+	idSize := "auto"
+	if !ts.findsIDSize() {
+		idSize = fmt.Sprint(ts.wireConfig().ClientIDSize)
+	}
 	rps := ts.RPS
 	if !(rps > 0) { // also NaN
 		rps = 0
 	}
-	line := fmt.Sprintf("settings: RecordType=%s DnsttCompat=%t ClientIDSize=%d MaxQnameLen=%d MaxNumLabels=%d RPS=%g",
-		recordType, ts.DnsttCompat, ts.wireConfig().ClientIDSize, ts.effectiveMaxQnameLen(), max(ts.MaxNumLabels, 0), rps)
+	line := fmt.Sprintf("settings: RecordType=%s DnsttCompat=%t ClientIDSize=%s MaxQnameLen=%d MaxNumLabels=%d RPS=%g",
+		recordType, ts.DnsttCompat, idSize, ts.effectiveMaxQnameLen(), max(ts.MaxNumLabels, 0), rps)
 	line += fmt.Sprintf(" IdleTimeout=%v KeepAlive=%v OpenStreamTimeout=%v MaxStreams=%d ReconnectMinDelay=%v ReconnectMaxDelay=%v SessionCheckInterval=%v HandshakeTimeout=%v",
 		t.effectiveIdleTimeout(), t.effectiveKeepAlive(), t.OpenStreamTimeout, max(t.MaxStreams, 0), t.ReconnectMinDelay, t.effectiveReconnectMaxDelay(), t.SessionCheckInterval, t.HandshakeTimeout)
 	line += fmt.Sprintf(" PacketQueueSize=%d KCPWindowSize=%d QueueOverflowMode=%s",

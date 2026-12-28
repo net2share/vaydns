@@ -133,7 +133,7 @@ func TestIDSizeOfFitsBoth(t *testing.T) {
 func TestRecvLoopIDSizes(t *testing.T) {
 	packet := firstPacket(7)
 	poll := func(id string) []byte { return []byte(id + "\x01\x02\x03\x04") }
-	hook := recordLog(t, log.WarnLevel)
+	hook := recordLog(t, log.InfoLevel)
 	for _, test := range []struct {
 		idSize   int // -clientid-size, or 8 for -dnstt-compat
 		payload  []byte
@@ -157,6 +157,7 @@ func TestRecvLoopIDSizes(t *testing.T) {
 	} {
 		hook.Reset()
 		idSizeWarning.reset()
+		otherDefaultInfo.reset()
 		server, client := udpPair(t)
 		ttConn := turbotunnel.NewQueuePacketConn(turbotunnel.DummyAddr{}, 0, 8, "")
 		ch := make(chan *record, 8)
@@ -259,7 +260,8 @@ func TestBothIDSizes(t *testing.T) {
 	}
 }
 
-// The log says why clients with another size cannot connect.
+// The log says why clients with another size cannot connect. That is only information if they
+// can find the right one by themselves.
 func TestIDSizeWarning(t *testing.T) {
 	hook := recordLog(t, log.DebugLevel)
 	packet := firstPacket(7)
@@ -275,10 +277,44 @@ func TestIDSizeWarning(t *testing.T) {
 		payload []byte
 		text    string
 	}{
+		{4, dataPayload("ab", packet), "a client uses client IDs of 2 bytes, but the server accepts only 4 (see -clientid-size); clients since v0.3.0 find"},
+		{2, dataPayload("abcd", packet), "a client uses client IDs of 4 bytes, but the server accepts only 2 (see -clientid-size); clients since v0.3.0 find"},
+	} {
+		expectOne(t, hook, &otherDefaultInfo, test.text, func() { check(test.idSize, test.payload) })
+		for _, entry := range hook.AllEntries() {
+			if entry.Level < log.InfoLevel {
+				t.Errorf("a warning about something normal: %s", entry.Message)
+			}
+		}
+		// Not again as soon as a warning.
+		hook.Reset()
+		otherDefaultInfo.reset()
+		check(test.idSize, test.payload)
+		otherDefaultInfo.mu.Lock()
+		otherDefaultInfo.last = otherDefaultInfo.last.Add(-2 * warnInterval)
+		otherDefaultInfo.mu.Unlock()
+		check(test.idSize, test.payload)
+		if entries := hook.AllEntries(); len(entries) != 2 || entries[1].Level != log.DebugLevel {
+			t.Errorf("logged again after %v: %v", 2*warnInterval, entries)
+		}
+		// It does not hold back the warnings.
+		hook.Reset()
+		idSizeWarning.reset()
+		check(test.idSize, dataPayload("abcdefgh\xe3xyz", packet))
+		if entries := hook.AllEntries(); len(entries) != 1 || entries[0].Level != log.WarnLevel {
+			t.Errorf("no warning after that: %v", entries)
+		}
+		hook.Reset()
+	}
+	for _, test := range []struct {
+		idSize  int
+		payload []byte
+		text    string
+	}{
 		{0, dataPayload("abc", packet), "client IDs of 3 bytes cannot connect: the server accepts 4 or 2 bytes"},
 		{0, dataPayload("abcdefgh", packet), "client IDs of 8 bytes cannot connect: the server accepts 4 or 2 bytes"},
-		{4, dataPayload("ab", packet), "client IDs of 2 bytes cannot connect: the server accepts 4 bytes"},
-		{2, dataPayload("abcd", packet), "client IDs of 4 bytes cannot connect: the server accepts 2 bytes"},
+		{4, dataPayload("abc", packet), "client IDs of 3 bytes cannot connect: the server accepts 4 bytes"},
+		{3, dataPayload("abcd", packet), "client IDs of 4 bytes cannot connect: the server accepts 3 bytes"},
 		{0, dataPayload("abcdefgh\xe3xyz", packet), "a dnstt client cannot connect: the server needs -dnstt-compat"},
 	} {
 		expectOne(t, hook, &idSizeWarning, test.text, func() { check(test.idSize, test.payload) })
