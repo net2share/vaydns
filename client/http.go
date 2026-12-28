@@ -639,9 +639,10 @@ func (c *HTTPPacketConn) exchange(conn *dohConn, opens bool, p []byte) {
 	if proto > 0 {
 		conn.last = time.Now()
 	}
-	// A resolver may reset a single request; then the connection still works.
+	// A resolver may reset a single request; then the connection still works. The last
+	// answer may have the same time as the start of this request, which it has made room for.
 	var reset http2.StreamError
-	conn.broken = proto == 0 && !errors.As(err, &reset) && conn.last.Before(start)
+	conn.broken = proto == 0 && !errors.As(err, &reset) && !conn.last.After(start)
 	switch {
 	case proto >= 2:
 		conn.answered = time.Now()

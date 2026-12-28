@@ -539,6 +539,39 @@ func TestDoHDeadConnection(t *testing.T) {
 	}
 }
 
+// dyingConn stands for a connection that answers one request and then nothing.
+type dyingConn struct{ requests int }
+
+func (c *dyingConn) RoundTrip(req *http.Request) (*http.Response, error) {
+	if c.requests++; c.requests > 1 {
+		<-req.Context().Done()
+		return nil, req.Context().Err()
+	}
+	w := httptest.NewRecorder()
+	answer(w)
+	return w.Result(), nil
+}
+
+// It is replaced even if the request that gets no answer has begun at the time of the last
+// answer. That is common with the coarse clock of Windows.
+func TestDoHDeadConnectionAfterAnswer(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) { // the clock stands still until all goroutines wait
+		conn := newHTTPPacketConn([]http.RoundTripper{new(dyingConn)}, &dohLimit{urlString: "http://192.0.2.1/"}, 1, 1, 10, turbotunnel.QueueOverflowDrop)
+		timeout, replaced := conn.conns[0].client.Timeout, false
+		conn.newTransport = func() http.RoundTripper { replaced = true; return new(dyingConn) }
+		for range 3 { // the second one gets no answer
+			conn.WriteTo([]byte("query"), turbotunnel.DummyAddr{})
+		}
+		time.Sleep(timeout + time.Second)
+		synctest.Wait()
+		if !replaced {
+			t.Error("the dead connection is used again")
+		}
+		conn.Close()
+		time.Sleep(2 * timeout) // until all goroutines have ended
+	})
+}
+
 // A connection stays when the resolver resets or ignores a single request, but goes on
 // with others.
 func TestDoHSingleRequestFails(t *testing.T) {

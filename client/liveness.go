@@ -62,7 +62,9 @@ type liveness struct {
 }
 
 func newLiveness() *liveness {
-	return &liveness{start: time.Now(), setInterval: func(int) {}}
+	// A moment ago, because the clock of Windows can stand still for 16 ms, and now must
+	// not return 0, which has another meaning for wait and lost.
+	return &liveness{start: time.Now().Add(-1), setInterval: func(int) {}}
 }
 
 func (l *liveness) now() int64 { return int64(time.Since(l.start)) }
