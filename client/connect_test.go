@@ -371,8 +371,8 @@ func TestLogger(t *testing.T) {
 		defer cancel()
 		tunnel.Serve(ctx, mustListen(t))
 		tunnel.Close()
-		if n := len(hook.AllEntries()); n > 0 {
-			t.Errorf("%d messages in logrus: %v", n, hook.LastEntry().Message)
+		if n := logLines(hook, hostOf(addr)); n > 0 { // others may be from an earlier test
+			t.Errorf("%d messages in logrus: %v", n, hook.AllEntries())
 		}
 		lines := strings.Split(strings.TrimSpace(messages()), "\n")
 		if len(lines) < 5 {
@@ -471,13 +471,16 @@ func TestLogger(t *testing.T) {
 	})
 	tunnel.Close()
 	mustEndWith(t, done, net.ErrClosed)
-	if len(hook.AllEntries()) != 0 {
-		t.Errorf("messages in logrus: %v", hook.LastEntry())
+	if logLines(hook, hostOf(refusing.URL)) != 0 {
+		t.Errorf("messages in logrus: %v", hook.AllEntries())
 	}
 	if strings.Contains(messages(), password) {
 		t.Errorf("a secret in %s", messages())
 	}
 }
+
+// hostOf returns the host and port of a URL. Each test has its own ones.
+func hostOf(url string) string { return url[strings.LastIndex(url, "/")+1:] }
 
 // The error says what the most frequent answers mean.
 func TestConnectErrorText(t *testing.T) {

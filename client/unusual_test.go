@@ -76,7 +76,7 @@ func TestUnusualAnswers(t *testing.T) {
 			c := &DNSPacketConn{domain: domain, rrType: rrType, search: search, forgedStats: &ForgedStats{log: logger}, pollChan: make(chan struct{}, 1),
 				QueuePacketConn: turbotunnel.NewQueuePacketConn(turbotunnel.DummyAddr{}, 0, 8, "")}
 			defer c.Close()
-			if err := c.recvLoop(answers, turbotunnel.DummyAddr{}); err != net.ErrClosed {
+			if err := c.recvLoop(answers, &dnsTransport{known: new(knownSession)}, turbotunnel.DummyAddr{}); err != net.ErrClosed {
 				t.Errorf("record type %d: %v", rrType, err)
 			}
 			for answers.n = 500; answers.n > 0; { // these come before, for UDP

@@ -31,6 +31,7 @@ type redialingConn struct {
 	dialing     bool
 	dialed      time.Time // when dial was called last
 	lastWarning time.Time // about an error
+	retired     bool      // see retire
 }
 
 // newRedialingConn returns a redialingConn that begins with conn. The values of ctx are
@@ -95,7 +96,7 @@ func (c *redialingConn) done(conn net.PacketConn, read bool, err error) {
 		c.waiting = time.Time{}
 	}
 	silent := !c.waiting.IsZero() && now.Sub(c.waiting) >= lateAnswerTime
-	if (c.failed || silent) && !c.dialing && now.Sub(c.dialed) >= time.Second {
+	if (c.failed || silent) && !c.dialing && !c.retired && now.Sub(c.dialed) >= time.Second {
 		c.dialing, c.dialed = true, now
 		go c.redial()
 	}
@@ -139,6 +140,13 @@ func (c *redialingConn) warn(err error) {
 	if !early {
 		c.stats.logger().Warnf("shared UDP connection: %v; connecting again", err)
 	}
+}
+
+// retire makes c read the answers that are still to come, but not connect again.
+func (c *redialingConn) retire() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.retired = true
 }
 
 func (c *redialingConn) Close() error {

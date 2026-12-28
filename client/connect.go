@@ -37,10 +37,13 @@ func (t *Tunnel) Check() error {
 // resolver and HandshakeTimeout, or with Close.
 //
 // Unlike Dial, Connect does not care about the pause after a failure, so a program that calls
-// it again and again has to wait in between. If the server has been silent for a suspicious
-// time, Connect waits for a sign of life or for a new session, as Dial does. Servers before
-// v0.2.7 are often silent for some seconds, so that can take up to 2.5 seconds although all is
-// well. After Close, Connect returns an error that matches net.ErrClosed.
+// it again and again has to wait in between. Only a call just when a session is ending that
+// began less than ReconnectMinDelay ago returns an error at once, and the next one connects.
+//
+// If the server has been silent for a suspicious time, Connect waits for a sign of life or for
+// a new session, as Dial does. Servers before v0.2.7 are often silent for some seconds, so that
+// can take up to 2.5 seconds although all is well. After Close, Connect returns an error that
+// matches net.ErrClosed.
 func (t *Tunnel) Connect(ctx context.Context) error {
 	l, err := t.linkFor(ctx, useSession)
 	if err != nil {
@@ -425,9 +428,12 @@ type link struct {
 	forwarders map[*forwarder]bool
 	running    bool          // whether run is
 	wake       chan struct{} // tells run that something has changed during a pause
+	resets     chan struct{} // tells run that Reset was called during the session
 	tr         transport     // the current one; only run changes it
 	attempt    *attempt      // that somebody waits for, or that is under way
 	session    *session      // the current one, or nil
+	abort      func()        // ends what connect is doing, so that it begins again, or nil
+	aborts     aborts        // for Reset without a session
 	ready      chan struct{} // closed when there is a session
 	waiting    int           // connections of Serve that wait for a session
 
@@ -532,6 +538,7 @@ func newLink(settings *Tunnel) *link {
 		source:         stateSource{onState: settings.OnState, log: settings.logger()},
 		forwarders:     make(map[*forwarder]bool),
 		wake:           make(chan struct{}, 1),
+		resets:         make(chan struct{}, 1),
 		ready:          make(chan struct{}),
 		transportDelay: settings.ReconnectMinDelay,
 		sessionDelay:   settings.ReconnectMinDelay,
@@ -703,7 +710,8 @@ func (l *link) run() {
 			return
 		}
 		if s := l.connect(a); s != nil {
-			l.lost(s, s.wait(l.ctx, l.settings.logger()))
+			after, reason := l.stay(s)
+			l.lost(s, after, reason)
 		}
 	}
 }
@@ -719,6 +727,11 @@ func (l *link) next() *attempt {
 			if began := l.lastAttempt.Load(); began != nil {
 				l.failedAt, l.delay = *began, minDelay
 			}
+		}
+		if l.aborts.pending { // for Reset, which limits how often that happens
+			minDelay := l.settings.ReconnectMinDelay
+			l.aborts.pending, l.tries = false, 0 // the old connection may be dead
+			l.delay, l.transportDelay, l.sessionDelay = 0, minDelay, minDelay
 		}
 		if l.ctx.Err() != nil || l.serving == 0 && l.attempt == nil {
 			tr := l.tr
@@ -752,6 +765,9 @@ func (l *link) connect(a *attempt) *session {
 	began := time.Now()
 	l.lastAttempt.Store(&began)
 	s, what, delay, err := l.tryConnect(a)
+	for err != nil && l.aborted() { // the network is another one
+		s, what, delay, err = l.tryConnect(a)
+	}
 	if l.ctx.Err() != nil {
 		if s != nil {
 			s.close()
@@ -800,7 +816,15 @@ func (l *link) finish(a *attempt, s *session, err error, delay time.Duration) {
 	l.attempt = nil
 	l.failed, l.failedAt, l.delay = err, time.Now(), delay
 	if s != nil {
-		l.session = s
+		select {
+		case <-l.resets: // it was for the last session
+		default:
+		}
+		if l.aborts.pending || l.aborts.later { // too late for the attempt, or too early
+			l.resets <- struct{}{}
+		}
+		l.session, l.abort = s, nil
+		l.aborts.connected()
 		close(l.ready)
 	}
 	a.session, a.err = s, err
@@ -812,22 +836,34 @@ func (l *link) finish(a *attempt, s *session, err error, delay time.Duration) {
 func (l *link) tryConnect(a *attempt) (s *session, what string, delay time.Duration, failure *ConnectError) {
 	t := l.settings
 	minDelay, maxDelay := t.ReconnectMinDelay, t.effectiveReconnectMaxDelay()
+	connecting, abort := context.WithCancel(l.ctx)
+	defer abort()
+	l.setAbort(abort)
 	// A transport may be dead without any error, so build a new one after two failed
 	// attempts. One attempt is not enough for a slow DoH resolver: the connection to it is
 	// opened during the first. But Open may choose another resolver each time.
 	if l.tries%2 == 0 || t.Resolver.Open != nil {
 		l.setTransport(transport{})
 		var tr transport
-		if err := t.resetTransport(l.ctx, &tr); err != nil {
+		ctx, cancel := context.WithCancel(l.ctx) // for Resolver.Open: until tr is closed
+		stop := context.AfterFunc(connecting, cancel)
+		err := t.resetTransport(ctx, &tr)
+		if !stop() && err == nil {
+			tr.close()
+			err = context.Cause(connecting)
+		}
+		if err != nil {
+			cancel()
 			delay = l.transportDelay
 			l.transportDelay = min(2*delay, maxDelay)
 			return nil, "transport rebuild", delay, resolverFailed(err)
 		}
+		tr.cancel = cancel
 		l.transportDelay = minDelay
 		l.setTransport(tr)
 	}
 	l.tries++
-	s, err := t.createSession(l.ctx, &l.tr, l.mtu, func(path *pathStats, live *liveness) {
+	s, err := t.createSession(connecting, &l.tr, l.mtu, func(path *pathStats, live *liveness) {
 		l.mu.Lock()
 		defer l.mu.Unlock()
 		a.path, a.live = path, live
@@ -853,8 +889,8 @@ func (l *link) setTransport(tr transport) {
 	old.close()
 }
 
-// lost is for the end of a session.
-func (l *link) lost(s *session, reason error) {
+// lost is for the end of a session, for which stay has returned after and reason.
+func (l *link) lost(s *session, after afterReset, reason error) {
 	log := l.settings.logger()
 	ended := l.ctx.Err() != nil
 	l.mu.Lock()
@@ -874,8 +910,12 @@ func (l *link) lost(s *session, reason error) {
 	s.close()
 	// Not after setTransport: the Close of a transport of the program can take long.
 	l.states.add(&l.source, StateDisconnected, reason)
-	l.setTransport(transport{})
 	l.tries = 0
+	if after == serverAnswers {
+		l.tries = 1 // the new connection to the resolver works
+	} else {
+		l.setTransport(transport{})
+	}
 
 	l.mu.Lock()
 	defer l.mu.Unlock()
@@ -885,7 +925,13 @@ func (l *link) lost(s *session, reason error) {
 	// If every session breaks at once, do not reconnect without a pause.
 	reason = &ConnectError{Err: reason, reason: "the last session was too short to try again at once"}
 	l.failed, l.failedAt, l.delay = reason, s.began, l.settings.ReconnectMinDelay
-	if a := l.attempt; a != nil && time.Now().Before(l.nextAttempt(true)) {
+	if after != noReset && !ended {
+		l.delay = min(l.delay, resetInterval) // since the beginning, so it is over in most cases
+		if l.attempt == nil {                 // Dial would only connect when it is called
+			l.attempt = newAttempt()
+		}
+	}
+	if a := l.attempt; a != nil && !l.aborts.pending && time.Now().Before(l.nextAttempt(true)) {
 		l.attempt = nil
 		a.err = reason
 		close(a.done)

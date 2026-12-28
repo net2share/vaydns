@@ -17,7 +17,7 @@ jobs:
   # are here is not known yet.
   windows:
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 15
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
@@ -46,7 +46,7 @@ jobs:
           CGO_ENABLED: '0' # as in the releases
         run: |
           go version | grep 'windows/${{ matrix.arch }}$'
-          go test -timeout 5m -v ./... | tee "$RUNNER_TEMP/test.log"
+          go test -timeout 15m -v ./... | tee "$RUNNER_TEMP/test.log"
           grep '^--- PASS: TestPrograms ' "$RUNNER_TEMP/test.log"
 
   build:

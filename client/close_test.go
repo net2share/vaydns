@@ -334,7 +334,7 @@ func TestCloseDuringStep(t *testing.T) {
 			mustWait(t, test.waiting)
 			closeOften(test.tunnel)
 			mustEndWith(t, done, net.ErrClosed)
-			if tr := test.tunnel.transport; tr != (transport{}) || test.tunnel.kcpConn != nil || test.tunnel.noiseChannel != nil {
+			if tr := test.tunnel.transport; tr.resolverConn != nil || tr.dnsPacketConn != nil || test.tunnel.kcpConn != nil || test.tunnel.noiseChannel != nil {
 				t.Errorf("not closed: %+v", tr)
 			}
 		})

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -59,7 +60,13 @@ type liveness struct {
 
 	reached atomic.Bool                   // whether any packet of the conversation has arrived
 	next    atomic.Pointer[chan struct{}] // see nextPacket
-	ended   atomic.Pointer[error]         // see reason
+	grace   atomic.Int64                  // see giveTime; since start
+
+	ended atomic.Pointer[error] // see reason
+
+	sentLock sync.Mutex
+	sent     []byte // the last data that KCP has sent, see again
+	sentAt   time.Time
 
 	sess     atomic.Pointer[smux.Session] // nil during the handshake
 	lost     atomic.Int64                 // when a server said that it does not have the session, or 0; since start
@@ -110,6 +117,10 @@ func (l *liveness) nextPacket() <-chan struct{} {
 	}
 }
 
+// giveTime makes sure that the session does not end for lack of data within d from now on,
+// but not again and again.
+func (l *liveness) giveTime(d time.Duration) { l.grace.Store(l.now() + int64(d)) }
+
 // received is called for every packet of the conversation.
 func (l *liveness) received() {
 	if !l.reached.Load() {
@@ -144,6 +155,9 @@ func (l *liveness) left(maxSilence, late time.Duration) (time.Duration, string) 
 	silent := time.Duration(now - max(wait, l.data.Load()))
 	stalled := time.Duration(now - wait)
 	left := min(maxSilence-silent, maxStall*maxSilence-stalled)
+	if silent < 2*maxSilence { // after that, the server has given up as well
+		left = max(left, time.Duration(l.grace.Load()-now))
+	}
 	switch {
 	case left > 0:
 		return left, ""
@@ -235,6 +249,43 @@ func (c livePacketConn) ReadFrom(p []byte) (int, net.Addr, error) {
 		}
 	}
 	return n, addr, err
+}
+
+// WriteTo is called by KCP, and remembers the data for again.
+func (c livePacketConn) WriteTo(p []byte, addr net.Addr) (int, error) {
+	if dataLength(p, c.conv.Load()) >= 0 {
+		c.sentLock.Lock()
+		c.sent, c.sentAt = append(c.sent[:0], p...), time.Now()
+		c.sentLock.Unlock()
+	}
+	return c.PacketConn.WriteTo(p, addr)
+}
+
+// again returns a packet with the data that KCP has sent last. The server has to answer it
+// at once, even if it has the data already, and the acknowledgement makes KCP send
+// everything again that got lost before. Without it, that takes up to a few seconds, because
+// KCP waits longer after each attempt.
+func (l *liveness) again() []byte {
+	l.sentLock.Lock()
+	defer l.sentLock.Unlock()
+	passed := uint32(time.Since(l.sentAt).Milliseconds())
+	var again []byte
+	for p := l.sent; len(p) >= kcp.IKCP_OVERHEAD; {
+		n := kcp.IKCP_OVERHEAD + int(binary.LittleEndian.Uint32(p[20:]))
+		if n > len(p) {
+			break
+		}
+		// Not the acknowledgements: with their old times, the server would take the path
+		// for a slow one. For the same reason, the data gets the time of now.
+		if p[4] == kcp.IKCP_CMD_PUSH {
+			begin := len(again)
+			again = append(again, p[:n]...)
+			ts := again[begin+8:]
+			binary.LittleEndian.PutUint32(ts, binary.LittleEndian.Uint32(ts)+passed)
+		}
+		p = p[n:]
+	}
+	return again
 }
 
 var errLost = errors.New("the server does not have it any more")
