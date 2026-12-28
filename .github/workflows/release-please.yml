@@ -23,6 +23,18 @@ jobs:
         with:
           token: ${{ secrets.GITHUB_TOKEN }}
 
+  # Nothing is published before these tests have passed. If one fails by chance, use
+  # "Re-run failed jobs". Otherwise fix it on main and release the next version: this one
+  # stays a draft.
+  test:
+    needs: release-please
+    if: ${{ needs.release-please.outputs.release_created }}
+    permissions:
+      contents: read
+    uses: ./.github/workflows/test.yml
+    with:
+      ref: ${{ needs.release-please.outputs.tag_name }}
+
   build:
     needs: release-please
     if: ${{ needs.release-please.outputs.release_created }}
@@ -93,7 +105,7 @@ jobs:
           path: ${{ runner.temp }}/dist/*
 
   upload-assets:
-    needs: [release-please, build]
+    needs: [release-please, test, build]
     if: ${{ needs.release-please.outputs.release_created }}
     runs-on: ubuntu-latest
     steps:
