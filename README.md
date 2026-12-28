@@ -29,6 +29,8 @@ Userspace DNS tunnel with support for DoH, DoT, and plaintext DNS over UDP or TC
 
 VayDNS is an application-layer tunnel that runs in userspace. It connects a local TCP port to a remote TCP port by way of a DNS resolver. It does not provide a TUN/TAP interface or a built-in proxy — pair it with a SOCKS or HTTP proxy on the server side.
 
+A connection through the tunnel can only be closed as a whole. If a program closes its sending direction and still waits for the answer, as `nc -N` does, the answer is lost. Browsers and SSH do not work that way.
+
 ## Quick start
 
 ### 1. Build
@@ -51,8 +53,9 @@ For a router with OpenWrt, `grep ARCH /etc/openwrt_release` shows which file it 
 | `aarch64_…` | `linux-arm64` |
 | `arm_cortex-…` with `neon` or `vfp` in the name | `linux-armv7` |
 | `x86_64` | `linux-amd64` |
+| `i386_pentium4` | `linux-386` |
 
-There is no file for others, such as `mips64_…`. The client has about 10 MB, more than many routers have left in their flash. It can also run from `/tmp`, which is in memory and empty after a restart.
+There is no file for others, such as `mips64_…` or `i386_pentium-mmx`. The client has about 10 MB, more than many routers have left in their flash. It can also run from `/tmp`, which is in memory and empty after a restart.
 
 ### 2. Generate keys
 
@@ -203,7 +206,7 @@ If another program on the machine uses TCP port 53, add `-tcp none`, and leave `
 | `-keepalive D`       | Keepalive ping interval (must match client, must be < idle-timeout) | `2s`      |
 | `-fallback ADDR`     | UDP endpoint to forward non-DNS packets to (e.g. `127.0.0.1:8888`), for at most 4096 senders at a time: when one more comes, the one that has been silent the longest is dropped | —          |
 | `-dnstt-compat`      | Use original dnstt wire format (8-byte ClientID, padding prefixes). Also sets `-idle-timeout` to 2m and `-keepalive` to 10s unless explicitly overridden. | `false`    |
-| `-clientid-size N`   | Accept only clients with this ClientID size in bytes (ignored when `-dnstt-compat` is set). For a server with many clients, see [Client IDs](#client-ids) | `4` and `2` |
+| `-clientid-size N`   | Accept only clients with this ClientID size in bytes. Normally, leave it out. With many users, set `4`, see [Client IDs](#client-ids). Ignored when `-dnstt-compat` is set. | `4` and `2` |
 | `-record-type TYPE`  | DNS record type for downstream data: `txt`, `null`, `cname`, `a`, `aaaa`, `mx`, `ns`, `srv`, `caa`. Must match the client. Ignored (forced to `txt`) when `-dnstt-compat` is set. | `txt`      |
 | `-queue-size N`      | Packet queue size for transport and DNS layers, at least 32       | `512`      |
 | `-kcp-window-size N` | KCP send/receive window size in packets (0 = queue-size/2)        | `0`        |
@@ -323,7 +326,7 @@ These reduce upstream throughput but improve compatibility. The minimum effectiv
 | ------------------ | ---------------------------------------------------------- | --------------- |
 | `-rps N`           | Rate limit outgoing DNS queries per second (0 = unlimited). Uses a token bucket with 1-second burst allowance. Useful for resolvers that block clients above a limit. Below 5, even small requests can take many seconds or fail. | `0`             |
 | `-dnstt-compat`    | Use original dnstt wire format (8-byte ClientID, padding prefixes). Sets `-max-qname-len` to 253, `-idle-timeout` to 2m and `-keepalive` to 10s unless explicitly overridden. Forces `-record-type` to `txt` with a warning if another type is set. | `false`         |
-| `-clientid-size N` | ClientID size in bytes. `0` means 4, or 2 if the server does not understand 4, as before v0.3.0 (see [Client IDs](#client-ids)). Ignored when `-dnstt-compat` is set. | `0`             |
+| `-clientid-size N` | ClientID size in bytes. Normally, leave it out: `0` means 4, or 2 if the server does not understand 4, as before v0.3.0 (see [Client IDs](#client-ids)). Ignored when `-dnstt-compat` is set. | `0`             |
 | `-record-type TYPE` | DNS record type for downstream data: `txt`, `null`, `cname`, `a`, `aaaa`, `mx`, `ns`, `srv`, `caa`. Must match the server. | `txt`           |
 | `-utls SPEC`       | TLS fingerprint distribution (see below)                   | weighted random |
 | `-log-level LEVEL` | Log level: debug, info, warning, error                     | `info`          |
@@ -561,6 +564,14 @@ VayDNS supports multiple DNS record types for downstream data encoding. Both cli
 
 Each client draws a random ClientID when it connects. The default size is 4 bytes since v0.3.0 and was 2 before.
 
+**What to set:**
+
+- **Clients:** nothing. They find out by themselves whether the server uses 4 or 2 bytes.
+- **Servers:** nothing. They accept clients with 4 and with 2 bytes at the same time.
+- **Servers with many users:** `-clientid-size 4`, once most clients are updated. Clients before v0.3.0 can then connect only if they set `-clientid-size 4` too.
+
+If a client cannot connect because of the size, the log of the server says so.
+
 #### Server
 
 Without `-clientid-size`, a server accepts clients of both sizes at the same time, so clients can be updated later. With the flag, it accepts only that size. When a client uses another one, the log of the server says so. After an update of an older server, clients that are already running can keep 2 bytes until they are restarted, or until the server is set to 4.
@@ -575,7 +586,7 @@ With 2 bytes, clients can get the same ID. Then the newer client works, and the 
 
 Clients draw a new ID each time they connect, so over time it happens more often: with 36 clients that connect 10 times a day each, about once in five days, and with 100 clients more than once a day.
 
-If you have many clients, set `-clientid-size 4` on the server. Newer clients find this by themselves. Those before v0.3.0 can no longer connect then, until they are updated or set `-clientid-size 4` too, which they support since v0.1.2. The log of the server gives this advice when it notices that two clients have the same ID, but it does not notice all of them. A single message is no reason to follow it, because everybody who can use the server can also cause one on purpose.
+That is why a server with many users should have `-clientid-size 4`. Newer clients find this by themselves. Those before v0.3.0 can no longer connect then, until they are updated or set `-clientid-size 4` too, which they support since v0.1.2. The log of the server gives this advice when it notices that two clients have the same ID, but it does not notice all of them. A single message is no reason to follow it, because everybody who can use the server can also cause one on purpose.
 
 #### Client
 
