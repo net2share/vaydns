@@ -377,6 +377,11 @@ func newRelay(t *testing.T, server string, change func([]byte) []byte) (addr str
 
 // newRouter is like newRelay, but server chooses the server for each query.
 func newRouter(t *testing.T, server func() string, change func([]byte) []byte) (addr string) {
+	return newRelayBothWays(t, server, unchanged, change)
+}
+
+// newRelayBothWays is like newRouter, but also changes the queries.
+func newRelayBothWays(t *testing.T, server func() string, changeQuery, change func([]byte) []byte) (addr string) {
 	relay, err := net.ListenPacket("udp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -395,7 +400,7 @@ func newRouter(t *testing.T, server func() string, change func([]byte) []byte) (
 					return
 				}
 				defer conn.Close()
-				conn.Write(query[:n])
+				conn.Write(changeQuery(query[:n]))
 				conn.SetReadDeadline(time.Now().Add(5 * time.Second))
 				answer := make([]byte, 4096)
 				if n, err := conn.Read(answer); err == nil {

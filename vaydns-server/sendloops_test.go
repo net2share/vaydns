@@ -57,7 +57,7 @@ func TestSendLoops(t *testing.T) {
 	ch := make(chan *record, 100)
 	done := make(chan error, 1)
 	go func() {
-		done <- sendLoops(conn, paths, ttConn, newSessionTable(time.Minute), ch, computeMaxEncodedPayload(maxUDPPayload, dns.EncodeRDataTXT), testDomain)
+		done <- sendLoops(conn, paths, ttConn, newSessionTable(time.Minute), ch, newPayloadSizes(testDomain), testDomain)
 	}()
 
 	// These clients have different sendLoops. The last one has that of queries
@@ -243,7 +243,7 @@ func TestSendLoopsRoundTrip(t *testing.T) {
 		defer close(ch)
 		recvLoop(testDomain, server, ttConn, newRecentAnswers(), paths, newShortNames(), ch, nil, &ServerStats{}, turbotunnel.WireConfig{ClientIDSize: 2})
 	}()
-	go sendLoops(server, paths, ttConn, newSessionTable(time.Minute), ch, 1000, testDomain)
+	go sendLoops(server, paths, ttConn, newSessionTable(time.Minute), ch, newPayloadSizes(testDomain), testDomain)
 	ttConn.WriteTo(kcpSegment(7, kcp.IKCP_CMD_PUSH, 0, 0, 10), id)
 	for una := range uint32(2) {
 		packet := kcpSegment(7, kcp.IKCP_CMD_PUSH, una, una, 10)
@@ -281,7 +281,7 @@ func TestEndWaitAfterData(t *testing.T) {
 		ch := make(chan *record, 2)
 		ch <- &record{Resp: resp, Addr: &net.UDPAddr{}, Size: maxUDPPayload, ClientID: id, Answer: &answer{}}
 		ch <- &record{EndWait: time.Now().Add(time.Hour)}
-		go sendLoop(conn, newClientPaths(nil), ttConn, newSessionTable(time.Minute), ch, 1000, testDomain)
+		go sendLoop(conn, newClientPaths(nil), ttConn, newSessionTable(time.Minute), ch, newPayloadSizes(testDomain), testDomain)
 		select {
 		case sent := <-conn.ch:
 			if sent.payload != "\x00\x04data" {
@@ -323,7 +323,7 @@ func TestSendLoopsClosed(t *testing.T) {
 		resp, _ := responseFor(&query, testDomain)
 		ch <- &record{Resp: resp, Addr: &net.UDPAddr{}, Answer: ans, Size: maxUDPPayload}
 		timeout := time.AfterFunc(20*time.Second, func() { close(ch) })
-		if err := sendLoops(conn, newClientPaths(nil), nil, newSessionTable(time.Minute), ch, 100, testDomain); !errors.Is(err, net.ErrClosed) {
+		if err := sendLoops(conn, newClientPaths(nil), nil, newSessionTable(time.Minute), ch, newPayloadSizes(testDomain), testDomain); !errors.Is(err, net.ErrClosed) {
 			t.Errorf("after the connection was closed: %v", err)
 		}
 		timeout.Stop()

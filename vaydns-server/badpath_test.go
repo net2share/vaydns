@@ -8,7 +8,25 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/net2share/vaydns/client"
 )
+
+// startTunnel connects a client to its server.
+func startTunnel(t *testing.T, tunnel *client.Tunnel) {
+	t.Helper()
+	for _, open := range []func() error{
+		tunnel.InitiateResolverConnection,
+		func() error { return tunnel.InitiateDNSPacketConn(tunnel.TunnelServer.Addr) },
+		func() error { return tunnel.InitiateKCPConn(0) },
+		tunnel.InitiateNoiseChannel,
+		tunnel.InitiateSmuxSession,
+	} {
+		if err := open(); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
 
 // Over a path with a long delay that loses packets, all data must arrive unchanged,
 // and a large transfer must not hold up small requests.
@@ -28,17 +46,7 @@ func TestBadPath(t *testing.T) {
 			tunnel := newClient(t, relayAddr, pubkey)
 			tunnel.Resolver.UDPSharedSocket = shared
 			defer tunnel.Close()
-			for _, open := range []func() error{
-				tunnel.InitiateResolverConnection,
-				func() error { return tunnel.InitiateDNSPacketConn(tunnel.TunnelServer.Addr) },
-				func() error { return tunnel.InitiateKCPConn(0) },
-				tunnel.InitiateNoiseChannel,
-				tunnel.InitiateSmuxSession,
-			} {
-				if err := open(); err != nil {
-					t.Fatal(err)
-				}
-			}
+			startTunnel(t, tunnel)
 
 			// request sends n bytes over a stream of its own and gets them back.
 			var received atomic.Int64 // by all requests

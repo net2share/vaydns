@@ -85,8 +85,8 @@ func TestRecvLoopTellsSessionsApart(t *testing.T) {
 	}
 }
 
-// During a handover, every other response starts with the repeated packets. It
-// still holds no more than fits, and nothing else is lost.
+// During a handover, every other response starts with the repeated packets, the latest
+// ones that fit. It still holds no more than fits, and nothing else is lost.
 func TestSendLoopRepeats(t *testing.T) {
 	const id = turbotunnel.ClientID("ab")
 	server, client := udpPair(t)
@@ -94,10 +94,13 @@ func TestSendLoopRepeats(t *testing.T) {
 	defer ttConn.Close()
 	sessions := newSessionTable(time.Minute)
 	repeated := bytes.Repeat([]byte{'r'}, 90)
-	sessions.handovers[id] = &handover{packets: [][]byte{repeated, repeated}, until: time.Now().Add(time.Minute)}
+	sizes := newPayloadSizes(testDomain)
+	// The oldest one would fit beside a shorter name.
+	tooLarge := make([]byte, sizes[maxNameLen]-2*(2+len(repeated)))
+	sessions.handovers[id] = &handover{packets: [][]byte{tooLarge, repeated, repeated}, until: time.Now().Add(time.Minute)}
 	ch := make(chan *record, 8)
 	defer close(ch)
-	go sendLoop(server, newClientPaths(nil), ttConn, sessions, ch, computeMaxEncodedPayload(maxUDPPayload, dns.EncodeRDataTXT), testDomain)
+	go sendLoop(server, newClientPaths(nil), ttConn, sessions, ch, sizes, testDomain)
 
 	// ask returns the packets of one response, and how long it took.
 	ask := func() (packets []string, took time.Duration) {

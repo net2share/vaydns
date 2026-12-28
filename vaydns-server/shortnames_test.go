@@ -434,7 +434,7 @@ func TestShortNamesResponses(t *testing.T) {
 		defer close(ch)
 		recvLoop(testDomain, server, ttConn, newRecentAnswers(), newClientPaths(nil), names, ch, nil, &stats, turbotunnel.WireConfig{ClientIDSize: 2})
 	}()
-	go sendLoops(server, newClientPaths(nil), ttConn, newSessionTable(time.Minute), ch, 1000, testDomain)
+	go sendLoops(server, newClientPaths(nil), ttConn, newSessionTable(time.Minute), ch, newPayloadSizes(testDomain), testDomain)
 	ttConn.WriteTo([]byte("data"), turbotunnel.ClientID("\x00\x00"))
 	for i, test := range []struct {
 		name           string
