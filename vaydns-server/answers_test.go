@@ -13,7 +13,13 @@ import (
 func TestRecentAnswers(t *testing.T) {
 	answers := newRecentAnswers()
 	start := time.Now()
+	if answers.has([]byte("a")) {
+		t.Error("a question has been asked before the first query")
+	}
 	first, repeated := answers.get([]byte("a"), start)
+	if !answers.has([]byte("a")) || answers.has([]byte("b")) {
+		t.Error("not only the question that has been asked is known")
+	}
 	if repeated {
 		t.Error("the first query counts as repeated")
 	}

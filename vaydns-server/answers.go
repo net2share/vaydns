@@ -67,6 +67,13 @@ func (r *recentAnswers) get(question []byte, now time.Time) (*answer, bool) {
 	return a, false
 }
 
+// has returns whether get has been called for a question recently.
+func (r *recentAnswers) has(question []byte) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.answers[string(question)] != nil
+}
+
 func (r *recentAnswers) removeOldest() {
 	delete(r.answers, r.queue[0].question)
 	r.queue[0] = nil

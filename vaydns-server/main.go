@@ -1033,16 +1033,17 @@ func recvLoop(domain dns.Name, dnsConn survive.Reader, ttConn *turbotunnel.Queue
 			now := time.Now()
 			var isLate bool
 			if size < maxUDPPayload {
-				isLate, isSmall, canUseTCP = paths.small(clientID, addr, now)
+				isLate, isSmall, canUseTCP = paths.small(clientID, addr, answers.has(question), now)
 			} else if !overTCP {
 				paths.full(clientID, now)
 			}
-			if isLate && !canUseTCP && !nameBased(recordType) {
+			if isLate && !nameBased(recordType) {
 				// The client may not wait for the answer any more, and
 				// would lose the packets in it. Those in the query are
 				// old, and an old ACK would tell KCP that the round
 				// trip is long. If we refuse the query, the resolver
-				// also returns to full-size responses sooner.
+				// also returns to full-size responses sooner, and does
+				// not repeat the query again and again.
 				size, payload = 0, nil
 				canUseTCP = paths.try(clientID, addr, now)
 			} else if ans, repeated = answers.get(question, now); repeated {

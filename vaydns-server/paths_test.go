@@ -23,7 +23,7 @@ func TestClientPaths(t *testing.T) {
 	always := true
 	small := func(id turbotunnel.ClientID, seconds float64, late, tcp bool) {
 		t.Helper()
-		if l, s, c := paths.small(id, addr, at(seconds)); l != late || s != always || c != tcp {
+		if l, s, c := paths.small(id, addr, false, at(seconds)); l != late || s != always || c != tcp {
 			t.Errorf("client %s after %v s: late %v, always small %v, can use TCP %v", id, seconds, l, s, c)
 		}
 	}
@@ -139,6 +139,49 @@ func TestClientPaths(t *testing.T) {
 	paths.toldToUseTCP(id, at(1303))
 	small(id, 1303, false, false)
 
+	// Even if TCP works, repeated queries for smaller responses are late, and new questions as
+	// long as they are only a few.
+	paths.clients.Delete(id)
+	paths.full(id, at(1400))
+	overTCP(1400, 0)
+	count := func(n int, isFull, repeated bool) (late int) {
+		for range n {
+			if isFull {
+				paths.full(id, at(1400))
+			} else if isLate, _, canUseTCP := paths.small(id, addr, repeated, at(1400)); isLate {
+				late++
+			} else if !canUseTCP {
+				t.Error("TCP does not work any more")
+			}
+		}
+		return late
+	}
+	for range 100 { // like BIND 9.20 with a loss of 20 %
+		count(8, true, false)
+		if late := count(1, false, true) + count(1, false, false); late != 2 {
+			t.Fatalf("%d of a repeated and a new question are late", late)
+		}
+	}
+	if late := count(100, false, true) + count(1, false, false); late != 101 {
+		t.Errorf("%d of 100 repeated questions and a new one are late", late)
+	}
+	if late := count(100, false, false); late == 0 || late > 10 { // like BIND 9.16 after a loss
+		t.Errorf("%d of 100 new questions in a row are late", late)
+	}
+	if late := count(1, false, true); late != 1 {
+		t.Error("a repeated question is not late after many new ones")
+	}
+	for range 100 { // like two resolvers in turn
+		count(1, true, false)
+		if late := count(1, false, false); late != 0 {
+			t.Fatal("a new question is late although each second one is for a smaller response")
+		}
+	}
+	count(50, true, false)
+	if late := count(1, false, false); late != 1 {
+		t.Error("a single new question is not late after many for full-size responses")
+	}
+
 	// If nobody uses TCP, there is only one try a minute for all clients.
 	tcp.networks.DeleteAll()
 	id2 := turbotunnel.ClientID("ef")
@@ -169,19 +212,22 @@ func TestSmallerRepeatedQueries(t *testing.T) {
 		full       bool // whether the client had a query for a full-size response
 		tcp        bool // whether TCP works
 		delay      time.Duration
-		flags      uint16 // of the response to the smaller query
+		small      float64 // the part of the new questions before that were for smaller ones
+		flags      uint16  // of the response to the smaller query
 	}{
-		{"no TCP", dns.RRTypeTXT, true, false, 0, dns.RcodeFormatError},
-		{"always small", dns.RRTypeTXT, false, false, 0, 0},
-		{"one name", dns.RRTypeCNAME, true, false, 0, 0},
-		{"one name", dns.RRTypeNS, true, false, 0, 0},
-		{"one name", dns.RRTypeMX, true, false, 0, 0},
-		{"one name", dns.RRTypeSRV, true, false, 0, 0},
-		{"no TCP", dns.RRTypeAAAA, true, false, 0, dns.RcodeFormatError},
-		{"try TCP", dns.RRTypeTXT, true, true, 0, truncated},
-		{"fast TCP", dns.RRTypeTXT, true, true, 10 * time.Millisecond, 0},
-		{"slow TCP", dns.RRTypeTXT, true, true, time.Second, dns.RcodeFormatError},
-		{"slow TCP, always small", dns.RRTypeTXT, false, true, time.Second, 0},
+		{"no TCP", dns.RRTypeTXT, true, false, 0, 0, dns.RcodeFormatError},
+		{"no TCP, often small", dns.RRTypeTXT, true, false, 0, 1, dns.RcodeFormatError},
+		{"always small", dns.RRTypeTXT, false, false, 0, 0, 0},
+		{"one name", dns.RRTypeCNAME, true, false, 0, 0, 0},
+		{"one name", dns.RRTypeNS, true, false, 0, 0, 0},
+		{"one name", dns.RRTypeMX, true, false, 0, 0, 0},
+		{"one name", dns.RRTypeSRV, true, false, 0, 0, 0},
+		{"no TCP", dns.RRTypeAAAA, true, false, 0, 0, dns.RcodeFormatError},
+		{"try TCP", dns.RRTypeTXT, true, true, 0, 0, truncated},
+		{"fast TCP", dns.RRTypeTXT, true, true, 10 * time.Millisecond, 0, dns.RcodeFormatError},
+		{"fast TCP, often small", dns.RRTypeTXT, true, true, 10 * time.Millisecond, 1, 0},
+		{"slow TCP", dns.RRTypeTXT, true, true, time.Second, 0, dns.RcodeFormatError},
+		{"slow TCP, always small", dns.RRTypeTXT, false, true, time.Second, 0, 0},
 	} {
 		for _, dataSize := range []int{0, 60, 700} {
 			if dataSize == 700 && nameBased(test.recordType) {
@@ -228,7 +274,9 @@ func TestSmallerRepeatedQueries(t *testing.T) {
 				a.ready = true
 				conn.queries, conn.addrs = [][]byte{query}, []net.Addr{&tcpConn{Conn: fakeTCPConn{}, responses: make(chan []byte, 1)}}
 				receive()
+				paths.get(id, func(path *clientPath) { path.tried = time.Now() }) // so there is no other try
 			}
+			paths.get(id, func(path *clientPath) { path.small = test.small })
 			ttConn.QueueIncoming([]byte("others before"), id)
 			before := stats.success
 			conn.queries, conn.addrs = [][]byte{ask(3, 512)}, []net.Addr{udp}
