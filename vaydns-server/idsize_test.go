@@ -338,11 +338,12 @@ type queryConn struct {
 	udp            net.Conn
 	t              *testing.T
 	id             string
+	qtype          uint16   // not recordType, because KCP still sends when the next test sets that
 	packets        [][]byte // received
 }
 
 func (c *queryConn) WriteTo(p []byte, _ net.Addr) (int, error) {
-	return c.udp.Write(queryWith(c.t, dataPayload(c.id, p)))
+	return c.udp.Write(queryOfType(c.t, dataPayload(c.id, p), c.qtype))
 }
 
 func (c *queryConn) ReadFrom(p []byte) (int, net.Addr, error) {
@@ -352,7 +353,7 @@ func (c *queryConn) ReadFrom(p []byte) (int, net.Addr, error) {
 		n, err := c.udp.Read(buf)
 		if errors.Is(err, os.ErrDeadlineExceeded) {
 			nonce := binary.NativeEndian.AppendUint32(nil, rand.Uint32())
-			_, err = c.udp.Write(queryWith(c.t, append([]byte(c.id), nonce...)))
+			_, err = c.udp.Write(queryOfType(c.t, append([]byte(c.id), nonce...), c.qtype))
 		}
 		if err != nil {
 			return 0, nil, err
@@ -393,7 +394,7 @@ func TestIDSizesStayApart(t *testing.T) {
 			t.Fatal(err)
 		}
 		t.Cleanup(func() { udp.Close() })
-		conn, err := kcp.NewConn3(conv, turbotunnel.DummyAddr{}, nil, 0, 0, &queryConn{udp: udp, t: t, id: id})
+		conn, err := kcp.NewConn3(conv, turbotunnel.DummyAddr{}, nil, 0, 0, &queryConn{udp: udp, t: t, id: id, qtype: recordType})
 		if err != nil {
 			t.Fatal(err)
 		}

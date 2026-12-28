@@ -24,6 +24,11 @@ func testQuery(t *testing.T, payload []byte) []byte {
 // queryWith is a query with payload and nothing else.
 func queryWith(t *testing.T, payload []byte) []byte {
 	t.Helper()
+	return queryOfType(t, payload, recordType)
+}
+
+func queryOfType(t *testing.T, payload []byte, qtype uint16) []byte {
+	t.Helper()
 	encoded := []byte(strings.ToLower(base32Encoding.EncodeToString(payload)))
 	var labels [][]byte
 	for len(encoded) > 0 {
@@ -37,7 +42,7 @@ func queryWith(t *testing.T, payload []byte) []byte {
 	}
 	query := &dns.Message{
 		Flags:      0x0100,
-		Question:   []dns.Question{{Name: name, Type: recordType, Class: dns.ClassIN}},
+		Question:   []dns.Question{{Name: name, Type: qtype, Class: dns.ClassIN}},
 		Additional: []dns.RR{{Name: dns.Name{}, Type: dns.RRTypeOPT, Class: 4096}},
 	}
 	buf, err := query.WireFormat()
