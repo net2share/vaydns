@@ -1604,6 +1604,7 @@ func TestDoHPauseAfterError(t *testing.T) {
 	var header http.Header
 	srv := newDoHServer(t, "http", func(w http.ResponseWriter, r *http.Request) {
 		if pause == ended {
+			time.Sleep(20 * time.Millisecond) // The clock of Windows is coarse.
 			conn.limit.lock.Lock()
 			conn.limit.notBefore = time.Now()
 			conn.limit.lock.Unlock()

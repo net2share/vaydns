@@ -20,6 +20,9 @@ func TestRemoteMapLimit(t *testing.T) {
 		if i%100 == 0 {
 			c.OutgoingQueue(active)
 		}
+		if i%1000 == 0 {
+			time.Sleep(20 * time.Millisecond) // The clock of Windows is coarse.
+		}
 	}
 	if n := len(c.remotes.inner.byAge); n != maxRemotes {
 		t.Errorf("%d peers, want %d", n, maxRemotes)

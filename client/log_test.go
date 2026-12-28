@@ -120,7 +120,8 @@ func TestUDPWarnings(t *testing.T) {
 	for name, failure := range map[string]error{"no socket": syscall.ENETUNREACH, "not sent": nil} {
 		t.Run(name, func(t *testing.T) {
 			var failures atomic.Int32
-			addr := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)} // nothing can be sent to port 0
+			addr := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 9}
+			query := make([]byte, 1<<16) // too long for a datagram
 			hook := logtest.NewGlobal()
 			conn, _, err := NewUDPPacketConn(addr, func(string, string, syscall.RawConn) error {
 				failures.Add(1)
@@ -134,7 +135,7 @@ func TestUDPWarnings(t *testing.T) {
 			send := func(done func() bool) {
 				t.Helper()
 				for start := time.Now(); !done(); time.Sleep(time.Millisecond) {
-					conn.WriteTo([]byte("query"), addr)
+					conn.WriteTo(query, addr)
 					if time.Since(start) > 20*time.Second {
 						t.Fatalf("%d failures, %d warnings", failures.Load(), logLines(hook, "udp worker"))
 					}
