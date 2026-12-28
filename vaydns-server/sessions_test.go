@@ -72,6 +72,12 @@ type clientConn struct {
 	gone   atomic.Bool
 	closed chan struct{}
 	clock  time.Duration // how much earlier than the test its program was started
+
+	// Clients with the same ClientID read from one queue, so chance decides which of
+	// them gets a packet. The server asks an older one only maxAsked times. If older is
+	// set, that client also gets the questions that this one reads, through asked.
+	older *clientConn
+	asked chan []byte
 }
 
 func (c *clientConn) WriteTo(p []byte, _ net.Addr) (int, error) {
@@ -92,7 +98,15 @@ func (c *clientConn) ReadFrom(p []byte) (int, net.Addr, error) {
 		select {
 		case <-c.closed:
 			return 0, nil, net.ErrClosed
+		case b := <-c.asked:
+			return copy(p, b), turbotunnel.DummyAddr{}, nil
 		case b := <-c.srv.ttConn.OutgoingQueue(c.id):
+			if c.older != nil && len(b) == len(question(0, 0)) && b[4] == kcp.IKCP_CMD_PUSH {
+				select {
+				case c.older.asked <- b:
+				default:
+				}
+			}
 			if !c.deaf.Load() {
 				return copy(p, b), turbotunnel.DummyAddr{}, nil
 			}

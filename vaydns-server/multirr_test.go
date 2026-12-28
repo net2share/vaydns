@@ -9,6 +9,7 @@ import (
 // The largest response with A or AAAA records must not be larger than the limit, but
 // use it, unless it has as many records as resolvers accept.
 func TestMultiRRSize(t *testing.T) {
+	defer func(saved uint16) { recordType = saved }(recordType)
 	labels := [][]byte{make([]byte, 63), make([]byte, 63), make([]byte, 63), make([]byte, 61)}
 	name, err := dns.NewName(labels)
 	if err != nil {
@@ -27,11 +28,12 @@ func TestMultiRRSize(t *testing.T) {
 		{dns.RRTypeAAAA, 4096, 100, 1498},
 		{dns.RRTypeAAAA, 300, 0, 0},
 	} {
-		chunkSize, encode := 4, dns.EncodeRDataA
+		recordType = test.qtype
+		encode := dns.EncodeRDataA
 		if test.qtype == dns.RRTypeAAAA {
-			chunkSize, encode = 16, dns.EncodeRDataAAAA
+			encode = dns.EncodeRDataAAAA
 		}
-		n := computeMaxEncodedPayloadMultiRR(test.limit, chunkSize)
+		n := maxPayload(test.limit, maxNameLen, nil)
 		if n != test.bytes {
 			t.Errorf("type %d, %d bytes: room for %d bytes, expected %d", test.qtype, test.limit, n, test.bytes)
 		}

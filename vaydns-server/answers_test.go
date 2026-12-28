@@ -50,7 +50,7 @@ func TestRepeatedQueries(t *testing.T) {
 	defer ttConn.Close()
 	ch := make(chan *record, 100)
 	go recvLoop(testDomain, server, ttConn, newRecentAnswers(), newClientPaths(nil), newShortNames(), ch, nil, &ServerStats{}, turbotunnel.WireConfig{ClientIDSize: 2})
-	go sendLoop(server, newClientPaths(nil), ttConn, newSessionTable(time.Minute), ch, computeMaxEncodedPayload(maxUDPPayload, dns.EncodeRDataTXT), testDomain)
+	go sendLoop(server, newClientPaths(nil), ttConn, newSessionTable(time.Minute), ch, newPayloadSizes(testDomain), testDomain)
 
 	// ask sends a query, and leaves the server some time to receive it.
 	from := id

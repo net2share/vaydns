@@ -162,6 +162,7 @@ func TestSmallerRepeatedQueries(t *testing.T) {
 	udp := &net.UDPAddr{IP: net.IPv4(192, 0, 2, 1), Port: 53}
 	defer func(saved uint16) { recordType = saved }(recordType)
 	const truncated = 0x0200
+	sizes := newPayloadSizes(testDomain)
 	for _, test := range []struct {
 		name       string
 		recordType uint16
@@ -245,7 +246,6 @@ func TestSmallerRepeatedQueries(t *testing.T) {
 				t.Errorf("%s: KCP got %d packets, %d queries counted", test.name, packets, stats.success-before)
 			}
 			close(ch)
-			capacity := computeMaxEncodedPayload(maxUDPPayload, dns.EncodeRDataTXT)
 			var last *record
 			for rec := range ch {
 				last = rec
@@ -256,7 +256,7 @@ func TestSmallerRepeatedQueries(t *testing.T) {
 			ch = make(chan *record, 1)
 			ch <- last
 			close(ch)
-			if err := sendLoop(conn, paths, ttConn, newSessionTable(time.Minute), ch, capacity, testDomain); err != nil {
+			if err := sendLoop(conn, paths, ttConn, newSessionTable(time.Minute), ch, sizes, testDomain); err != nil {
 				t.Fatal(err)
 			}
 			ttConn.Close()

@@ -394,6 +394,9 @@ on the length of
 .Fl domain
 instead of
 .Fl mtu .
+It is for queries with the longest possible name.
+Clients with shorter names get larger packets,
+as long as the responses have at most 1232 bytes.
 .
 .Dl effective MTU 932
 .

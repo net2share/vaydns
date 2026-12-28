@@ -493,7 +493,7 @@ Downstream (server → client) payload depends on the UDP response size. The `-m
 ./vaydns-server -mtu 512 -udp :5300 -privkey-file server.key -domain t.example.com -upstream 127.0.0.1:8000
 ```
 
-- Default: `1232` bytes (safe for most EDNS(0) resolvers)
+- Default: `1232` bytes (safe for most EDNS(0) resolvers). If the tunnel connects but downloads stop, use a smaller value.
 - Larger: the tunnel connects, but larger transfers stop behind resolvers that accept only smaller responses, and many accept at most 1232 bytes. Only with `-dot`, `-doh` or `-tcp` and an open TCP port 53 of the server do they work. Above about 1452 bytes, responses are also split into IP fragments, which some networks drop. The maximum is `4096`.
 - Smaller: less bandwidth, but some resolvers accept only `512` bytes
 
@@ -503,7 +503,7 @@ The smallest `-mtu` is 730 for `a`, 450 for `aaaa`, and about 380 for `txt`, `nu
 
 A resolver that accepts less gets the larger responses over TCP, which is slower. If TCP port 53 cannot be opened, use `-mtu 512` for clients behind such resolvers.
 
-Both client and server log their effective MTU at startup. The server's effective MTU is the minimum guaranteed across all responses (some responses may have more space depending on the query size).
+Both client and server log their effective MTU at startup. Every response repeats the name of its query, so the server's effective MTU is the one for the longest possible name. Clients with shorter names get larger packets, except with `cname`, `ns`, `mx` and `srv`: with the default `-max-qname-len` of 105, the MTU is about 1080 instead of 932. Packets grow only as long as the responses stay within 1232 bytes, even with a larger `-mtu`. With a `-max-qname-len` above about 140, the packets get larger once the client has sent a larger request.
 
 ## dnstt compatibility
 
@@ -551,7 +551,7 @@ VayDNS supports multiple DNS record types for downstream data encoding. Both cli
 | `ns` | NS record. Same encoding as CNAME. | Same as CNAME |
 | `mx` | MX record. 2-byte preference header + name encoding. | Same as CNAME |
 | `srv` | SRV record. 6-byte header + name encoding. | Same as CNAME |
-| `a` | A records. Data split over up to 100 numbered answer RRs with 3 bytes each. | Bounded by UDP payload (173 bytes, up to 296 with a larger `-mtu`) |
+| `a` | A records. Data split over up to 100 numbered answer RRs with 3 bytes each. | Bounded by UDP payload (200 bytes with names of the default length, up to 296 with a larger `-mtu`) |
 | `aaaa` | AAAA records. Data split over up to 100 numbered answer RRs with 15 bytes each. | Bounded by UDP payload |
 | `caa` | CAA record. Payload encoded in the value portion of a fixed `issue` property. | Bounded by UDP payload |
 

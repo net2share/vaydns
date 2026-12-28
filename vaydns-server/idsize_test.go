@@ -342,7 +342,7 @@ func TestIDSizesStayApart(t *testing.T) {
 	server, _ := udpPair(t)
 	ch := make(chan *record, 100)
 	paths := newClientPaths(nil)
-	go sendLoops(server, paths, srv.ttConn, srv.sessions, ch, maxPayload(maxUDPPayload, testDomain), testDomain)
+	go sendLoops(server, paths, srv.ttConn, srv.sessions, ch, newPayloadSizes(testDomain), testDomain)
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
@@ -409,6 +409,7 @@ func TestSameIDWarning(t *testing.T) {
 			hook := recordLog(t, log.WarnLevel)
 			older := newClientConn(t, srv, test.id)
 			older.clock = time.Hour // since the start of its program
+			older.asked = make(chan []byte, maxAsked)
 			oldSession := mustConnect(t, older)
 			stream := mustEcho(t, oldSession)
 			srv.sessions.mu.Lock()
@@ -423,6 +424,7 @@ func TestSameIDWarning(t *testing.T) {
 				fallthrough
 			default:
 				newer = newClientConn(t, srv, test.id)
+				newer.older = older
 			}
 			newStream := mustEcho(t, mustConnect(t, newer))
 

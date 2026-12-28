@@ -70,6 +70,8 @@ type clientPath struct {
 	measured  uint32    // the segment of the last measurement
 	sent      time.Time // when it was sent, or zero after the measurement
 	since     time.Time // the start of the last measurement
+
+	mostTaken int // the most octets that a query took away from the response, see taken
 }
 
 type clientPaths struct {
@@ -95,6 +97,20 @@ func (p *clientPaths) get(id turbotunnel.ClientID, f func(*clientPath)) {
 	path := &clientPath{roundTrip: ownResponseDelay}
 	p.clients.Set(id, path, ttlcache.DefaultTTL)
 	f(path)
+}
+
+// query records how many octets a query has taken away from the response.
+func (p *clientPaths) query(id turbotunnel.ClientID, taken int) {
+	p.get(id, func(path *clientPath) { path.mostTaken = max(path.mostTaken, taken) })
+}
+
+// mostTaken returns the most octets that a query of the client has taken away.
+func (p *clientPaths) mostTaken(id turbotunnel.ClientID) (n int) {
+	p.get(id, func(path *clientPath) { n = path.mostTaken })
+	if n == 0 { // the client has been forgotten
+		return maxNameLen
+	}
+	return n
 }
 
 // full records a query for a full-size response.

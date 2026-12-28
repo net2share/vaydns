@@ -68,6 +68,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"sort"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -498,10 +499,7 @@ var errHandshake = errors.New("noise handshake")
 func serverNoiseHandshake(conn *kcp.UDPSession, sessions *sessionTable, privkey []byte, timeout time.Duration) (io.ReadWriteCloser, error) {
 	conn.SetDeadline(time.Now().Add(timeout))
 	// The server writes only once the client's message has checked out.
-	rw, err := noise.NewServer(&sessionConn{
-		ReadWriteCloser: conn,
-		onWrite:         func() error { return sessions.accept(conn) },
-	}, privkey)
+	rw, err := noise.NewServer(&sessionConn{UDPSession: conn, sessions: sessions}, privkey)
 	conn.SetDeadline(time.Time{}) // clear deadline after the handshake
 	if err != nil {
 		return nil, fmt.Errorf("%w: %v", errHandshake, err)
@@ -1031,6 +1029,12 @@ func recvLoop(domain dns.Name, dnsConn packetReader, ttConn *turbotunnel.QueuePa
 			} else if ans, repeated = answers.get(question, now); repeated {
 				payload = nil // KCP has these packets already
 			}
+			// The size of a repeated query says nothing about the next ones. But if the
+			// question is new, the resolver may use several sizes in turns, and packets
+			// have to fit all of them.
+			if !isLate || ans != nil && !repeated {
+				paths.query(clientID, taken(query.Question[0].Name, size))
+			}
 			if overTCP {
 				paths.overTCP(clientID, now, ans.truncated.Load())
 			}
@@ -1072,12 +1076,14 @@ func encodeResponsePayload(rec *record, data []byte, domain dns.Name) error {
 	qtype := rec.Resp.Question[0].Type
 	switch qtype {
 	case dns.RRTypeA, dns.RRTypeAAAA:
-		var chunks [][]byte
-		if qtype == dns.RRTypeA {
-			chunks = dns.EncodeRDataA(data)
-		} else {
-			chunks = dns.EncodeRDataAAAA(data)
+		chunkSize, encode := 4, dns.EncodeRDataA
+		if qtype == dns.RRTypeAAAA {
+			chunkSize, encode = 16, dns.EncodeRDataAAAA
 		}
+		if len(data) > dns.MultiRRCapacity(math.MaxInt, chunkSize) {
+			return fmt.Errorf("%d bytes are too much for the records of a response", len(data))
+		}
+		chunks := encode(data)
 		rec.Resp.Answer = make([]dns.RR, len(chunks))
 		for i, chunk := range chunks {
 			rec.Resp.Answer[i] = dns.RR{
@@ -1129,7 +1135,7 @@ func encodeResponsePayload(rec *record, data []byte, domain dns.Name) error {
 // Error responses are sent at once. They also end the wait of all queries that
 // came from the same resolver: Unbound sends a query of its own for each name
 // first, which gets an error, and slows down when the server takes long.
-func sendLoops(dnsConn net.PacketConn, paths *clientPaths, ttConn *turbotunnel.QueuePacketConn, sessions *sessionTable, ch <-chan *record, maxEncodedPayload int, domain dns.Name) error {
+func sendLoops(dnsConn net.PacketConn, paths *clientPaths, ttConn *turbotunnel.QueuePacketConn, sessions *sessionTable, ch <-chan *record, sizes *payloadSizes, domain dns.Name) error {
 	var loops [numSendLoops]struct {
 		ch       chan *record
 		waiting  bool      // about the last query; it may have been answered
@@ -1143,7 +1149,7 @@ func sendLoops(dnsConn net.PacketConn, paths *clientPaths, ttConn *turbotunnel.Q
 		defer close(ch)
 		loops[i].ch = ch
 		go func() {
-			if err := sendLoop(dnsConn, paths, ttConn, sessions, ch, maxEncodedPayload, domain); err != nil {
+			if err := sendLoop(dnsConn, paths, ttConn, sessions, ch, sizes, domain); err != nil {
 				failed <- err
 			}
 		}()
@@ -1208,9 +1214,8 @@ func sendLoopOf(clientID turbotunnel.ClientID) int {
 // sendLoop repeatedly receives records from ch. Those that represent an error
 // response, it sends on the network immediately. Those that represent a
 // response capable of carrying data, it packs full of as many packets as will
-// fit while keeping the total size under maxEncodedPayload, then sends it. All
-// queries that ask the same question get the same packets.
-func sendLoop(dnsConn net.PacketConn, paths *clientPaths, ttConn *turbotunnel.QueuePacketConn, sessions *sessionTable, ch <-chan *record, maxEncodedPayload int, domain dns.Name) error {
+// fit, then sends it. All queries that ask the same question get the same packets.
+func sendLoop(dnsConn net.PacketConn, paths *clientPaths, ttConn *turbotunnel.QueuePacketConn, sessions *sessionTable, ch <-chan *record, sizes *payloadSizes, domain dns.Name) error {
 	var nextRec *record
 	for {
 		rec := nextRec
@@ -1233,14 +1238,13 @@ func sendLoop(dnsConn net.PacketConn, paths *clientPaths, ttConn *turbotunnel.Qu
 			// section with downstream packets.
 			var payload bytes.Buffer
 			tooSmall := false // the response, even for one packet
-			limit := maxEncodedPayload
+			room := sizes[taken(rec.Resp.Question[0].Name, rec.Size)]
 			// We loop and bundle as many packets from OutgoingQueue
 			// into the response as will fit. Any packet that would
 			// overflow the capacity of the DNS response, we stash
 			// to be bundled into a future response.
 			timer := time.NewTimer(maxResponseDelay)
-			for _, p := range sessions.repeats(rec.ClientID, limit) {
-				limit -= 2 + len(p)
+			for _, p := range sessions.repeats(rec.ClientID, room) {
 				binary.Write(&payload, binary.BigEndian, uint16(len(p)))
 				payload.Write(p)
 				timer.Reset(0) // the response need not wait
@@ -1314,12 +1318,15 @@ func sendLoop(dnsConn net.PacketConn, paths *clientPaths, ttConn *turbotunnel.Qu
 				length := payload.Len()
 				binary.Write(&payload, binary.BigEndian, uint16(len(p)))
 				payload.Write(p)
-				if length > 0 && payload.Len() > maxEncodedPayload || !fits(payload.Bytes(), recs, domain) {
+				if length > 0 && payload.Len() > room || !fits(payload.Bytes(), room, recs, domain) {
 					// Stash this packet to send in the next
 					// response.
 					ttConn.Stash(p, rec.ClientID)
 					payload.Truncate(length)
-					tooSmall = length == 0
+					// The packet may be from a time when the client had
+					// sent only shorter names. Then this response stays
+					// empty, and the next poll has room for the packet.
+					tooSmall = length == 0 && !slices.ContainsFunc(recs, (*record).isFullSize)
 					break
 				}
 			}
@@ -1338,17 +1345,23 @@ func sendLoop(dnsConn net.PacketConn, paths *clientPaths, ttConn *turbotunnel.Qu
 	return nil
 }
 
+// isFullSize returns whether a response over UDP may be as large as any.
+func (rec *record) isFullSize() bool { return rec.Size == maxUDPPayload }
+
 // fits returns whether the resolver can get a response with data for at least one
-// of recs, which ask the same question.
-func fits(data []byte, recs []*record, domain dns.Name) bool {
+// of recs, which ask the same question. room is how much fits into a full-size one.
+func fits(data []byte, room int, recs []*record, domain dns.Name) bool {
 	size := 0
 	for _, rec := range recs {
 		// If the resolver never accepts more, only TCP can carry the data. Otherwise,
 		// it waits for a query that has room for it, because this one may get lost.
-		if rec.Size >= maxUDPPayload || rec.OnlyTCP {
-			return true // see computeMaxEncodedPayload
+		if rec.OnlyTCP || rec.Size > maxUDPPayload || rec.isFullSize() && len(data) <= room {
+			return true
 		}
 		size = max(size, rec.Size)
+	}
+	if size == maxUDPPayload {
+		return false
 	}
 	buf, err := recs[0].response(data, domain)
 	return err == nil && len(buf) <= size
@@ -1356,8 +1369,6 @@ func fits(data []byte, recs []*record, domain dns.Name) bool {
 
 // response returns the response with data.
 func (rec *record) response(data []byte, domain dns.Name) ([]byte, error) {
-	// Any changes to how responses are built need to happen also in
-	// computeMaxEncodedPayload.
 	rec.Resp.Answer = []dns.RR{
 		{
 			Name:  rec.Resp.Question[0].Name,
@@ -1422,192 +1433,94 @@ func sendResponse(dnsConn net.PacketConn, paths *clientPaths, rec *record, domai
 	return nil
 }
 
-// computeMaxEncodedPayload computes the maximum amount of downstream single-RR
-// payload that keeps the overall response size less than maxUDPPayload, in the
-// worst case when the response answers a query that has a maximum-length name
-// in its Question section. Returns 0 in the case that no amount of data makes
-// the overall response size small enough.
+// maxNameLen is the most octets that a name can have.
+const maxNameLen = 255
+
+// safeSize is the size up to which responses use the room that short names leave, even
+// if -mtu is larger. Many resolvers ask the server for up to 4096 bytes, but pass only
+// 1232 on to their clients. A -mtu of up to about 1400 works behind them, at least for the
+// responses to polls, whose names are short: they stay about 150 bytes or more below it.
+const safeSize = 1232
+
+// nameLen returns how many octets a name has in a DNS message.
+func nameLen(name dns.Name) int {
+	n := 1 // the end of the name
+	for _, label := range name {
+		n += 1 + len(label)
+	}
+	return n
+}
+
+// nameOf returns a name of n octets, at least 3.
+func nameOf(n int) dns.Name {
+	var name dns.Name
+	for n--; n > 0; n -= 1 + len(name[len(name)-1]) {
+		size := min(n, 64)
+		if n-size == 1 {
+			size-- // the last label needs two octets
+		}
+		name = append(name, bytes.Repeat([]byte("A"), size-1))
+	}
+	return name
+}
+
+// maxPayload returns how many bytes of data fit into a response of at most limit
+// bytes to a query with a name of nameLen octets. It tries that out with responses
+// like those that clients get.
+func maxPayload(limit, nameLen int, domain dns.Name) int {
+	if nameBased(recordType) {
+		limit = math.MaxInt // the longest name for the data is reached first
+	}
+	rec := &record{Resp: &dns.Message{
+		Question:   []dns.Question{{Name: nameOf(nameLen), Type: recordType, Class: dns.ClassIN}},
+		Additional: []dns.RR{{Type: dns.RRTypeOPT}},
+	}}
+	tooMuch := sort.Search(2*maxClientPayload, func(n int) bool {
+		buf, err := rec.response(make([]byte, n), domain)
+		return err != nil || len(buf) > limit
+	})
+	return max(tooMuch-1, 0)
+}
+
+// taken returns how many octets a query takes away from the bytes of a response, which
+// are maxUDPPayload or safeSize: the length of its name, and what is missing if its
+// resolver accepts only size bytes. It is at most maxNameLen, which even the smallest
+// packets of a full segment leave free. If the resolver accepts so little that those do
+// not fit beside any name, what is missing does not count: they have to go over TCP in
+// any case.
+func taken(name dns.Name, size int) int {
+	n := nameLen(name)
+	if missing := min(maxUDPPayload, safeSize) - size; 0 < missing && missing < maxNameLen {
+		n = min(n+missing, maxNameLen)
+	}
+	return n
+}
+
+// payloadSizes holds how many bytes of data to put into a response at most, for each
+// number of octets that the query has taken away.
 //
-// This function needs to be kept in sync with sendLoop with regard to how it
-// builds candidate responses.
-func computeMaxEncodedPayload(limit int, encode func([]byte) []byte) int {
-	// 64+64+64+62 octets, needs to be base32-decodable.
-	maxLengthName, err := dns.NewName([][]byte{
-		[]byte("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"),
-		[]byte("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"),
-		[]byte("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"),
-		[]byte("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"),
-	})
-	if err != nil {
-		panic(err)
-	}
-	{
-		// Compute the encoded length of maxLengthName and that its
-		// length is actually at the maximum of 255 octets.
-		n := 0
-		for _, label := range maxLengthName {
-			n += len(label) + 1
-		}
-		n += 1 // For the terminating null label.
-		if n != 255 {
-			panic(fmt.Sprintf("max-length name is %d octets, should be %d %s", n, 255, maxLengthName))
-		}
-	}
+// Responses stay one byte below maxUDPPayload. BIND 9.16 repeats a query that got no
+// response with the size of the largest one so far, and only a query for less than
+// maxUDPPayload can count as late. A name of maxNameLen is the exception: sessions
+// start with packets for it, so it decides which -mtu is too small, and all other
+// responses have room for them.
+type payloadSizes [maxNameLen + 1]int
 
-	queryLimit := uint16(limit)
-	if int(queryLimit) != limit {
-		queryLimit = 0xffff
+func newPayloadSizes(domain dns.Name) *payloadSizes {
+	var sizes payloadSizes
+	sizes[maxNameLen] = maxPayload(maxUDPPayload, maxNameLen, domain)
+	for n := 3; n < maxNameLen; n++ {
+		sizes[n] = max(maxPayload(min(maxUDPPayload, safeSize)-1, n, domain), sizes[maxNameLen])
 	}
-	query := &dns.Message{
-		Question: []dns.Question{
-			{
-				Name:  maxLengthName,
-				Type:  recordType,
-				Class: dns.ClassIN,
-			},
-		},
-		// EDNS(0)
-		Additional: []dns.RR{
-			{
-				Name:  dns.Name{},
-				Type:  dns.RRTypeOPT,
-				Class: queryLimit, // requester's UDP payload size
-				TTL:   0,          // extended RCODE and flags
-				Data:  []byte{},
-			},
-		},
-	}
-	resp, _ := responseFor(query, dns.Name([][]byte{}))
-	// As in sendLoop.
-	resp.Answer = []dns.RR{
-		{
-			Name:  query.Question[0].Name,
-			Type:  query.Question[0].Type,
-			Class: query.Question[0].Class,
-			TTL:   responseTTL,
-			Data:  nil, // will be filled in below
-		},
-	}
-
-	// Binary search to find the maximum payload length that does not result
-	// in a wire-format message whose length exceeds the limit.
-	low := 0
-	high := 32768
-	for low+1 < high {
-		mid := (low + high) / 2
-		resp.Answer[0].Data = encode(make([]byte, mid))
-		buf, err := resp.WireFormat()
-		if err != nil {
-			panic(err)
-		}
-		if len(buf) <= limit {
-			low = mid
-		} else {
-			high = mid
-		}
-	}
-
-	return low
+	return &sizes
 }
 
-// computeMaxEncodedPayloadNameBased computes the maximum raw payload bytes that
-// can fit in a name-based RDATA (CNAME, NS, MX, SRV). The capacity is the same
-// for all name-based types because it is constrained by the 255-byte DNS name
-// limit, not the UDP payload size. The MX/SRV fixed headers (2/6 bytes) add to
-// the total RDATA but do not reduce the name portion.
-func computeMaxEncodedPayloadNameBased(domain dns.Name) int {
-	domainWireLen := 1 // null terminator
-	for _, label := range domain {
-		domainWireLen += 1 + len(label)
-	}
-	available := 255 - domainWireLen
-	if available <= 0 {
-		return 0
-	}
-	encodedBytes := available * 63 / 64
-	return encodedBytes * 5 / 8
-}
-
-// computeMaxEncodedPayloadMultiRR computes the maximum raw payload bytes that
-// can fit in multiple fixed-size RRs (A=4 bytes, AAAA=16 bytes) within a DNS
-// response of at most limit bytes.
-func computeMaxEncodedPayloadMultiRR(limit int, chunkSize int) int {
-	maxLengthName, err := dns.NewName([][]byte{
-		[]byte("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"),
-		[]byte("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"),
-		[]byte("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"),
-		[]byte("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"),
-	})
-	if err != nil {
-		panic(err)
-	}
-
-	queryLimit := uint16(limit)
-	if int(queryLimit) != limit {
-		queryLimit = 0xffff
-	}
-	query := &dns.Message{
-		Question: []dns.Question{
-			{
-				Name:  maxLengthName,
-				Type:  recordType,
-				Class: dns.ClassIN,
-			},
-		},
-		Additional: []dns.RR{
-			{
-				Name:  dns.Name{},
-				Type:  dns.RRTypeOPT,
-				Class: queryLimit,
-				TTL:   0,
-				Data:  []byte{},
-			},
-		},
-	}
-	resp, _ := responseFor(query, dns.Name([][]byte{}))
-
-	// Add records as long as the response is not too large, and they help.
-	for n := 0; ; n++ {
-		buf, err := resp.WireFormat()
-		if err != nil {
-			panic(err)
-		}
-		if len(buf) > limit {
-			return dns.MultiRRCapacity(n-1, chunkSize)
-		}
-		if dns.MultiRRCapacity(n+1, chunkSize) == dns.MultiRRCapacity(n, chunkSize) {
-			return dns.MultiRRCapacity(n, chunkSize)
-		}
-		resp.Answer = append(resp.Answer, dns.RR{
-			Name:  query.Question[0].Name,
-			Type:  query.Question[0].Type,
-			Class: query.Question[0].Class,
-			TTL:   responseTTL,
-			Data:  make([]byte, chunkSize),
-		})
-	}
-}
+// mtu returns the size of the largest packet that fits, with its length in 2 bytes, into
+// the response to a query that takes away so many octets.
+func (s *payloadSizes) mtu(taken int) int { return s[taken] - 2 }
 
 // minMTU is the smallest packet size for KCP that is of any use.
 const minMTU = 80
-
-// maxPayload returns how many bytes fit into a response of at most limit bytes.
-func maxPayload(limit int, domain dns.Name) int {
-	switch recordType {
-	case dns.RRTypeCNAME, dns.RRTypeNS, dns.RRTypeMX, dns.RRTypeSRV:
-		return computeMaxEncodedPayloadNameBased(domain)
-	case dns.RRTypeA:
-		return computeMaxEncodedPayloadMultiRR(limit, 4)
-	case dns.RRTypeAAAA:
-		return computeMaxEncodedPayloadMultiRR(limit, 16)
-	case dns.RRTypeNULL:
-		return computeMaxEncodedPayload(limit, dns.EncodeRDataNULL)
-	case dns.RRTypeCAA:
-		return computeMaxEncodedPayload(limit, dns.EncodeRDataCAA)
-	default:
-		return computeMaxEncodedPayload(limit, dns.EncodeRDataTXT)
-	}
-}
 
 // tooSmallError says what has to change when responses are too small.
 func tooSmallError(domain dns.Name) error {
@@ -1618,13 +1531,13 @@ func tooSmallError(domain dns.Name) error {
 		}
 	}
 	for limit := max(maxUDPPayload, 0); limit <= maxClientPayload; limit++ {
-		if maxPayload(limit, domain)-2 >= minMTU {
+		if maxPayload(limit, maxNameLen, domain)-2 >= minMTU {
 			return fmt.Errorf("-mtu must be at least %d with -record-type %s, but is %d", limit, name, maxUDPPayload)
 		}
 	}
 	// The data is in one name, below the domain, so -mtu does not matter.
 	longest := 0
-	for maxPayload(0, dns.Name{make([]byte, longest+1)})-2 >= minMTU {
+	for maxPayload(0, maxNameLen, nameOf(longest+1+2))-2 >= minMTU {
 		longest++
 	}
 	return fmt.Errorf("the domain is too long for -record-type %s: it can have at most %d characters", name, longest)
@@ -1637,14 +1550,12 @@ func run(privkey []byte, domain dns.Name, upstream string, dnsConn net.PacketCon
 
 	// We have a variable amount of room in which to encode downstream
 	// packets in each response, because each response must contain the
-	// query's Question section, which is of variable length. But we cannot
-	// give dynamic packet size limits to KCP; the best we can do is set a
-	// global maximum which no packet will exceed. We choose that maximum to
-	// keep the UDP payload size under maxUDPPayload, even in the worst case
-	// of a maximum-length name in the query's Question section.
-	maxEncodedPayload := maxPayload(maxUDPPayload, domain)
-	// 2 bytes accounts for a packet length prefix.
-	mtu := maxEncodedPayload - 2
+	// query's Question section, which is of variable length. But KCP cuts
+	// data into packets before we know which query they answer. So a session
+	// starts with packets that fit even in the worst case of a maximum-length
+	// name. They get larger once we know the longest name that its client sends.
+	sizes := newPayloadSizes(domain)
+	mtu := sizes.mtu(maxNameLen)
 	if mtu < minMTU {
 		return tooSmallError(domain)
 	}
@@ -1658,6 +1569,12 @@ func run(privkey []byte, domain dns.Name, upstream string, dnsConn net.PacketCon
 		return fmt.Errorf("opening KCP listener: %v", err)
 	}
 	defer ln.Close()
+	var tcp *tcpQueries
+	if dnsListener != nil {
+		tcp = newTCPQueries(dnsListener, maxTCPConns, tcpTimeout)
+	}
+	answers, paths, names := newRecentAnswers(), newClientPaths(tcp), newShortNames()
+	sessions.mtu = func(id turbotunnel.ClientID) int { return sizes.mtu(paths.mostTaken(id)) }
 	go func() {
 		err := acceptSessions(ln, sessions, privkey, mtu, upstream, keepAlive, kcpWindowSize)
 		if err != nil {
@@ -1690,11 +1607,6 @@ func run(privkey []byte, domain dns.Name, upstream string, dnsConn net.PacketCon
 		}
 	}()
 
-	var tcp *tcpQueries
-	if dnsListener != nil {
-		tcp = newTCPQueries(dnsListener, maxTCPConns, tcpTimeout)
-	}
-	answers, paths, names := newRecentAnswers(), newClientPaths(tcp), newShortNames()
 	if tcp != nil {
 		tcpDone := make(chan struct{})
 		defer func() { tcp.Close(); <-tcpDone }()
@@ -1705,7 +1617,7 @@ func run(privkey []byte, domain dns.Name, upstream string, dnsConn net.PacketCon
 	}
 
 	go func() {
-		err := sendLoops(dnsConn, paths, ttConn, sessions, ch, maxEncodedPayload, domain)
+		err := sendLoops(dnsConn, paths, ttConn, sessions, ch, sizes, domain)
 		if err != nil {
 			log.Warnf("sendLoop: %v", err)
 		}

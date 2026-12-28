@@ -10,6 +10,7 @@ import (
 	"net"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/net2share/vaydns/internal/kcpcheck"
@@ -286,6 +287,10 @@ type sessionTable struct {
 
 	handshakeWarning limitedWarning // for sessions without a Noise handshake
 	sameIDWarning    limitedWarning // for clients with the same short ClientID
+
+	// mtu returns the size of KCP packets that fit into the responses to all queries
+	// of a client so far. If it is nil, sessions keep the size that they start with.
+	mtu func(turbotunnel.ClientID) int
 
 	// The constants of the same names, which tests shorten.
 	sessionEndTimeout, finishedTimeout time.Duration
@@ -593,20 +598,51 @@ func (t *sessionTable) repeats(clientID turbotunnel.ClientID, limit int) [][]byt
 	return slices.Clone(h.packets[first:])
 }
 
-// sessionConn calls onWrite before the first write.
+// sessionConn is the KCP connection of a session, for the Noise channel. The first
+// write shows that the handshake message of the client has checked out.
 type sessionConn struct {
-	io.ReadWriteCloser
+	*kcp.UDPSession
+	sessions  *sessionTable
 	writeOnce sync.Once
-	onWrite   func() error
 	writeErr  error
+
+	// Whether the client has sent a full packet. Its queries have no longer names
+	// than the one with that packet.
+	fullPacket atomic.Bool
+	mtu        int // what Write has set, or 0
 }
 
+// Read finds out whether the client has sent a full packet. The Noise channel reads
+// exactly the rest of a message, and KCP returns at most one segment. If that is less,
+// the client has cut the message there, which it does only when a packet is full. With
+// the default settings, already its handshake message needs two packets.
+func (c *sessionConn) Read(p []byte) (int, error) {
+	n, err := c.UDPSession.Read(p)
+	if 0 < n && n < len(p) {
+		c.fullPacket.Store(true)
+	}
+	return n, err
+}
+
+// Write makes the packets for p as large as the names of the client allow. They get
+// smaller again only if one of its queries leaves less room after all. Packets that are
+// too large by then wait for a query with a shorter name, such as a poll. In one rare
+// case, no query has room for them: when the resolver changes for good to a somewhat
+// smaller size, about 1000 to 1150 bytes with the default settings, and TCP is blocked.
+// Then the client has to reconnect once.
 func (c *sessionConn) Write(p []byte) (int, error) {
-	c.writeOnce.Do(func() { c.writeErr = c.onWrite() })
+	c.writeOnce.Do(func() { c.writeErr = c.sessions.accept(c.UDPSession) })
 	if c.writeErr != nil {
 		return 0, c.writeErr
 	}
-	return c.ReadWriteCloser.Write(p)
+	if addr, ok := c.RemoteAddr().(sessionAddr); ok && c.fullPacket.Load() && c.sessions.mtu != nil {
+		if mtu := c.sessions.mtu(addr.clientID); c.mtu == 0 || mtu < c.mtu {
+			c.mtu = mtu
+			c.SetMtu(mtu)
+			log.Debugf("session %08x: MTU %d", addr.conv, mtu)
+		}
+	}
+	return c.UDPSession.Write(p)
 }
 
 // smuxConn is the Noise channel of a session, for smux.

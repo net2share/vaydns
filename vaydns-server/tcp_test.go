@@ -269,16 +269,10 @@ func TestResponseSizes(t *testing.T) {
 	const id = turbotunnel.ClientID("ab")
 	udp := &net.UDPAddr{IP: net.IPv4(192, 0, 2, 1), Port: 53}
 	defer func(saved uint16) { recordType = saved }(recordType)
-	for name, test := range map[string]struct {
-		recordType uint16
-		capacity   func() int
-	}{
-		"txt":   {dns.RRTypeTXT, func() int { return computeMaxEncodedPayload(maxUDPPayload, dns.EncodeRDataTXT) }},
-		"aaaa":  {dns.RRTypeAAAA, func() int { return computeMaxEncodedPayloadMultiRR(maxUDPPayload, 16) }},
-		"cname": {dns.RRTypeCNAME, func() int { return computeMaxEncodedPayloadNameBased(testDomain) }},
-	} {
-		recordType = test.recordType
-		capacity := test.capacity()
+	for name, qtype := range map[string]uint16{"txt": dns.RRTypeTXT, "aaaa": dns.RRTypeAAAA, "cname": dns.RRTypeCNAME} {
+		recordType = qtype
+		sizes := newPayloadSizes(testDomain)
+		capacity := sizes[maxNameLen]
 		for _, dataSize := range []int{0, 60, capacity - 2} {
 			for _, size := range []uint16{0, 512, 600, 1231, 1232, 4096} {
 				for _, tcp := range []string{"works", "unknown", "none"} {
@@ -313,7 +307,7 @@ func TestResponseSizes(t *testing.T) {
 						t.Fatal(err)
 					}
 					close(ch)
-					if err := sendLoop(conn, paths, ttConn, newSessionTable(time.Minute), ch, capacity, testDomain); err != nil {
+					if err := sendLoop(conn, paths, ttConn, newSessionTable(time.Minute), ch, sizes, testDomain); err != nil {
 						t.Fatal(err)
 					}
 					ttConn.Close()
@@ -366,8 +360,9 @@ func TestResponseSizesLater(t *testing.T) {
 	defer ttConn.Close()
 	ch := make(chan *record)
 	defer close(ch)
-	capacity := computeMaxEncodedPayload(maxUDPPayload, dns.EncodeRDataTXT)
-	go sendLoop(server, newClientPaths(nil), ttConn, newSessionTable(time.Minute), ch, capacity, testDomain)
+	sizes := newPayloadSizes(testDomain)
+	capacity := sizes[maxNameLen]
+	go sendLoop(server, newClientPaths(nil), ttConn, newSessionTable(time.Minute), ch, sizes, testDomain)
 	large := &tcpConn{Conn: fakeTCPConn{}, responses: make(chan []byte, 1)}
 	ask := func(ans *answer, addr net.Addr, size int) {
 		t.Helper()
