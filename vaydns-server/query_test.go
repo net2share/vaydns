@@ -106,3 +106,40 @@ func TestRecvLoopDropsManyRecords(t *testing.T) {
 		t.Fatal("no answer")
 	}
 }
+
+// A query with an unknown version of EDNS gets the error for that and nothing else, whatever
+// else is wrong with it. The upper bits of the code are in the OPT record.
+func TestRecvLoopBadVers(t *testing.T) {
+	server, client := udpPair(t)
+	ttConn := turbotunnel.NewQueuePacketConn(turbotunnel.DummyAddr{}, 0, 8, "")
+	defer ttConn.Close()
+	ch := make(chan *record, 8)
+	go recvLoop(testDomain, server, ttConn, newRecentAnswers(), newClientPaths(nil), newShortNames(), ch, nil, &ServerStats{}, turbotunnel.WireConfig{})
+	question := dns.Question{Type: recordType, Class: dns.ClassIN}
+	for name, questions := range map[string]int{"tunnel": -1, "another name": 1, "no question": 0, "two questions": 2} {
+		query, err := dns.MessageFromWireFormat(queryWith(t, []byte("abcd1234")))
+		if err != nil {
+			t.Fatal(err)
+		}
+		query.Additional[0].TTL = 1 << 16 // the version
+		if questions >= 0 {
+			query.Question = []dns.Question{question, question}[:questions]
+		}
+		buf, err := query.WireFormat()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := client.Write(buf); err != nil {
+			t.Fatal(err)
+		}
+		select {
+		case rec := <-ch:
+			resp := rec.Resp
+			if code := resp.Additional[0].TTL>>24<<4 | uint32(resp.Rcode()); code != dns.ExtendedRcodeBadVers || len(resp.Answer) > 0 || rec.Answer != nil {
+				t.Errorf("%s: code %d and the answers %v, expected code %d", name, code, resp.Answer, dns.ExtendedRcodeBadVers)
+			}
+		case <-time.After(20 * time.Second):
+			t.Fatalf("%s: no answer", name)
+		}
+	}
+}

@@ -642,6 +642,12 @@ func parseQuery(buf []byte) (dns.Message, error) {
 	return dns.MessageFromWireFormat(buf)
 }
 
+// isBadVers returns whether resp has the error BADVERS, for which Rcode() is
+// dns.RcodeNoError: the upper bits are in the OPT record.
+func isBadVers(resp *dns.Message) bool {
+	return len(resp.Additional) > 0 && resp.Additional[0].TTL != 0
+}
+
 // responseFor constructs a response dns.Message that is appropriate for query.
 // Along with the dns.Message, it returns the query's decoded data payload. If
 // the returned dns.Message is nil, it means that there should be no response to
@@ -1010,7 +1016,7 @@ func recvLoop(domain dns.Name, dnsConn packetReader, ttConn *turbotunnel.QueuePa
 		var isSmall, canUseTCP, repeated bool
 		if len(payload) < idSize {
 			// Payload is not long enough to contain a ClientID.
-			if resp != nil && resp.Rcode() == dns.RcodeNoError {
+			if resp != nil && resp.Rcode() == dns.RcodeNoError && !isBadVers(resp) {
 				resp.Flags |= dns.RcodeNameError
 				log.Debugf("NXDOMAIN: %d bytes are too short to contain a ClientID", len(payload))
 			}
