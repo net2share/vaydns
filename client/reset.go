@@ -247,6 +247,8 @@ func (l *link) stay(s *session) (afterReset, error) {
 			return r.state(reason), reason
 		case err := <-s.broken:
 			if r.retry != nil { // the next connection may work
+				// The answers over this one do not count any more, not for the next one either.
+				r.probe, r.known = nil, &knownSession{conv: r.known.conv}
 				r.retryLater()
 				continue
 			}

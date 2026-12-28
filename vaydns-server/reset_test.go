@@ -980,7 +980,7 @@ func TestResetWhileCloseHangs(t *testing.T) {
 				tunnel.Reset()
 				waitFor(t, "another one", func() bool { return opened.Load() == 3 })
 			}
-			time.Sleep(time.Second)
+			time.Sleep(2 * time.Second) // the client is sure of the connection after one
 			if which == "late" {
 				close(late)
 				<-closing
@@ -995,6 +995,63 @@ func TestResetWhileCloseHangs(t *testing.T) {
 		})
 	}
 }
+
+// The connection after Reset has already worked, but breaks before the client is sure of it. The
+// client connects again at once, also a second time if that connection is silent, and the session
+// goes on.
+func TestResetWhenConnectionBreaksSoon(t *testing.T) {
+	t.Parallel()
+	serverAddr, pubkey := newServer(t, echoServer)
+	for _, silent := range []bool{false, true} {
+		for _, after := range []time.Duration{100, 300, 600, 700, 800} { // milliseconds
+			t.Run(fmt.Sprint(int(after), silent), func(t *testing.T) {
+				t.Parallel()
+				p := newPath(t, "UDP", serverAddr, pubkey)
+				tunnel := p.newTunnel(t)
+				opened, calls := make(chan net.PacketConn, 100), atomic.Int32{}
+				tunnel.Resolver = client.Resolver{Open: func(ctx context.Context) (net.PacketConn, error) {
+					if calls.Add(1) == 3 && silent {
+						return silentConn{ctx: ctx}, nil
+					}
+					conn, err := p.resolver.PacketConn(ctx)
+					if err == nil {
+						opened <- conn
+					}
+					return conn, err
+				}}
+				conn := mustDial(t, tunnel)
+				echoWithin(t, conn, 20*time.Second)
+				<-opened
+				began := time.Now()
+				tunnel.Reset()
+				second := <-opened
+				echoWithin(t, conn, 5*time.Second)
+				time.Sleep(time.Until(began.Add(after * time.Millisecond)))
+				second.Close()
+				// After one second, the client is sure, and the session ends with the connection.
+				if d := time.Since(began); d > 850*time.Millisecond {
+					t.Skipf("closed only after %v", d)
+				}
+				// On a slow machine, the wait for the silent one is longer. Otherwise, the session
+				// would be lost after 15 seconds.
+				echoWithin(t, conn, 20*time.Second)
+			})
+		}
+	}
+}
+
+// silentConn takes all queries and never answers, until ctx is done.
+type silentConn struct {
+	net.PacketConn
+	ctx context.Context
+}
+
+func (c silentConn) WriteTo(p []byte, _ net.Addr) (int, error) { return len(p), nil }
+func (c silentConn) ReadFrom([]byte) (int, net.Addr, error) {
+	<-c.ctx.Done()
+	return 0, nil, net.ErrClosed
+}
+func (c silentConn) Close() error { return nil }
 
 // Reset has an effect as well if it is called when the session has just been made.
 func TestResetWhenReady(t *testing.T) {
