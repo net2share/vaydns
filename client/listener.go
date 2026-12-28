@@ -80,14 +80,18 @@ func (l *localListener) pause(ctx context.Context, d time.Duration) {
 	start := time.Now()
 	if d > l.shortPause {
 		l.SetDeadline(start.Add(d))
-		for !l.wanted() && len(l.waiting) < l.maxWaiting {
+		wanted := l.wanted()
+		for !wanted && len(l.waiting) < l.maxWaiting {
 			conn, err := l.accept()
 			if err != nil {
 				break
 			}
 			l.waiting = append(l.waiting, &localConn{TCPConn: conn.(*net.TCPConn), r: conn})
+			wanted = l.wanted()
 		}
-		if l.wanted() || len(l.waiting) >= l.maxWaiting {
+		// Not l.wanted() again: if the program has gone in the meantime, nobody would
+		// notice the next one during a long pause.
+		if wanted || len(l.waiting) >= l.maxWaiting {
 			d = l.shortPause
 		}
 	}
@@ -134,7 +138,8 @@ func (c *localConn) state() (open, useful bool) {
 		r = bufio.NewReader(c.TCPConn)
 		c.r = r
 	}
-	c.SetReadDeadline(time.Now().Add(10 * time.Millisecond)) // enough for what has arrived
+	// Enough for what has arrived. The clock of Windows can be 16 ms behind.
+	c.SetReadDeadline(time.Now().Add(30 * time.Millisecond))
 	data, err := r.Peek(r.Size())
 	c.SetReadDeadline(time.Time{})
 	if err == nil || errors.Is(err, os.ErrDeadlineExceeded) {
