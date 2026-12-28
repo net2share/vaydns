@@ -490,7 +490,7 @@ func TestConnectErrorText(t *testing.T) {
 		expected string
 	}{
 		{ConnectError{Err: timeout}, "no answer from the resolver"},
-		{ConnectError{Err: timeout, Acknowledged: true, Answers: 3}, "has not arrived; the public key is wrong, or too many packets are lost"},
+		{ConnectError{Err: timeout, Acknowledged: true, Answers: 3}, "has not arrived; the public key is wrong, too many packets are lost, or the resolver drops long names (see MaxQnameLen)"},
 		{ConnectError{Err: timeout, Answers: 3, SERVFAIL: 9}, "client ID size"},
 		{ConnectError{Err: timeout, SERVFAIL: 5, Other: 2}, "gets no answer from the tunnel server, which may be down or blocked, or the domain is wrong; answers: SERVFAIL=5, other=2"},
 		{ConnectError{Err: timeout, NXDOMAIN: 5, SERVFAIL: 2}, "the domain or the record type is wrong, or the answers are forged; answers: SERVFAIL=2, NXDOMAIN=5"},

@@ -29,6 +29,36 @@ func TestDefaultClientIDSize(t *testing.T) {
 	}
 }
 
+// If nothing gets through, the resolver may drop long names. The hint names a length that works
+// with the strictest resolvers that we know, but only settings that fit the domain.
+func TestHintAboutLongNames(t *testing.T) {
+	const length = "try a maximum QNAME length of 61"
+	for _, test := range []struct {
+		domain string
+		server TunnelServer
+		want   string // at the end
+	}{
+		{"t.ex.com", TunnelServer{}, length},
+		{"abc.defg.hi", TunnelServer{}, length}, // 11 characters
+		{"abcd.efgh.ij", TunnelServer{}, length + " with client ID size 2, if the server accepts it"},
+		{"abcd.efgh.ij", TunnelServer{ClientIDSize: 2}, length},
+		{"ab.cdefgh.ijkl", TunnelServer{MaxQnameLen: 80}, length + " with client ID size 2, if the server accepts it"}, // 14
+		{"abc.cdefgh.ijkl", TunnelServer{}, "try a tunnel with a shorter domain"},
+		{"abc.cdefgh.ijkl", TunnelServer{ClientIDSize: 2}, "try a tunnel with a shorter domain"},
+		{"t.ex.com", TunnelServer{MaxQnameLen: shortQnameLen}, "no dnstt compatibility"},
+		{"t.ex.com", TunnelServer{DnsttCompat: true}, "dnstt compatibility"}, // does not fit into such names
+	} {
+		domain, err := dns.ParseName(test.domain)
+		if err != nil {
+			t.Fatal(err)
+		}
+		test.server.Addr = domain
+		if hint := test.server.whatToCheck(); !strings.HasSuffix(hint, test.want) {
+			t.Errorf("%s, %+v: %q", test.domain, test.server, hint)
+		}
+	}
+}
+
 // Many resolvers drop queries whose names have more than 101 characters, without the dot at the
 // end. A client with longer ones does not work at all there. So with the default settings, a name
 // has at most 100, as before v0.3.0, whatever the domain and the size of the ClientID.

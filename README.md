@@ -303,7 +303,10 @@ These flags apply to all transports (UDP, TCP, DoH, DoT) on the client side. The
 
 #### QNAME constraints
 
-Many resolvers drop queries with names of more than 101 characters, and answer with an error or not at all. With the default, no name is longer. Some need even shorter names: if the client does not connect through a resolver that otherwise works, try `-max-qname-len 80`, and then `60`, which needs a tunnel domain of at most 10 characters.
+Many resolvers drop queries with names of more than 101 characters, and answer with an error or not at all. With the default, no name is longer. Some need even shorter names. There are resolvers, for example in Iran, that take names of at most 60 characters and 5 labels, and drop all others without an answer. If the client does not connect through a resolver that otherwise works, try `-max-qname-len 80`, and then `61`. With 61:
+
+- Names have at most 60 characters. The tunnel domain can have up to 11 characters, or 14 with `-clientid-size 2`, and up to 4 labels for the resolvers above.
+- Downloads work, but a query has room for only 1 to 6 bytes of data. An upload of 20 kB takes thousands of queries, and larger ones may never finish. Every character counts: use a tunnel domain that is as short as possible, and `-clientid-size 2`, unless the server accepts only 4.
 
 | Flag                | Description                                                                 | Default |
 | ------------------- | --------------------------------------------------------------------------- | ------- |

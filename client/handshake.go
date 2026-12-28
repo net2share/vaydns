@@ -81,9 +81,9 @@ func (e *ConnectError) text() string {
 	case e.reason != "":
 		return fmt.Sprintf("%s: %v", e.reason, e.Err)
 	case e.Acknowledged:
-		reason = "the server has received the handshake, but its answer has not arrived; the public key is wrong, or too many packets are lost"
+		reason = "the server has received the handshake, but its answer has not arrived; the public key is wrong, too many packets are lost, or the resolver drops long names (see MaxQnameLen)"
 	case e.Answers > 0:
-		reason = fmt.Sprintf("the server answers (%d times), but not to the handshake; it uses another client ID size or dnstt compatibility, or too many packets are lost", e.Answers)
+		reason = fmt.Sprintf("the server answers (%d times), but not to the handshake; it uses another client ID size or dnstt compatibility, too many packets are lost, or the resolver drops long names (see MaxQnameLen)", e.Answers)
 	case errors.Is(e.Err, errPaused): // it says for how long
 		return e.Err.Error()
 	case e.HTTPErrors > 0:

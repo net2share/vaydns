@@ -230,9 +230,10 @@ Default:
 Maximum total QNAME length in wire format.
 0 means the default.
 Many resolvers drop queries with longer names than the default.
-Some need even shorter ones, such as 80 or 60,
-which reduces upstream throughput;
-60 needs a tunnel domain of at most 10 characters.
+Some need even shorter ones, such as 80 or 61,
+which makes uploads much slower;
+61 needs a tunnel domain of at most 11 characters, or 14 with
+.Fl clientid-size Cm 2 .
 Default:
 .Cm 101
 (or
