@@ -6,6 +6,7 @@ import (
 	"io"
 	"net"
 	"os"
+	"runtime"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -196,8 +197,11 @@ func (f *forwarder) handle(ctx context.Context, local net.Conn, waited bool) {
 			early = newEarlyReader(local)
 			from = early
 			if waited && s != nil {
-				// Enough for what has arrived. The clock of Windows can be 16 ms behind.
-				early.wait(30 * time.Millisecond)
+				d := 10 * time.Millisecond // enough for what has arrived
+				if runtime.GOOS == "windows" {
+					d = 30 * time.Millisecond // its clock can be 16 ms behind
+				}
+				early.wait(d)
 			}
 		}
 		if s == nil && !f.wait(ctx, early, ready) {
