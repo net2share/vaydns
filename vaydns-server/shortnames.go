@@ -37,6 +37,9 @@ const (
 	// exist, it has not given up, but the network has failed.
 	outageTime = 300 * time.Millisecond
 
+	// For how long after a name of more than two labels a resolver may ask for others.
+	longTime = 10 * time.Minute
+
 	// After how many checks in a row with a name of at most two labels a resolver no
 	// longer counts as strict.
 	shortChecks = 5
@@ -55,6 +58,11 @@ const (
 // "qname-minimization strict" then gives up, because nothing can exist below such a
 // name (RFC 8020), or goes one label further each time the client repeats its query.
 // For it, short names exist without data. Then it goes on label by label at once.
+//
+// Clients use names of at most two labels, unless their -max-qname-len is above 101, as
+// with -dnstt-compat. Then every resolver asks for the whole name after the short one, and
+// both answers are equally fast. So until a resolver asks for a longer name, short names
+// exist, and nothing is learned from them.
 //
 // This is only for queries as strict BIND sends them, with type NS. Unbound and
 // PowerDNS ask with type A, and get several times slower when short names exist.
@@ -81,6 +89,7 @@ type minimiser struct {
 	asked   time.Time     // when its last query arrived
 	counted time.Time     // when givenUp last grew
 	short   int           // how many checks in a row had a name of at most two labels
+	long    time.Time     // when there was last a name of more than two labels
 }
 
 func newShortNames() *shortNames {
@@ -116,6 +125,12 @@ func (s *shortNames) exists(prefix dns.Name, qtype uint16, addr net.Addr, now ti
 		s.minimisers.Set(network, m, ttlcache.DefaultTTL)
 	}
 	m.asked = now
+	if len(prefix) > 1 { // the whole name has at least one label more
+		m.long = now
+	}
+	if now.Sub(m.long) > longTime {
+		return true
+	}
 	keys := s.keys(prefix)
 	if n := s.denied.names[keys[0]]; n != nil && !n.isOld() {
 		return false // the same answer as before
@@ -146,6 +161,9 @@ func (s *shortNames) isWhole(prefix dns.Name, addr net.Addr, now time.Time) {
 	s.removeOld(now)
 	if item := s.minimisers.Get(networkOf(addr)); item != nil {
 		item.Value().asked = now
+		if len(prefix) > 2 {
+			item.Value().long = now
+		}
 	}
 	var last *nameEntry // the longest one, which the resolver has asked for last
 	skipped, others := 0, false
@@ -168,7 +186,7 @@ func (s *shortNames) isWhole(prefix dns.Name, addr net.Addr, now time.Time) {
 	case last == nil:
 	case skipped > 0:
 		// No strict resolver does that.
-		*last.from = minimiser{since: now, asked: now}
+		*last.from = minimiser{since: now, asked: now, long: now}
 	case !others && len(prefix) <= 2:
 		// This says little: BIND 9.20 goes on after two labels, even if it is strict.
 		// But if there are only such names, it is not slow.

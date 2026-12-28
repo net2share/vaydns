@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jellydator/ttlcache/v3"
 	"github.com/net2share/vaydns/dns"
 	"github.com/net2share/vaydns/turbotunnel"
 )
@@ -19,6 +20,7 @@ type testResolver struct {
 	now    *time.Time
 	rtt    time.Duration
 	strict bool
+	sure   bool // whether it asks for the whole name only with the type of the client, as BIND does
 	qtype  uint16
 	addr   func() net.Addr
 
@@ -63,6 +65,9 @@ func (r *testResolver) resolve(labels int) bool {
 // query goes from short names to longer ones until it may ask for the whole one.
 func (r *testResolver) query(name dns.Name) bool {
 	for i := len(name) - 1; i >= 0; i-- {
+		if i == 0 && r.sure {
+			break
+		}
 		short := name[i:]
 		if until, ok := r.denied[short.String()]; ok && r.now.Before(until) {
 			continue // Unbound skips what it knows
@@ -79,7 +84,27 @@ func (r *testResolver) query(name dns.Name) bool {
 	return true
 }
 
-// A normal resolver is fastest when no short name exists.
+// With names of at most two labels, no resolver needs a second query of the client, neither a
+// normal nor a strict one, from the first name on.
+func TestShortNamesTwoLabels(t *testing.T) {
+	for _, strict := range []bool{false, true} {
+		for _, rtt := range []time.Duration{time.Millisecond, 200 * time.Millisecond, time.Second} {
+			r := newTestResolver(rtt, strict)
+			r.sure = true
+			for i := range 2000 {
+				if i%10 == 9 { // the answer gets lost, and the client gives up
+					r.names.exists(dns.Name{fmt.Appendf(nil, "lost%d", i)}, r.qtype, r.addr(), *r.now)
+				}
+				if !r.resolve(1+i%2) || r.tries != 1 || len(r.names.denied.names) > 0 {
+					t.Fatalf("strict %v, %v, name %d: %d queries of the client, %d short names do not exist", strict, rtt, i, r.tries, len(r.names.denied.names))
+				}
+			}
+		}
+	}
+}
+
+// A normal resolver is fastest when no short name exists. That is so as soon as it has asked for
+// a name of more than two labels, here with the whole name of two and type NS.
 func TestShortNamesNormalResolver(t *testing.T) {
 	for _, rtt := range []time.Duration{time.Millisecond, 200 * time.Millisecond, time.Second} {
 		for labels := 1; labels <= 4; labels++ {
@@ -88,7 +113,7 @@ func TestShortNamesNormalResolver(t *testing.T) {
 				if i%10 == 9 { // the answer gets lost, and the client gives up
 					r.names.exists(dns.Name{fmt.Appendf(nil, "lost%d", i)}, r.qtype, r.addr(), *r.now)
 				}
-				if !r.resolve(labels) || r.tries != 1 || r.nodata != 0 {
+				if !r.resolve(labels) || r.tries != 1 || r.nodata != 0 && labels > 1 && i > 0 {
 					t.Fatalf("%v, name %d with %d labels: %d queries of the client, %d short names exist", rtt, i, labels, r.tries, r.nodata)
 				}
 			}
@@ -154,7 +179,7 @@ func TestShortNamesMixed(t *testing.T) {
 				}
 			}
 			t.Logf("same type: %v, 1 of %d strict: %d of %d normal ones slower, %d of %d strict ones too", sameType, share+1, slower, n, failed, total)
-			if slower > 0 || !sameType && failed > 20 {
+			if slower > 1 || !sameType && failed > 20 { // the first one shows that there are long names
 				t.Errorf("same type: %v, 1 of %d strict: %d of %d normal ones slower, %d of %d strict ones too", sameType, share+1, slower, n, failed, total)
 			}
 		}
@@ -201,11 +226,61 @@ func TestShortNames(t *testing.T) {
 		}
 		noWhole(fmt.Sprint("n", n), addr)
 	}
-	begin := func() { s = newShortNames() }
+	begin := func() { // both resolvers have asked for longer names
+		s = newShortNames()
+		for _, addr := range []net.Addr{a, b} {
+			s.minimisers.Set(networkOf(addr), &minimiser{givenUp: 1, long: now.Add(1000 * time.Hour)}, ttlcache.DefaultTTL)
+		}
+	}
 
 	// The domain itself always exists.
 	begin()
 	exists("", a, true)
+
+	// Without names of more than two labels, short names exist, also when a client repeats its
+	// query, and nothing is learned from them.
+	s = newShortNames()
+	for i := range 10 {
+		for range 2 {
+			exists(fmt.Sprint("x", i), a, true)
+			now = now.Add(outageTime)
+		}
+		if i%2 == 0 {
+			whole(fmt.Sprint("w.x", i))
+		}
+		now = now.Add(followTime)
+	}
+	// The first short name of two labels shows that there are longer ones, but only for this
+	// network. Then it takes two names given up, as for a new resolver.
+	exists("x", b, true)
+	exists("w.x", a, false)
+	exists("w.x", b, false)
+	exists("p", a, false)
+	exists("o", a, false)
+	now = now.Add(outageTime)
+	exists("o", a, false)
+	now = now.Add(followTime - outageTime)
+	if m := s.minimisers.Get(networkOf(a)).Value(); m.givenUp != 1 || m.strict {
+		t.Errorf("%d names given up at the beginning, strict %v", m.givenUp, m.strict)
+	}
+	now = now.Add(time.Millisecond)
+	exists("y", a, true)
+	// That counts for longTime. What was learned stays longer.
+	now = now.Add(longTime - followTime - time.Millisecond)
+	exists("c", a, false) // the check
+	exists("c", b, false)
+	now = now.Add(time.Millisecond)
+	exists("d", a, true)
+	exists("d", b, true)
+	now = now.Add(2 * followTime)
+	whole("t.u.v") // a whole name of three labels also shows that there are such names
+	exists("e", b, true)
+	exists("e", a, false) // the next check
+	whole("k.l.e")        // it is a normal one now
+	now = now.Add(longTime)
+	exists("f", a, false)
+	now = now.Add(time.Millisecond)
+	exists("g", a, true)
 
 	// Two names given up, and only for this network.
 	begin()
@@ -406,7 +481,7 @@ func TestShortNames(t *testing.T) {
 	begin()
 	for i := range 3 * maxNames {
 		ip := binary.BigEndian.AppendUint32(nil, uint32(i)<<8)
-		s.exists(dns.Name{fmt.Append(nil, i)}, dns.RRTypeNS, &net.UDPAddr{IP: ip}, now)
+		s.exists(dns.Name{fmt.Append(nil, i), []byte("x")}, dns.RRTypeNS, &net.UDPAddr{IP: ip}, now)
 		s.isWhole(dns.Name{fmt.Append(nil, i, "w")}, &net.UDPAddr{IP: ip}, now)
 	}
 	for _, table := range []*nameTable{&s.denied, &s.whole} {
@@ -415,7 +490,7 @@ func TestShortNames(t *testing.T) {
 		}
 	}
 	now = now.Add(2 * wholeTime)
-	exists("x", a, false)
+	exists("w.x", a, false)
 	if len(s.denied.queue) != 1 || len(s.whole.queue) != 0 || len(s.denied.names) != 1 || len(s.whole.names) != 0 {
 		t.Errorf("%d and %d names are left", len(s.denied.queue), len(s.whole.queue))
 	}
