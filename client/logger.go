@@ -5,11 +5,12 @@ import (
 	"fmt"
 	"log/slog"
 	"runtime"
-	"runtime/debug"
 	"sync"
 	"time"
 
 	log "github.com/sirupsen/logrus"
+
+	"github.com/net2share/vaydns/internal/survive"
 )
 
 // logger is where a tunnel logs to: Tunnel.Logger for Connect, Dial and Serve, and also for
@@ -60,14 +61,23 @@ func connectionLogf(l logger) func(format string, args ...any) {
 	return l.Warnf
 }
 
-// logPanic logs that a function of the program has panicked with v.
-func logPanic(l logger, name string, v any) {
+// logPanic logs that a function of the program, or another part, has panicked with v.
+func logPanic(l logger, name string, v any, stack string) {
 	const format = "panic in %s: %v\n%s"
 	if l, ok := l.(slogLogger); ok {
-		l.log(slog.LevelError, format, []any{name, v, debug.Stack()})
+		l.log(slog.LevelError, format, []any{name, v, stack})
 		return
 	}
-	l.Errorf(format, name, v, debug.Stack())
+	l.Errorf(format, name, v, stack)
+}
+
+var answerPanics rarely
+
+// logAnswerPanic is for a panic that an answer has caused. The tests replace it.
+var logAnswerPanic = func(l logger, v any) {
+	if answerPanics.ok() { // the stack takes much longer than an answer
+		logPanic(l, "the handling of an answer, which was dropped; please report it", survive.Reason(v), survive.Stack())
+	}
 }
 
 // logger returns where to log what belongs to the tunnel.

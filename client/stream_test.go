@@ -8,6 +8,7 @@ import (
 	"net"
 	"os"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -22,8 +23,19 @@ func TestMain(m *testing.M) {
 	flag.Parse()
 	skip := flag.Lookup("test.skip").Value
 	skip.Set(strings.TrimPrefix(skip.String()+"|TestStreamConn/RacyWrite", "|"))
+	// A panic in the receiving loop has to end the test, not only an answer.
+	original := logAnswerPanic
+	logAnswerPanic = func(l logger, v any) {
+		if !panicExpected.Load() {
+			panic(v)
+		}
+		original(l, v)
+	}
 	os.Exit(m.Run())
 }
+
+// panicExpected is for tests that cause panics.
+var panicExpected atomic.Bool
 
 func TestStreamConn(t *testing.T) {
 	nettest.TestConn(t, func() (c1, c2 net.Conn, stop func(), err error) {

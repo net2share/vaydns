@@ -6,6 +6,8 @@ import (
 	"time"
 
 	log "github.com/sirupsen/logrus"
+
+	"github.com/net2share/vaydns/internal/survive"
 )
 
 // warnInterval limits the warnings that whoever sends packets to the server can
@@ -22,14 +24,31 @@ type limitedWarning struct {
 // log logs a message with logf, but not more often than w.interval. The other
 // messages are logged at debug level.
 func (w *limitedWarning) log(logf func(string, ...interface{}), format string, args ...interface{}) {
+	if w.ok() {
+		logf(format, args...)
+	} else {
+		log.Debugf(format, args...)
+	}
+}
+
+// ok returns whether to log a message now.
+func (w *limitedWarning) ok() bool {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	if time.Since(w.last) < cmp.Or(w.interval, warnInterval) {
-		log.Debugf(format, args...)
-		return
+		return false
 	}
-	logf(format, args...)
 	w.last = time.Now()
+	return true
+}
+
+var panicWarning limitedWarning
+
+// logPanic is for a panic that a query has caused. The tests replace it.
+var logPanic = func(v any) {
+	if panicWarning.ok() { // the stack takes much longer than a query
+		log.Errorf("mistake in the program, please report it; a query was dropped: %s%s", survive.Reason(v), survive.Stack())
+	}
 }
 
 // For responses that could not be sent.

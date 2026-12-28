@@ -6,7 +6,6 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/net2share/vaydns/dns"
 	"github.com/net2share/vaydns/internal/datagram"
 )
 
@@ -174,19 +173,8 @@ func (c *UDPPacketConn) recvKept(s *keptSocket) {
 			return
 		}
 
-		resp, err := dns.MessageFromWireFormat(buf[:n])
-		if err != nil {
-			c.forgedStats.logger().Debugf("udp worker: MessageFromWireFormat: %v", err)
-			continue
-		}
-		if rcode := resp.Flags & 0x000f; rcode != dns.RcodeNoError {
-			if c.ignoreErrors {
-				c.forgedStats.Record(rcode)
-				continue
-			}
-			c.forgedStats.logger().Debugf("udp worker: passing through error response (rcode=%d)", rcode)
-		} else if isAnswer := c.isAnswer.Load(); c.ignoreErrors && isAnswer != nil && !(*isAnswer)(&resp) {
-			c.forgedStats.Record(dns.RcodeNoError)
+		id, ok := c.usable(buf[:n])
+		if !ok {
 			continue
 		}
 		s.silent.Store(0)
@@ -194,7 +182,7 @@ func (c *UDPPacketConn) recvKept(s *keptSocket) {
 
 		s.mu.Lock()
 		for i, query := range s.waiting {
-			if query.id == resp.ID {
+			if query.id == id {
 				query.answered.Store(true)
 				close(query.done)
 				s.waiting = append(s.waiting[:i], s.waiting[i+1:]...)
