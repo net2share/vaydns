@@ -83,6 +83,31 @@ func TestPauseWhileProgramWaits(t *testing.T) {
 	}
 }
 
+// A program that gives up a moment after it has connected must not keep the next one
+// from being noticed.
+func TestPauseAfterProgramHasGivenUp(t *testing.T) {
+	const long = 10 * time.Second
+	for i := range 20 {
+		t.Run(fmt.Sprintf("after %d ms", 5*i), func(t *testing.T) {
+			t.Parallel()
+			l := newTestListener(t, 50*time.Millisecond)
+			first := program(t, l, "")
+			start := time.Now()
+			time.AfterFunc(time.Duration(5*i)*time.Millisecond, func() { first.Close() })
+			time.AfterFunc(300*time.Millisecond, func() {
+				if next, err := net.Dial("tcp", l.Addr().String()); err == nil {
+					defer next.Close()
+					time.Sleep(long)
+				}
+			})
+			l.pause(context.Background(), long)
+			if d := time.Since(start); d >= long {
+				t.Errorf("a pause of %v", d)
+			}
+		})
+	}
+}
+
 func TestShortestPause(t *testing.T) {
 	for minDelay, expected := range map[time.Duration]time.Duration{
 		time.Millisecond: 5 * time.Second,
