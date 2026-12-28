@@ -11,17 +11,28 @@ import (
 // nothing depends on the checks of kcp-go, which are not the same on every system.
 // kcp-go has other packet types of its own, which no client or server sends.
 func Valid(p []byte) bool {
+	return rest(p) >= 0
+}
+
+// Exact reports whether p is valid and ends with its last segment, as all packets do that
+// KCP sends.
+func Exact(p []byte) bool {
+	return rest(p) == 0
+}
+
+// rest returns how many bytes follow the last segment of p, or -1 if p is not valid.
+func rest(p []byte) int {
 	// The fifth byte is the command of the first segment.
 	if len(p) < kcp.IKCP_OVERHEAD || p[4] < kcp.IKCP_CMD_PUSH || p[4] > kcp.IKCP_CMD_WINS {
-		return false
+		return -1
 	}
 	for len(p) >= kcp.IKCP_OVERHEAD {
 		length := binary.LittleEndian.Uint32(p[20:])
 		p = p[kcp.IKCP_OVERHEAD:]
 		if uint64(length) > uint64(len(p)) {
-			return false
+			return -1
 		}
 		p = p[length:]
 	}
-	return true
+	return len(p)
 }

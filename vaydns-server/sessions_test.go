@@ -71,10 +71,17 @@ type clientConn struct {
 	deaf   atomic.Bool
 	gone   atomic.Bool
 	closed chan struct{}
+	clock  time.Duration // how much earlier than the test its program was started
 }
 
 func (c *clientConn) WriteTo(p []byte, _ net.Addr) (int, error) {
 	if !c.gone.Load() {
+		for rest := p; c.clock > 0 && len(rest) >= kcp.IKCP_OVERHEAD; {
+			if rest[4] == kcp.IKCP_CMD_PUSH {
+				binary.LittleEndian.PutUint32(rest[8:], binary.LittleEndian.Uint32(rest[8:])+uint32(c.clock.Milliseconds()))
+			}
+			rest = rest[kcp.IKCP_OVERHEAD+int(binary.LittleEndian.Uint32(rest[20:])):]
+		}
 		queueKCP(c.srv.ttConn, p, c.id)
 	}
 	return len(p), nil

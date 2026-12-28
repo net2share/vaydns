@@ -10,7 +10,6 @@ cd "$(dirname "$0")"
 
 # All versions. That of Alpine decides those of BIND, Unbound and Knot Resolver.
 export RELEASE="${RELEASE:-v0.2.9}"
-export RELEASE_CLIENTID_SIZE=2 # its default; 4 since v0.3.0
 export DNSTT=v1.20260501.0
 export GOLANG=1.27-alpine
 export ALPINE=3.25.1
@@ -74,15 +73,15 @@ check_all() {
     fi
 }
 
-servers=(server-default server-sized server-released server-compat server-dnstt server-a server-aaaa server-tcp)
+servers=(server-default server-released server-compat server-dnstt server-a server-aaaa server-tcp)
 bind=192.0.2.11 unbound=192.0.2.12 knot=192.0.2.13
 client="vaydns-client -pubkey-file /keys/server.pub"
-size="-clientid-size $RELEASE_CLIENTID_SIZE"
+size="-clientid-size 2" # the default of the last release; 4 since v0.3.0
 for resolver in bind unbound knot; do
     udp="-udp ${!resolver}:53"
     tunnel "client current, server current, $resolver" client "$client $udp -domain default.example.com -listen"
     tunnel "client current, server current, $resolver, TCP" client "$client -tcp ${!resolver}:53 -domain default.example.com -listen"
-    tunnel "client $RELEASE, server current, $resolver" client-released "$client $udp -domain sized.example.com -listen"
+    tunnel "client $RELEASE, server current, $resolver" client-released "$client $udp -domain default.example.com -listen"
     tunnel "client dnstt, server current, $resolver" client-released "dnstt-client $udp -pubkey-file /keys/server.pub compat.example.com"
     [ $resolver = knot ] && continue # after timeouts, it gives up a server without DNS over TCP
     tunnel "client current, server $RELEASE, $resolver" client "$client $udp $size -domain released.example.com -listen"

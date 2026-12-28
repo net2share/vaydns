@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"io"
+	"math/rand/v2"
 	"net"
 	"slices"
 	"sync"
@@ -48,6 +49,18 @@ const (
 	// session. A new client starts at 0, and its first packets may arrive in
 	// another order. Higher ones are left over from a session that is over.
 	maxFirstSN = 16
+
+	// How often to ask whether the client of a replaced session still uses it, and how
+	// long to wait before asking again.
+	maxAsked = 3
+	askAgain = time.Second
+
+	// Two sessions whose programClocks differ by less than sameClock may be of one program.
+	// The packets of a new session can wait behind those of an old one, but not longer than
+	// a handshake may take. And the clock of a phone stands still while it sleeps, so only
+	// packets of the last clockTime count.
+	clockTime = defaultHandshakeTimeout
+	sameClock = 2 * defaultHandshakeTimeout
 )
 
 // errTooManyPending ends a session that made room for a newer one.
@@ -88,14 +101,22 @@ type sessionPacketConn struct {
 func (c sessionPacketConn) ReadFrom(p []byte) (int, net.Addr, error) {
 	for {
 		n, addr, err := c.QueuePacketConn.ReadFrom(p)
-		if a, ok := addr.(sessionAddr); ok && !c.sessions.seen(a) {
+		if a, ok := addr.(sessionAddr); ok {
+			if a.clientID.Len() < turbotunnel.DefaultClientIDSize {
+				c.sessions.updateClock(a, p[:n])
+			}
+			if c.sessions.seen(a) {
+				return n, addr, err
+			}
+			// First, because a client takes the question for a sign that we have its session.
+			isReplaced := c.isReplaced(a, p[:n])
 			if wasOpen(p[:n]) {
 				c.sayLost(a)
 				continue
 			}
 			// kcp-go opens a session for any packet of one that it does not
 			// have.
-			if !opensSession(p[:n]) {
+			if isReplaced || !opensSession(p[:n]) {
 				continue
 			}
 		}
@@ -137,6 +158,110 @@ func (c sessionPacketConn) WriteTo(p []byte, addr net.Addr) (int, error) {
 	return c.QueuePacketConn.WriteTo(p, addr)
 }
 
+// isReplaced returns whether a newer session with the same short ClientID has replaced the
+// one that the packet p belongs to. If that is of another client, it logs a warning.
+//
+// The packet alone does not tell this. It can be a late one of a client that has ended, or of
+// one that has started over with its old ClientID, as those before v0.2.5 do. So this asks the
+// client: it sends a segment again that the client has, and only a program that still has the
+// session acknowledges it, with the number that we have put into the place of the time. This
+// can still be the program of the newer session: up to v0.2.9, the library keeps the old one
+// when a program connects again without closing it. Then both have the same clock.
+func (c sessionPacketConn) isReplaced(addr sessionAddr, p []byte) bool {
+	t := c.sessions
+	t.mu.Lock()
+	timer := t.timers[t.established[addr.clientID]]
+	if timer == nil || timer.replaced == nil || timer.replaced.addr != addr {
+		t.mu.Unlock()
+		return false
+	}
+	r, now := timer.replaced, time.Since(t.start)
+	r.clock.update(p, now)
+	r.isUsed = r.isUsed || r.asked > 0 && acknowledges(p, r.number)
+	isOther := false
+	if r.isUsed && !r.isDecided && r.clock.isKnown(now) && timer.clock.isKnown(now) {
+		r.isDecided, isOther = true, r.clock.differsFrom(timer.clock)
+	}
+	queue := c.OutgoingQueue(addr.clientID) // with room in it, WriteTo does not block
+	ask := !r.isUsed && r.asked < maxAsked && time.Since(r.lastAsked) >= askAgain && len(queue) <= cap(queue)/2
+	if ask {
+		r.asked++
+		r.lastAsked = time.Now()
+	}
+	t.mu.Unlock()
+	if isOther {
+		t.sameIDWarning.log(log.Warnf, "two clients have the same client ID of %d bytes, so the older one has to reconnect; if you have many clients, set -clientid-size %d, but then clients before v0.3.0 can only connect if they set it too",
+			addr.clientID.Len(), turbotunnel.DefaultClientIDSize)
+	}
+	if ask {
+		c.QueuePacketConn.WriteTo(question(addr.conv, r.number), addr.clientID)
+	}
+	return true
+}
+
+// programClock is the clock of a client. kcp-go writes the milliseconds since the start of
+// its program into every segment with data, so all sessions of a program have the same.
+type programClock struct {
+	behind  uint32        // our clock minus that of the client, for the packet with the shortest delay
+	arrived time.Duration // when that packet arrived, by our clock, or 0
+}
+
+// update is for a packet that has arrived now.
+func (c *programClock) update(p []byte, now time.Duration) {
+	for len(p) >= kcp.IKCP_OVERHEAD {
+		if p[4] == kcp.IKCP_CMD_PUSH { // an acknowledgement has the time of our packet
+			behind := uint32(now.Milliseconds()) - binary.LittleEndian.Uint32(p[8:])
+			if !c.isKnown(now) || int32(behind-c.behind) < 0 {
+				c.behind, c.arrived = behind, now
+			}
+			return
+		}
+		p = p[kcp.IKCP_OVERHEAD+int(binary.LittleEndian.Uint32(p[20:])):]
+	}
+}
+
+// updateClock is for a packet of a session, if that is open.
+func (t *sessionTable) updateClock(addr sessionAddr, p []byte) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if timer := t.timers[t.open[addr]]; timer != nil {
+		timer.clock.update(p, time.Since(t.start))
+	}
+}
+
+func (c programClock) isKnown(now time.Duration) bool {
+	return c.arrived != 0 && now-c.arrived <= clockTime
+}
+
+func (c programClock) differsFrom(d programClock) bool {
+	difference := time.Duration(int32(c.behind-d.behind)) * time.Millisecond
+	return difference.Abs() >= sameClock
+}
+
+// question returns a KCP segment that every client has had already, the first one, but
+// without data and with number as the time.
+func question(conv, number uint32) []byte {
+	p := make([]byte, kcp.IKCP_OVERHEAD)
+	binary.LittleEndian.PutUint32(p, conv)
+	p[4] = kcp.IKCP_CMD_PUSH
+	binary.LittleEndian.PutUint16(p[6:], 32) // the window; 0 would stop the client
+	binary.LittleEndian.PutUint32(p[8:], number)
+	return p
+}
+
+// acknowledges returns whether p, a packet that queueKCP has let through, has the answer to
+// the question with number.
+func acknowledges(p []byte, number uint32) bool {
+	for len(p) >= kcp.IKCP_OVERHEAD {
+		if p[4] == kcp.IKCP_CMD_ACK && binary.LittleEndian.Uint32(p[8:]) == number &&
+			binary.LittleEndian.Uint32(p[kcp.IKCP_SN_OFFSET:]) == 0 {
+			return true
+		}
+		p = p[kcp.IKCP_OVERHEAD+int(binary.LittleEndian.Uint32(p[20:])):]
+	}
+	return false
+}
+
 // sessionTable tracks the sessions of a server. A session is pending until the
 // client's handshake message has checked out, then accepted until the client
 // has sent data, and established after that. Only then does it replace the one
@@ -148,6 +273,7 @@ func (c sessionPacketConn) WriteTo(p []byte, addr net.Addr) (int, error) {
 // maxStalledSilence. An accepted one ends when it has not been established after
 // maxSilence.
 type sessionTable struct {
+	start             time.Time // of our clock for programClock
 	maxSilence        time.Duration
 	maxStalledSilence time.Duration
 	mu                sync.Mutex
@@ -159,6 +285,7 @@ type sessionTable struct {
 	timers            map[*kcp.UDPSession]*readTimer // of accepted and established ones
 
 	handshakeWarning limitedWarning // for sessions without a Noise handshake
+	sameIDWarning    limitedWarning // for clients with the same short ClientID
 
 	// The constants of the same names, which tests shorten.
 	sessionEndTimeout, finishedTimeout time.Duration
@@ -171,6 +298,21 @@ type readTimer struct {
 	waiting bool      // smux waits for data
 	since   time.Time // when it began to
 	closer  io.Closer // the smux session, or the KCP one until there is one
+
+	// Only for short ClientIDs.
+	clock    programClock
+	replaced *replacedSession // by this session
+}
+
+// replacedSession is a session that a newer one with the same ClientID has ended.
+type replacedSession struct {
+	addr      sessionAddr
+	number    uint32 // of the question whether its client still uses it
+	asked     int    // how often
+	lastAsked time.Time
+	isUsed    bool // the answer
+	clock     programClock
+	isDecided bool // whether that is another client
 }
 
 // handover is under way while a ClientID has an accepted session and an older
@@ -187,6 +329,7 @@ type handover struct {
 
 func newSessionTable(idleTimeout time.Duration) *sessionTable {
 	return &sessionTable{
+		start: time.Now(),
 		// Clients up to v0.2.9 give up a session after one to two idle timeouts. They
 		// cannot tell when the server has, so it must not do so earlier.
 		maxSilence:        2 * idleTimeout,
@@ -312,6 +455,9 @@ func (t *sessionTable) establish(conn *kcp.UDPSession) {
 		take(&t.accepted, conn)
 		if previous := t.established[addr.clientID]; previous != nil {
 			older = append(older, previous)
+			if a, ok := previous.RemoteAddr().(sessionAddr); ok && a.clientID.Len() < turbotunnel.DefaultClientIDSize {
+				t.timers[conn].replaced = &replacedSession{addr: a, number: rand.Uint32()}
+			}
 		}
 		t.established[addr.clientID] = conn
 		t.endHandover(addr.clientID, conn)
