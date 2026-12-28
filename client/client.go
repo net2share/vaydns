@@ -328,18 +328,43 @@ func (ts *TunnelServer) findsIDSize() bool {
 	return !ts.DnsttCompat && ts.ClientIDSize <= 0
 }
 
+// shortQnameLen is a MaxQnameLen for resolvers that drop names of more than 60 characters.
+const shortQnameLen = 61
+
 // whatToCheck returns what may be wrong if the client has never reached the server.
 func (ts *TunnelServer) whatToCheck() string {
 	const same = "check that the server is running and has the same domain, public key"
 	if ts.DnsttCompat {
 		return same + " and dnstt compatibility"
 	}
+	var hint string
 	if ts.findsIDSize() {
-		return fmt.Sprintf(same+", record type and client ID size %d (or %d, as before v0.3.0; the client tries both), and no dnstt compatibility",
+		hint = fmt.Sprintf(same+", record type and client ID size %d (or %d, as before v0.3.0; the client tries both), and no dnstt compatibility",
 			DefaultClientIDSize, oldClientIDSize)
+	} else {
+		hint = fmt.Sprintf(same+", record type and client ID size %d (the default is %d, and 2 before v0.3.0), and no dnstt compatibility",
+			ts.wireConfig().ClientIDSize, DefaultClientIDSize)
 	}
-	return fmt.Sprintf(same+", record type and client ID size %d (the default is %d, and 2 before v0.3.0), and no dnstt compatibility",
-		ts.wireConfig().ClientIDSize, DefaultClientIDSize)
+	return hint + ts.aboutLongNames()
+}
+
+// aboutLongNames returns what to try if the resolver drops long names, for the end of
+// whatToCheck. It is empty if the names are already short.
+func (ts *TunnelServer) aboutLongNames() string {
+	if ts.effectiveMaxQnameLen() <= shortQnameLen {
+		return ""
+	}
+	const some = "; some resolvers drop long names: try "
+	fits := func(wireConfig turbotunnel.WireConfig) bool {
+		return DNSNameCapacity(ts.Addr, shortQnameLen, ts.MaxNumLabels)-wireConfig.DataOverhead() >= minMTU
+	}
+	switch {
+	case fits(ts.wireConfig()):
+		return fmt.Sprintf(some+"a maximum QNAME length of %d", shortQnameLen)
+	case fits(turbotunnel.WireConfig{ClientIDSize: oldClientIDSize}):
+		return fmt.Sprintf(some+"a maximum QNAME length of %d with client ID size %d, if the server accepts it", shortQnameLen, oldClientIDSize)
+	}
+	return some + "a tunnel with a shorter domain"
 }
 
 // effectiveMaxQnameLen returns the max QNAME length, applying dnstt defaults.

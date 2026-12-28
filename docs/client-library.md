@@ -188,8 +188,8 @@ A `ConnectError` counts what came back:
 | `REFUSED` | The resolver does not work for you, or not for this domain. |
 | `Other` | The answers do not come from the tunnel server: they are forged, or the resolver does not support the record type. |
 | `HTTPErrors` | The DoH resolver answers, but not with a DNS message: 403 or 429 if it refuses you or so many requests, 502 or 504 if it gets no answer from the server. With 404 or a web page, there is no resolver at this address, or the network wants its users to log in first. `ResolverErr` has the last one. |
-| `Answers`, not `Acknowledged` | The server answers, but does not understand the client: the dnstt mode is different, or the client ID size (with `ClientIDSize` 0, the client understands servers with 4 and with 2 bytes). Or many packets are lost. |
-| `Acknowledged` | The server has received the handshake, but its answer has not arrived: the public key is wrong, or many packets are lost. |
+| `Answers`, not `Acknowledged` | The server answers, but does not understand the client: the dnstt mode is different, or the client ID size (with `ClientIDSize` 0, the client understands servers with 4 and with 2 bytes). Or many packets are lost, or the resolver drops long names (see `MaxQnameLen`). |
+| `Acknowledged` | The server has received the handshake, but its answer has not arrived: the public key is wrong, or many packets are lost, or the resolver drops long names (see `MaxQnameLen`). |
 
 ```go
 tunnel := &client.Tunnel{TunnelServer: server}
