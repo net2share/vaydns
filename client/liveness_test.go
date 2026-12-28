@@ -437,6 +437,31 @@ func TestServerLost(t *testing.T) {
 	}
 }
 
+// The clock of Windows can stand still for 16 ms. What happens in the first moment must not
+// be noted as 0, which means that the server has not lost the session, and that smux does
+// not wait for data.
+func TestLivenessInFirstMoment(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) { // the clock stands still until all goroutines wait
+		tunnel := new(Tunnel)
+		newQuietSession(t, tunnel)
+		tunnel.live.serverLost()
+		tunnel.live.lost.Store(0) // as if a packet of the session had arrived
+		time.Sleep(2 * tunnel.live.lostTime)
+		if tunnel.smuxSession.IsClosed() {
+			t.Error("closed although the server is still there")
+		}
+
+		live := newLiveness()
+		local, remote := net.Pipe()
+		defer remote.Close()
+		go liveChannel{local, live}.Read(make([]byte, 1))
+		time.Sleep(time.Minute)
+		if left, _ := live.left(time.Minute, 0); left > 0 {
+			t.Errorf("goes on for %v after a minute without data", left)
+		}
+	})
+}
+
 // A quiet session may get nothing else until the next keepalive.
 func TestLostTime(t *testing.T) {
 	for _, test := range []struct {
