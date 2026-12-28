@@ -903,6 +903,7 @@ func (t *Tunnel) openSmux(rw io.ReadWriteCloser, live *liveness) (*smux.Session,
 	if err != nil {
 		return nil, fmt.Errorf("opening smux session: %v", err)
 	}
+	live.begin(sess, t.effectiveKeepAlive())
 	go live.watch(sess, t.maxSilence())
 	return sess, nil
 }

@@ -803,6 +803,69 @@ func TestLeftoverPackets(t *testing.T) {
 	expect("after the session", false)
 }
 
+// A client that has got data in a session that is not open any more is told so. Its
+// packets do not open another one.
+func TestSayLost(t *testing.T) {
+	ttConn := turbotunnel.NewQueuePacketConn(turbotunnel.DummyAddr{}, 0, 64, "")
+	defer ttConn.Close()
+	table := newSessionTable(time.Minute)
+	conn := sessionPacketConn{ttConn, table}
+	const conv = 0x01020304
+	queue := ttConn.OutgoingQueue(turbotunnel.ClientID("ab"))
+	// send returns whether KCP gets p, and the answer.
+	send := func(p []byte) (passes bool, answer string) {
+		t.Helper()
+		queueKCP(ttConn, p, "ab")
+		queueKCP(ttConn, firstPacket(99), "cd") // passes always
+		buf := make([]byte, 100)
+		if _, _, err := conn.ReadFrom(buf); err != nil {
+			t.Fatal(err)
+		}
+		if passes = binary.LittleEndian.Uint32(buf) == conv; passes {
+			conn.ReadFrom(buf)
+		}
+		select {
+		case p := <-queue:
+			answer = string(p)
+		default:
+		}
+		return passes, answer
+	}
+	const push, ack, ask = kcp.IKCP_CMD_PUSH, kcp.IKCP_CMD_ACK, kcp.IKCP_CMD_WASK
+	const lost = "\x04\x03\x02\x01"
+	data := kcpSegment(conv, push, 1000, 7, 10)
+	for _, test := range []struct {
+		name   string
+		p      []byte
+		passes bool
+		answer string
+	}{
+		{"data", data, false, lost},
+		{"early data", kcpSegment(conv, push, 1, 7, 10), false, lost},
+		{"data after 2^31 segments", kcpSegment(conv, push, 1000, 1<<31, 10), false, lost},
+		{"window probe", kcpSegment(conv, ask, 0, 7, 0), false, lost},
+		{"acknowledgement", kcpSegment(conv, ack, 6, 7, 0), false, lost},
+		{"acknowledgement and data", append(kcpSegment(conv, ack, 6, 7, 0), data...), false, lost},
+		// The client has got nothing, so there may never have been a session.
+		{"data, nothing confirmed", kcpSegment(conv, push, 1000, 0, 10), false, ""},
+		{"acknowledgement, nothing confirmed", kcpSegment(conv, ack, 0, 0, 0), false, ""},
+		{"first data", kcpSegment(conv, push, 0, 0, 10), true, ""},
+	} {
+		if passes, answer := send(test.p); passes != test.passes || answer != test.answer {
+			t.Errorf("%s: %v, %x", test.name, passes, answer)
+		}
+	}
+
+	ttConn.WriteTo([]byte("of a newer session"), turbotunnel.ClientID("ab"))
+	if _, answer := send(data); answer != "of a newer session" || len(queue) != 0 {
+		t.Errorf("got %q and %d more", answer, len(queue))
+	}
+	table.add(newTestSession(t, sessionAddr{"ab", conv}))
+	if passes, answer := send(data); !passes || answer != "" {
+		t.Errorf("open session: %v, %x", passes, answer)
+	}
+}
+
 // A client that goes on after the server has ended its session does not get
 // another one.
 func TestNoSessionForLeftoverPackets(t *testing.T) {

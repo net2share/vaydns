@@ -368,3 +368,94 @@ func TestIdleTunnelRests(t *testing.T) {
 		}
 	})
 }
+
+// newQuietSession starts an smux session with a server that says nothing.
+func newQuietSession(t *testing.T, tunnel *Tunnel) {
+	clientConn, serverConn := net.Pipe()
+	go io.Copy(io.Discard, serverConn)
+	tunnel.noiseChannel, tunnel.live, tunnel.IdleTimeout = clientConn, newLiveness(), time.Hour
+	t.Cleanup(func() { tunnel.Close(); serverConn.Close() })
+	if err := withSettings(tunnel).InitiateSmuxSession(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// The session ends when the server does not have it, unless the server is still there.
+func TestServerLost(t *testing.T) {
+	addr := turbotunnel.DummyAddr{}
+	const conv, wait = 0x01020304, time.Second
+	const lost, ack = 0, kcp.IKCP_CMD_ACK
+	type packet struct {
+		cmd  byte // or lost
+		conv uint32
+	}
+	for _, test := range []struct {
+		name    string
+		packets []packet
+		closed  bool
+	}{
+		{"lost", []packet{{lost, conv}}, true},
+		{"another session", []packet{{lost, conv + 1}}, false},
+		{"still there", []packet{{lost, conv}, {ack, conv}}, false},
+		{"another one is there", []packet{{lost, conv}, {ack, conv + 1}}, true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+			tunnel := new(Tunnel)
+			newQuietSession(t, tunnel)
+			tunnel.live.conv.Store(conv)
+			tunnel.live.lostTime = wait
+			queue := turbotunnel.NewQueuePacketConn(addr, 0, 16, "")
+			defer queue.Close()
+			go func() {
+				for err := error(nil); err == nil; {
+					_, _, err = livePacketConn{queue, tunnel.live}.ReadFrom(make([]byte, 100))
+				}
+			}()
+			for start := time.Now(); test.closed || time.Since(start) < 2*wait; {
+				for _, packet := range test.packets { // again and again
+					p := binary.LittleEndian.AppendUint32(nil, packet.conv)
+					if packet.cmd != lost {
+						p = append(p, packet.cmd)
+						p = append(p, make([]byte, kcp.IKCP_OVERHEAD-len(p))...)
+					}
+					queue.QueueIncoming(p, addr)
+				}
+				select {
+				case <-tunnel.smuxSession.CloseChan():
+					if d := time.Since(start); !test.closed || d < wait {
+						t.Errorf("closed after %v", d)
+					}
+					return
+				case <-time.After(wait / 4):
+				}
+				if time.Since(start) > 20*time.Second {
+					t.Fatal("still open")
+				}
+			}
+		})
+	}
+}
+
+// A quiet session may get nothing else until the next keepalive.
+func TestLostTime(t *testing.T) {
+	for _, test := range []struct {
+		tunnel   *Tunnel
+		expected time.Duration
+	}{
+		{&Tunnel{}, 3 * time.Second},
+		{&Tunnel{KeepAlive: 10 * time.Second}, 10 * time.Second},
+		{&Tunnel{TunnelServer: TunnelServer{DnsttCompat: true}}, DnsttKeepAlive},
+	} {
+		newQuietSession(t, test.tunnel)
+		if d := test.tunnel.live.lostTime; d != test.expected {
+			t.Errorf("KeepAlive %v: %v, expected %v", test.tunnel.effectiveKeepAlive(), d, test.expected)
+		}
+	}
+
+	live := newLiveness() // during the handshake, there is no session to end
+	live.serverLost()
+	if live.lost.Load() != 0 {
+		t.Error("the end of the session was noted without a session")
+	}
+}
