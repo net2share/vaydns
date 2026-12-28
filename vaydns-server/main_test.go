@@ -75,7 +75,7 @@ func TestStart(t *testing.T) {
 		{"-record-type cname -domain " + strings.Repeat("abcdefg.", 14) + "abcdefg", "too long", false},
 		{"-mtu 382 -record-type caa", "-mtu must be at least 383 with -record-type caa", false},
 		{"-mtu -1000000000 -record-type null", "-mtu must be at least 376 with -record-type null", false},
-		{"-dnstt-compat", started, true},
+		{"-dnstt-compat", "effective MTU 932", true},
 		// The defaults with -dnstt-compat are 10s and 2m.
 		{"-dnstt-compat -keepalive 10s", started, true},
 		{"-dnstt-compat -keepalive 2m", "-keepalive (2m0s) must be less than -idle-timeout (2m0s)", false},
