@@ -69,7 +69,6 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
-	"sort"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -1485,21 +1484,34 @@ func nameOf(n int) dns.Name {
 }
 
 // maxPayload returns how many bytes of data fit into a response of at most limit
-// bytes to a query with a name of nameLen octets. It tries that out with responses
-// like those that clients get.
-func maxPayload(limit, nameLen int, domain dns.Name) int {
-	if nameBased(recordType) {
-		limit = math.MaxInt // the longest name for the data is reached first
+// bytes to a query with a name of so many octets. It counts them, because building
+// responses for all lengths of a name takes up to 100 MB of memory. The tests compare
+// it with responses like those that clients get.
+func maxPayload(limit, octets int, domain dns.Name) int {
+	// The header, the question and the OPT record always take the same. Each answer
+	// has a pointer to the name and 10 bytes before its data.
+	room := limit - 12 - (octets + 4) - (1 + 10)
+	const answer = 2 + 10
+	size := 0
+	switch recordType {
+	case dns.RRTypeA:
+		size = dns.MultiRRCapacity(room/(answer+4), 4)
+	case dns.RRTypeAAAA:
+		size = dns.MultiRRCapacity(room/(answer+16), 16)
+	case dns.RRTypeNULL:
+		size = room - answer
+	case dns.RRTypeCAA:
+		size = room - answer - 2 - len("issue") // the flags, the length of the tag and the tag
+	case dns.RRTypeCNAME, dns.RRTypeNS, dns.RRTypeMX, dns.RRTypeSRV:
+		// The longest name for the data is reached first. It has the data in base32,
+		// with a length before each 63 characters, and then the domain.
+		room = maxNameLen - nameLen(domain)
+		size = (room - (room+63)/64) * 5 / 8
+	default: // TXT, with a length before each 255 bytes
+		room -= answer
+		size = room - (room+255)/256
 	}
-	rec := &record{Resp: &dns.Message{
-		Question:   []dns.Question{{Name: nameOf(nameLen), Type: recordType, Class: dns.ClassIN}},
-		Additional: []dns.RR{{Type: dns.RRTypeOPT}},
-	}}
-	tooMuch := sort.Search(2*maxClientPayload, func(n int) bool {
-		buf, err := rec.response(make([]byte, n), domain)
-		return err != nil || len(buf) > limit
-	})
-	return max(tooMuch-1, 0)
+	return max(size, 0)
 }
 
 // taken returns how many octets a query takes away from the bytes of a response, which

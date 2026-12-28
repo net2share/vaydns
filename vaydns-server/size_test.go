@@ -40,24 +40,27 @@ func queryWithName(t *testing.T, payload []byte, n int) *dns.Message {
 		Additional: []dns.RR{{Type: dns.RRTypeOPT, Class: 4096}}}
 }
 
+// recordTypes are all that there are, each with how to get the data out of the answers.
+var recordTypes = []struct {
+	name   string
+	decode func([]dns.RR) ([]byte, error)
+}{
+	{"txt", func(rr []dns.RR) ([]byte, error) { return dns.DecodeRDataTXT(rr[0].Data) }},
+	{"null", func(rr []dns.RR) ([]byte, error) { return dns.DecodeRDataNULL(rr[0].Data) }},
+	{"caa", func(rr []dns.RR) ([]byte, error) { return dns.DecodeRDataCAA(rr[0].Data) }},
+	{"a", func(rr []dns.RR) ([]byte, error) { return dns.DecodeRDataA(rdata(rr)) }},
+	{"aaaa", func(rr []dns.RR) ([]byte, error) { return dns.DecodeRDataAAAA(rdata(rr)) }},
+	{"cname", func(rr []dns.RR) ([]byte, error) { return dns.DecodeRDataCNAME(rr[0].Data, testDomain) }},
+	{"ns", func(rr []dns.RR) ([]byte, error) { return dns.DecodeRDataNS(rr[0].Data, testDomain) }},
+	{"mx", func(rr []dns.RR) ([]byte, error) { return dns.DecodeRDataMX(rr[0].Data, testDomain) }},
+	{"srv", func(rr []dns.RR) ([]byte, error) { return dns.DecodeRDataSRV(rr[0].Data, testDomain) }},
+}
+
 // The computed room is what a response really has: the data arrives whole, and with one
 // more byte the response is too large or cannot be built.
 func TestPayloadSizes(t *testing.T) {
 	defer func(saved uint16) { recordType = saved }(recordType)
-	for _, test := range []struct {
-		name   string
-		decode func([]dns.RR) ([]byte, error)
-	}{
-		{"txt", func(rr []dns.RR) ([]byte, error) { return dns.DecodeRDataTXT(rr[0].Data) }},
-		{"null", func(rr []dns.RR) ([]byte, error) { return dns.DecodeRDataNULL(rr[0].Data) }},
-		{"caa", func(rr []dns.RR) ([]byte, error) { return dns.DecodeRDataCAA(rr[0].Data) }},
-		{"a", func(rr []dns.RR) ([]byte, error) { return dns.DecodeRDataA(rdata(rr)) }},
-		{"aaaa", func(rr []dns.RR) ([]byte, error) { return dns.DecodeRDataAAAA(rdata(rr)) }},
-		{"cname", func(rr []dns.RR) ([]byte, error) { return dns.DecodeRDataCNAME(rr[0].Data, testDomain) }},
-		{"ns", func(rr []dns.RR) ([]byte, error) { return dns.DecodeRDataNS(rr[0].Data, testDomain) }},
-		{"mx", func(rr []dns.RR) ([]byte, error) { return dns.DecodeRDataMX(rr[0].Data, testDomain) }},
-		{"srv", func(rr []dns.RR) ([]byte, error) { return dns.DecodeRDataSRV(rr[0].Data, testDomain) }},
-	} {
+	for _, test := range recordTypes {
 		var err error
 		if recordType, err = dns.ParseRecordType(test.name); err != nil {
 			t.Fatal(err)
@@ -65,7 +68,7 @@ func TestPayloadSizes(t *testing.T) {
 		sizes := newPayloadSizes(testDomain)
 		for _, limit := range []int{512, 1231, 1232, 1400, 4096} {
 			previous := 1 << 16
-			for _, n := range []int{20, 29, 64, 72, 73, 74, 104, 105, 136, 137, 138, 200, 253, 254, 255} {
+			for n := 20; n <= maxNameLen; n++ {
 				size := maxPayload(limit, n, testDomain)
 				if n < maxNameLen && limit == maxUDPPayload-1 && sizes[n] != size || n == maxNameLen && limit == maxUDPPayload && sizes[n] != size {
 					t.Errorf("%s: room for %d bytes in the table, %d computed", test.name, sizes[n], size)
@@ -90,6 +93,70 @@ func TestPayloadSizes(t *testing.T) {
 				}
 				if got, err := test.decode(m.Answer); err != nil || !bytes.Equal(got, data[:size]) {
 					t.Errorf("%s, a name of %d octets: %d of %d bytes arrive, %v", test.name, n, len(got), size, err)
+				}
+			}
+		}
+	}
+}
+
+// With the types that hold the data in a name, the length of the domain decides.
+func TestPayloadSizesOfDomains(t *testing.T) {
+	defer func(saved uint16) { recordType = saved }(recordType)
+	for _, recordType = range []uint16{dns.RRTypeCNAME, dns.RRTypeNS, dns.RRTypeMX, dns.RRTypeSRV} {
+		rec := &record{Resp: &dns.Message{Question: []dns.Question{{Name: testDomain, Type: recordType, Class: dns.ClassIN}}}}
+		for n := 3; n <= maxNameLen; n++ {
+			domain := nameOf(n)
+			size := maxPayload(maxUDPPayload, maxNameLen, domain)
+			if _, err := rec.response(make([]byte, size), domain); err != nil {
+				t.Errorf("type %d, a domain of %d octets: %d bytes of data do not fit: %v", recordType, n, size, err)
+			}
+			if _, err := rec.response(make([]byte, size+1), domain); err == nil {
+				t.Errorf("type %d, a domain of %d octets: more than %d bytes of data fit", recordType, n, size)
+			}
+		}
+	}
+}
+
+// The largest packet for a name arrives in one response, and with one more byte it does
+// not go out. That is the same in both wire formats.
+func TestLargestPackets(t *testing.T) {
+	defer func(saved int, savedType uint16) { maxUDPPayload, recordType = saved, savedType }(maxUDPPayload, recordType)
+	for _, test := range recordTypes {
+		recordType, _ = dns.ParseRecordType(test.name)
+		for _, wireConfig := range []turbotunnel.WireConfig{{ClientIDSize: 4}, {ClientIDSize: 8, Compat: true}} {
+			for _, maxUDPPayload = range []int{600, 1232, 1400, 4096} {
+				sizes := newPayloadSizes(testDomain)
+				for _, n := range []int{29, 64, 105, 160, 254, 255} {
+					for more := range 2 {
+						buf, err := queryWithName(t, []byte("clientid"), n).WireFormat()
+						if err != nil {
+							t.Fatal(err)
+						}
+						conn := &messages{queries: [][]byte{buf}, addrs: []net.Addr{&net.UDPAddr{}}}
+						ttConn := turbotunnel.NewQueuePacketConn(turbotunnel.DummyAddr{}, 0, 8, "")
+						paths, ch := newClientPaths(nil), make(chan *record, 1)
+						if err := recvLoop(testDomain, conn, ttConn, newRecentAnswers(), paths, newShortNames(), ch, nil, &ServerStats{}, wireConfig); err != io.EOF {
+							t.Fatal(err)
+						}
+						close(ch)
+						packet := bytes.Repeat([]byte{'p'}, sizes.mtu(n)+more)
+						ttConn.WriteTo(packet, turbotunnel.ClientID("clientid"[:wireConfig.ClientIDSize]))
+						if err := sendLoop(conn, paths, ttConn, newSessionTable(time.Minute), ch, sizes, testDomain); err != nil {
+							t.Fatal(err)
+						}
+						ttConn.Close()
+						var expected []byte
+						if more == 0 {
+							expected = append(binary.BigEndian.AppendUint16(nil, uint16(len(packet))), packet...)
+						}
+						m, err := dns.MessageFromWireFormat(conn.sent[0])
+						if err != nil || m.Rcode() != dns.RcodeNoError || len(m.Answer) == 0 {
+							t.Fatalf("%s, -mtu %d, a name of %d octets: response %v, %v", test.name, maxUDPPayload, n, m, err)
+						}
+						if data, err := test.decode(m.Answer); err != nil || !bytes.Equal(data, expected) {
+							t.Errorf("%s, %+v, -mtu %d, a name of %d octets: a packet of %d bytes gives %d bytes of data, expected %d, %v", test.name, wireConfig, maxUDPPayload, n, len(packet), len(data), len(expected), err)
+						}
+					}
 				}
 			}
 		}
@@ -258,7 +325,7 @@ func TestSizesInTurns(t *testing.T) {
 
 // With a larger -mtu, short names make packets larger only as long as the responses stay
 // below safeSize, but no packet is smaller than those for the longest name.
-func TestSizesWithLargeMTU(t *testing.T) {
+func TestSizesWithMTU(t *testing.T) {
 	defer func(saved int, savedType uint16) { maxUDPPayload, recordType = saved, savedType }(maxUDPPayload, recordType)
 	for _, test := range []struct {
 		mtu, size, taken int // of a query with a name of 105 octets for size bytes
@@ -276,22 +343,23 @@ func TestSizesWithLargeMTU(t *testing.T) {
 			t.Errorf("-mtu %d: a query for %d bytes takes %d octets, expected %d", test.mtu, test.size, got, test.taken)
 		}
 	}
-	for _, maxUDPPayload = range []int{1233, 1300, 1400, 4096} {
-		for _, name := range []string{"txt", "caa", "aaaa"} {
+	for _, maxUDPPayload = range []int{512, 1200, 1232, 1233, 1300, 1400, 4096} {
+		limit := min(maxUDPPayload, safeSize)
+		for _, name := range []string{"txt", "null", "caa", "a", "aaaa", "cname", "ns", "mx", "srv"} {
 			recordType, _ = dns.ParseRecordType(name)
 			sizes := newPayloadSizes(testDomain)
 			first := sizes[maxNameLen] // what sessions start with
 			if expected := maxPayload(maxUDPPayload, maxNameLen, testDomain); first != expected {
 				t.Errorf("-mtu %d, %s: sessions start with %d bytes, expected %d", maxUDPPayload, name, first, expected)
 			}
-			for _, n := range []int{30, 105, 160, 254} {
+			for n := 20; n < maxNameLen; n++ {
 				resp, _ := responseFor(queryWithName(t, nil, n), testDomain)
 				rec := &record{Resp: resp}
 				buf, err := rec.response(make([]byte, sizes[n]), testDomain)
-				if err != nil || sizes[n] < first || sizes[n] > first && len(buf) >= safeSize {
+				if err != nil || sizes[n] < first || sizes[n] > first && len(buf) >= limit {
 					t.Errorf("-mtu %d, %s, a name of %d octets: a response of %d bytes with %d of data, which is %d for the longest name, %v", maxUDPPayload, name, n, len(buf), sizes[n], first, err)
 				}
-				if buf, err := rec.response(make([]byte, sizes[n]+1), testDomain); err == nil && len(buf) < safeSize {
+				if buf, err := rec.response(make([]byte, sizes[n]+1), testDomain); err == nil && len(buf) < limit {
 					t.Errorf("-mtu %d, %s, a name of %d octets: more than %d bytes of data fit", maxUDPPayload, name, n, sizes[n])
 				}
 			}
