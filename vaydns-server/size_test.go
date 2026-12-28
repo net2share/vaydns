@@ -60,6 +60,46 @@ var recordTypes = []struct {
 	{"srv", func(rr []dns.RR) ([]byte, error) { return dns.DecodeRDataSRV(rr[0].Data, testDomain) }},
 }
 
+// The log says how much room for data there is, and warns if a smaller -mtu has more.
+func TestLogSizes(t *testing.T) {
+	defer func(mtu int, rrType uint16) { maxUDPPayload, recordType = mtu, rrType }(maxUDPPayload, recordType)
+	hook := recordLog(t, log.InfoLevel)
+	domain, err := dns.ParseName("t.example.com")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, test := range []struct {
+		rrType uint16
+		mtu    int
+		size   string
+		warns  bool
+	}{
+		{dns.RRTypeTXT, 1232, "effective MTU 932", false},
+		{dns.RRTypeTXT, 512, "effective MTU 215, and 367 for clients with the default -max-qname-len", false},
+		{dns.RRTypeTXT, 513, "effective MTU 216", true},
+		{dns.RRTypeTXT, 660, "effective MTU 362", true},
+		{dns.RRTypeTXT, 670, "effective MTU 372", false},
+		{dns.RRTypeCNAME, 600, "effective MTU 145", false}, // -mtu does not matter
+		{dns.RRTypeA, 730, "effective MTU 80", false},      // 512 is too small
+	} {
+		hook.Reset()
+		recordType, maxUDPPayload = test.rrType, test.mtu
+		newPayloadSizes(domain).log(domain)
+		var sizes []string // without what is left of other tests
+		for _, entry := range hook.AllEntries() {
+			if strings.HasPrefix(entry.Message, "effective MTU") {
+				sizes = append(sizes, entry.Message)
+			}
+		}
+		if len(sizes) != 1 || sizes[0] != test.size {
+			t.Errorf("type %d, -mtu %d: %q, expected %q", test.rrType, test.mtu, sizes, test.size)
+		}
+		if n := logged(hook, "there is more room"); (n == 1) != test.warns {
+			t.Errorf("type %d, -mtu %d: %d warnings", test.rrType, test.mtu, n)
+		}
+	}
+}
+
 // The computed room is what a response really has: the data arrives whole, and with one
 // more byte the response is too large or cannot be built.
 func TestPayloadSizes(t *testing.T) {
@@ -634,37 +674,5 @@ func TestResponsesToClients(t *testing.T) {
 				t.Errorf("names of up to %d octets: the largest packet has %d bytes, expected %d", nameLen(longest), largest, expected)
 			}
 		})
-	}
-}
-
-// The log says how much room for data there is, and warns if a smaller -mtu has more.
-func TestLogSizes(t *testing.T) {
-	defer func(mtu int, rrType uint16) { maxUDPPayload, recordType = mtu, rrType }(maxUDPPayload, recordType)
-	hook := recordLog(t, log.InfoLevel)
-	domain, err := dns.ParseName("t.example.com")
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, test := range []struct {
-		rrType uint16
-		mtu    int
-		size   string
-		warns  bool
-	}{
-		{dns.RRTypeTXT, 1232, "effective MTU 932", false},
-		{dns.RRTypeTXT, 512, "effective MTU 215, and 367 for clients with the default -max-qname-len", false},
-		{dns.RRTypeTXT, 513, "effective MTU 216", true},
-		{dns.RRTypeTXT, 660, "effective MTU 362", true},
-		{dns.RRTypeTXT, 670, "effective MTU 372", false},
-		{dns.RRTypeCNAME, 600, "effective MTU 145", false}, // -mtu does not matter
-		{dns.RRTypeA, 730, "effective MTU 80", false},      // 512 is too small
-	} {
-		hook.Reset()
-		recordType, maxUDPPayload = test.rrType, test.mtu
-		newPayloadSizes(domain).log(domain)
-		entries := hook.AllEntries()
-		if len(entries) == 0 || entries[0].Message != test.size || (len(entries) == 2) != test.warns {
-			t.Errorf("type %d, -mtu %d: %v", test.rrType, test.mtu, entries)
-		}
 	}
 }
