@@ -245,8 +245,8 @@ func (t *Tunnel) logSettings(logf func(format string, args ...any)) {
 		recordType = "txt"
 	}
 	idSize := "auto"
-	if !ts.findsIDSize() {
-		idSize = fmt.Sprint(ts.wireConfig().ClientIDSize)
+	if !ts.findsIDSize(ts.Addr) {
+		idSize = fmt.Sprint(ts.wireConfig(ts.Addr).ClientIDSize)
 	}
 	rps := ts.RPS
 	if !(rps > 0) { // also NaN
@@ -299,11 +299,11 @@ func positiveOr[T int | time.Duration](v, def T) T {
 // t.mu.
 func (t *Tunnel) mtu(domain dns.Name, most int) (int, error) {
 	ts := &t.TunnelServer
-	maxQnameLen, wireConfig := ts.effectiveMaxQnameLen(), ts.wireConfig()
-	mtu := DNSNameCapacity(domain, maxQnameLen, ts.MaxNumLabels) - wireConfig.DataOverhead()
+	wireConfig := ts.wireConfig(domain)
+	mtu := ts.nameMTU(domain, wireConfig)
 	if mtu < minMTU {
 		return 0, fmt.Errorf("MTU %d is too small (minimum %d); try increasing MaxQnameLen (currently %d), increasing MaxNumLabels (currently %d), using a shorter domain, or decreasing ClientIDSize (currently %d)",
-			mtu, minMTU, maxQnameLen, ts.MaxNumLabels, wireConfig.ClientIDSize)
+			mtu, minMTU, ts.effectiveMaxQnameLen(), ts.MaxNumLabels, wireConfig.ClientIDSize)
 	}
 	for _, limit := range []int{most, t.mtuLimit()} {
 		if limit <= 0 {

@@ -305,7 +305,7 @@ These flags apply to all transports (UDP, TCP, DoH, DoT) on the client side. The
 
 Many resolvers drop queries with names of more than 101 characters, and answer with an error or not at all. With the default, no name is longer. Some need even shorter names. There are resolvers, for example in Iran, that take names of at most 60 characters and 5 labels, and drop all others without an answer. If the client does not connect through a resolver that otherwise works, try `-max-qname-len 80`, and then `61`. With 61:
 
-- Names have at most 60 characters. The tunnel domain can have up to 11 characters, or 14 with `-clientid-size 2`, and up to 4 labels for the resolvers above.
+- Names have at most 60 characters. The tunnel domain can have up to 14 characters, or 11 if the server accepts only client IDs of 4 bytes, and up to 4 labels for the resolvers above.
 - Downloads work, but a query has room for only 1 to 6 bytes of data. An upload of 20 kB takes thousands of queries, and larger ones may never finish. Every character counts: use a tunnel domain that is as short as possible, and `-clientid-size 2`, unless the server accepts only 4.
 
 | Flag                | Description                                                                 | Default |
@@ -571,7 +571,7 @@ Each client draws a random ClientID when it connects. The default size is 4 byte
 
 - **Clients:** nothing. They find out by themselves whether the server uses 4 or 2 bytes.
 - **Servers:** nothing. They accept clients with 4 and with 2 bytes at the same time.
-- **Servers with many users:** `-clientid-size 4`, once most clients are updated. Clients before v0.3.0 can then connect only if they set `-clientid-size 4` too.
+- **Servers with many users:** `-clientid-size 4`, once most clients are updated. Clients before v0.3.0 can then connect only if they set `-clientid-size 4` too. The tunnel domain must have at most 51 characters then, because longer ones have no room for 4 bytes with the default settings of a client.
 
 If a client cannot connect because of the size, the log of the server says so.
 
@@ -596,6 +596,8 @@ That is why a server with many users should have `-clientid-size 4`. Newer clien
 Without `-clientid-size`, the client finds out which of these two the server uses. It begins with 4 bytes. A server that uses 2 answers without data. When the client is sure of that, it also tries 2 bytes, and keeps the size that works. The log says so. After two connections in a row with 2 bytes, the next one begins with them, and looks for the other size only if the server does not understand this one any more.
 
 With a server that uses 4 bytes, connecting takes no longer, and at most a few more queries when the server is busy. With one that uses 2, the first two connections take about two round trips and 0.1 seconds longer, and about 10 more queries. With a low `-rps`, it takes much longer until the first answer, for example 4 seconds instead of 2 with `-rps 5`, and 16 instead of 6 with `-rps 2`. To avoid that, set `-clientid-size 2`.
+
+If the tunnel domain is so long that a query has no room for 4 bytes, the client uses 2 from the start. With the default `-max-qname-len`, these are domains of 52 to 54 characters. They do not work with a server that accepts only 4.
 
 If the server uses any other size, set `-clientid-size` to the same. The log of the client says so when the server understands neither 4 nor 2 bytes.
 
