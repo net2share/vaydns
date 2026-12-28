@@ -184,30 +184,33 @@ func (s *Session) OpenStream() (*Stream, error) {
 
 	stream := newStream(sid, s.config.MaxFrameSize, s)
 
-	if _, err := s.writeControlFrame(newFrame(byte(s.config.Version), cmdSYN, sid)); err != nil {
-		return nil, err
-	}
-
+	// VayDNS: first, because the peer can answer before the next call returns. Without the
+	// stream, recvLoop would drop what it sends, and also the end.
 	s.streamLock.Lock()
-	defer s.streamLock.Unlock()
-	select {
-	case <-s.chSocketReadError:
-		return nil, s.socketReadError.Load().(error)
-	case <-s.chSocketWriteError:
-		return nil, s.socketWriteError.Load().(error)
-	case <-s.die:
-		return nil, io.ErrClosedPipe
-	default:
-		s.streams[sid] = stream
-		wrapper := &Stream{stream: stream}
-		// NOTE(x): disabled finalizer for issue #997
-		/*
-			runtime.SetFinalizer(wrapper, func(s *Stream) {
-				s.Close()
-			})
-		*/
-		return wrapper, nil
+	s.streams[sid] = stream
+	s.streamLock.Unlock()
+
+	_, err := s.writeControlFrame(newFrame(byte(s.config.Version), cmdSYN, sid))
+	if err == nil {
+		select {
+		case <-s.chSocketReadError:
+			err = s.socketReadError.Load().(error)
+		case <-s.chSocketWriteError:
+			err = s.socketWriteError.Load().(error)
+		case <-s.die:
+			err = io.ErrClosedPipe
+		default:
+			// NOTE(x): disabled finalizer for issue #997
+			/*
+				runtime.SetFinalizer(wrapper, func(s *Stream) {
+					s.Close()
+				})
+			*/
+			return &Stream{stream: stream}, nil
+		}
 	}
+	s.streamClosed(sid)
+	return nil, err
 }
 
 // Open returns a generic ReadWriteCloser
