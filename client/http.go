@@ -49,6 +49,21 @@ const (
 	retryConnTime = 1 * time.Minute
 )
 
+// minPatience is how long the client waits without any answer until it tries a new
+// connection, because the old ones may have died without a reset. An answer can take a round
+// trip, the second for which the tunnel server holds a query, and some more if the resolver
+// has to ask it again. When the last answer took long, the client waits twice as long as
+// that, and after an attempt twice as long as before it, but not longer than answerTimeout.
+// If the new connection cannot be opened, it tries again after retryProbeTime.
+//
+// A mistake costs only a TLS handshake: the attempt gets a copy of one message, and the old
+// connections are used as before until it has an answer and they still have none. So it does
+// no harm if a firewall lets no new connections through.
+const (
+	minPatience    = 4 * time.Second
+	retryProbeTime = 1 * time.Second
+)
+
 // quickAnswer is how long a resolver takes at most to refuse a query. An error that
 // takes longer means that the resolver has got no answer from the tunnel server.
 const quickAnswer = 500 * time.Millisecond
@@ -157,6 +172,13 @@ func (l *dohLimit) answered(now time.Time, result dohResult) {
 	} else {
 		l.failures.start(now, afterFailure)
 	}
+}
+
+// sincePause returns how long ago the last pause ended. It is negative during a pause.
+func (l *dohLimit) sincePause(now time.Time) time.Duration {
+	l.lock.Lock()
+	defer l.lock.Unlock()
+	return now.Sub(l.notBefore)
 }
 
 // rest returns for how long only requestsPerConn may be under way from now on.
@@ -347,6 +369,14 @@ type HTTPPacketConn struct {
 	connsLock sync.Mutex
 	freed     chan struct{}
 
+	// These are for attempts to replace conns that have died, see probe.
+	// connsLock protects them as well.
+	waiting  time.Time     // when conns got the first request after their last answer, or zero without one
+	patience time.Duration // see minPatience
+	probing  *dohConn      // the last attempt while its request is under way, or nil
+	probed   time.Time     // when it began
+	warned   time.Time     // when that was logged last
+
 	lastError atomic.Int64 // UnixNano of the last error that was logged
 
 	// newTransport returns a new transport for one of conns. It is nil if
@@ -372,24 +402,35 @@ type HTTPPacketConn struct {
 }
 
 // dohConn is a connection to the resolver over HTTP/2. Over HTTP/1.1, the first
-// one stands for all connections.
+// one stands for all connections. When another dohConn takes its place, the requests that
+// are under way on it go on.
 type dohConn struct {
 	// client is the http.Client used to make requests. We use this instead
 	// of http.DefaultClient in order to support setting a timeout and a
-	// uTLS fingerprint. It changes only when no request is under way.
+	// uTLS fingerprint.
 	client *http.Client
 
 	// These are protected by HTTPPacketConn.connsLock.
-	underWay int       // requests
-	answered time.Time // the last answer over HTTP/2, or zero after an error
-	last     time.Time // the last answer
-	broken   bool      // whether the last request, and all others since it was sent, got no answer
-	failed   time.Time // the last time that it could not be opened
+	underWay int         // requests
+	sent     []time.Time // when these were sent, the oldest first
+	answered time.Time   // the last answer over HTTP/2, or zero after an error
+	last     time.Time   // the last answer
+	broken   bool        // whether the last request, and all others since it was sent, got no answer
+	failed   time.Time   // the last time that it could not be opened, or that probe tried another one in its place
+	instead  *dohConn    // whose place it takes when it has an answer, or nil
 }
 
 // works returns whether requests are likely to get an answer.
 func (conn *dohConn) works(now time.Time) bool {
 	return now.Sub(conn.answered) < workingTime
+}
+
+// silence returns for how long requests have been under way without an answer to any.
+func (conn *dohConn) silence(now time.Time) time.Duration {
+	if len(conn.sent) == 0 {
+		return 0
+	}
+	return min(now.Sub(conn.sent[0]), now.Sub(conn.last))
 }
 
 // bracketIPv6 adds the missing brackets to a URL such as https://::1:443/dns-query.
@@ -426,6 +467,7 @@ func newHTTPPacketConn(rts []http.RoundTripper, limit *dohLimit, numConns, perCo
 		perConn:         perConn,
 		freed:           make(chan struct{}, 1),
 		oldConnTime:     10 * time.Second,
+		patience:        time.Duration(answerTimeout.Load()),
 		QueuePacketConn: turbotunnel.NewQueuePacketConn(turbotunnel.DummyAddr{}, 0, queueSize, overflowMode),
 	}
 	for i := 0; i < numConns; i++ {
@@ -604,8 +646,12 @@ func (c *HTTPPacketConn) send(conn *dohConn, p []byte) (int, error) {
 // supports HTTP/2, it returns another one with opens set. While such a request is
 // under way, that connection gets no other, so that few messages have to wait for
 // new connections, or are lost if the resolver does not allow several.
+//
+// Over HTTP/1.1, every request has a connection of its own. While others get answers, one that
+// has had none for answerTimeout is not counted.
 func (c *HTTPPacketConn) next() (next *dohConn, opens bool) {
 	now, refused := time.Now(), c.limit.rest() > 0
+	longest, sincePause := time.Duration(answerTimeout.Load()), c.limit.sincePause(now)
 	c.connsLock.Lock()
 	defer c.connsLock.Unlock()
 	works := false
@@ -624,8 +670,18 @@ func (c *HTTPPacketConn) next() (next *dohConn, opens bool) {
 			break // one is enough, and the others can be closed
 		}
 	}
-	if first := c.conns[0]; !works && first.underWay < c.perConn {
-		next = first
+	if first := c.conns[0]; !works {
+		underWay := first.underWay
+		if !c.http2 && c.newTransport != nil && min(c.silence(now), sincePause) < minPatience {
+			for _, sent := range first.sent {
+				if min(now.Sub(sent), sincePause) >= longest {
+					underWay--
+				}
+			}
+		}
+		if underWay < c.perConn {
+			next = first
+		}
 	}
 	if next == nil && c.http2 && !refused {
 		for _, conn := range c.conns {
@@ -641,40 +697,170 @@ func (c *HTTPPacketConn) next() (next *dohConn, opens bool) {
 	}
 	if next != nil {
 		if next.broken && next.underWay == 0 && c.newTransport != nil {
-			// The old connection may have died without a reset. Its
-			// transport would use it again, and can close it only a moment
-			// after the end of the last request.
-			old := next.client
-			next.client = &http.Client{Transport: c.newTransport(), CheckRedirect: old.CheckRedirect, Timeout: old.Timeout}
-			time.AfterFunc(c.oldConnTime, old.CloseIdleConnections)
-			next.broken = false
+			next = c.replace(slices.Index(c.conns, next))
+		}
+		if c.waiting.IsZero() {
+			c.waiting = now
 		}
 		next.underWay++
 	}
 	return next, opens
 }
 
+// silence returns for how long there has been no answer to any request on conns. The caller
+// holds connsLock.
+func (c *HTTPPacketConn) silence(now time.Time) time.Duration {
+	if c.waiting.IsZero() {
+		return 0
+	}
+	return now.Sub(c.waiting)
+}
+
+// probe returns a new connection for a copy of the next request if some of conns seem to have
+// died, or nil. sent is whether one of conns has got the request. The new one takes the place
+// of what has died when it has an answer first, see answered. Until then, conns are used as
+// before.
+//
+// When conns give no answer at all, all seem to have died. Otherwise, that is the case for one
+// that has no room for the request and has given no answer for answerTimeout.
+func (c *HTTPPacketConn) probe(sent bool) *dohConn {
+	now := time.Now()
+	refused, sincePause := c.limit.rest() > 0, c.limit.sincePause(now)
+	warning, silence := "", time.Duration(0)
+	defer func() { // when connsLock is unlocked, because a log hook of the program may connect again
+		if warning != "" {
+			c.stats.logger().Warnf(warning, silence.Round(time.Second))
+		}
+	}()
+	c.connsLock.Lock()
+	defer c.connsLock.Unlock()
+	if c.newTransport == nil {
+		return nil
+	}
+	silence = min(c.silence(now), sincePause)
+	since, wait := silence, c.patience
+	if !c.probed.Before(c.waiting) { // not the first attempt
+		since = min(silence, now.Sub(c.probed))
+		if c.probing == nil {
+			wait = retryProbeTime
+		}
+	}
+	if since >= wait {
+		if !sent && !c.limit.mayTry(now) {
+			return nil
+		}
+		c.probing, c.probed = c.newConn(c.conns[0]), now
+		c.patience = min(2*c.patience, time.Duration(answerTimeout.Load()))
+		if now.Sub(c.warned) >= errorLogInterval {
+			c.warned = now
+			warning = "no answer from the DoH resolver for %v, trying a new connection"
+		}
+		return c.probing
+	}
+	if sent || !c.http2 || refused || silence >= minPatience {
+		return nil
+	}
+	for _, conn := range c.conns {
+		died := conn.broken && conn.underWay > 0 // found out by an attempt for all
+		silent := min(conn.silence(now), sincePause)
+		if now.Sub(conn.failed) < retryConnTime || !died && (conn.underWay < c.perConn || silent < time.Duration(answerTimeout.Load())) {
+			continue
+		}
+		if !died {
+			silence, warning = silent, "no answer on one of the connections to the DoH resolver for %v, trying a new one"
+		}
+		conn.failed = now // no other attempt for some time
+		attempt := c.newConn(conn)
+		attempt.instead = conn
+		return attempt
+	}
+	return nil
+}
+
+// newConn returns a new connection with a transport of its own and the settings of old.
+func (c *HTTPPacketConn) newConn(old *dohConn) *dohConn {
+	return &dohConn{client: &http.Client{Transport: c.newTransport(), CheckRedirect: old.client.CheckRedirect, Timeout: old.client.Timeout}}
+}
+
+// replace returns a new connection in the place of conns[i], which may have died without
+// a reset: its transport would use it again. The caller holds connsLock.
+func (c *HTTPPacketConn) replace(i int) *dohConn {
+	old := c.conns[i]
+	c.conns[i] = c.newConn(old)
+	c.closeUnused(old)
+	return c.conns[i]
+}
+
+// closeUnused closes the connection of conn if it is not one of conns and has no requests.
+// The caller holds connsLock.
+func (c *HTTPPacketConn) closeUnused(conn *dohConn) {
+	if conn.underWay == 0 && !slices.Contains(c.conns, conn) {
+		// The transport can close it only a moment after the end of the last request.
+		time.AfterFunc(c.oldConnTime, conn.client.CloseIdleConnections)
+	}
+}
+
+// answered notes that a request that was sent on conn at the time start has got an answer. If
+// conn is new, it takes the place of the one that has died, if that has had no answer since
+// then. After an attempt of probe, that is the first one, and the others have died as well. The
+// caller holds connsLock.
+func (c *HTTPPacketConn) answered(conn *dohConn, start time.Time) {
+	conn.last = time.Now()
+	c.patience = min(max(minPatience, 2*conn.last.Sub(start)), time.Duration(answerTimeout.Load()))
+	if slices.Contains(c.conns, conn) {
+		c.waiting = time.Time{}
+		return
+	}
+	i, died := 0, c.conns
+	if conn.instead != nil {
+		i, died = slices.Index(c.conns, conn.instead), []*dohConn{conn.instead}
+	}
+	if i < 0 || slices.ContainsFunc(died, func(old *dohConn) bool { return old.last.After(start) }) {
+		return
+	}
+	for _, old := range died {
+		old.answered, old.broken, old.failed = time.Time{}, true, time.Time{}
+	}
+	old := c.conns[i]
+	c.conns[i], conn.instead, c.waiting = conn, nil, time.Time{}
+	c.closeUnused(old)
+}
+
 // exchange sends a message on conn, and notes whether conn works.
 func (c *HTTPPacketConn) exchange(conn *dohConn, opens bool, p []byte) {
 	defer c.running.Done()
 	start := time.Now()
+	c.connsLock.Lock()
+	conn.sent = append(conn.sent, start)
+	c.connsLock.Unlock()
 	proto, err := c.send(conn, p)
+
+	c.connsLock.Lock()
 	if err != nil {
+		// When a request ends that got no answer on an old connection, the log has
+		// already said that the client has opened another one.
+		var timeout net.Error
+		known := errors.As(err, &timeout) && timeout.Timeout() && !slices.Contains(c.conns, conn)
+		c.connsLock.Unlock()
 		now, last := time.Now().UnixNano(), c.lastError.Load()
 		select {
 		case <-c.Closed(): // that may be the reason
 		default:
 			c.stats.pathStats().failed(err)
-			if now-last >= int64(errorLogInterval) && c.lastError.CompareAndSwap(last, now) {
+			if !known && now-last >= int64(errorLogInterval) && c.lastError.CompareAndSwap(last, now) {
 				c.stats.logger().Errorf("sendLoop: %v", err)
 			}
 		}
+		c.connsLock.Lock()
 	}
-
-	c.connsLock.Lock()
 	conn.underWay--
+	i := slices.Index(conn.sent, start)
+	conn.sent = slices.Delete(conn.sent, i, i+1)
+	if conn == c.probing {
+		c.probing = nil
+	}
 	if proto > 0 {
-		conn.last = time.Now()
+		c.answered(conn, start)
 	}
 	// A resolver may reset a single request; then the connection still works. The last
 	// answer may have the same time as the start of this request, which it has made room for.
@@ -690,6 +876,7 @@ func (c *HTTPPacketConn) exchange(conn *dohConn, opens bool, p []byte) {
 			conn.failed = time.Now()
 		}
 	}
+	c.closeUnused(conn)
 	c.connsLock.Unlock()
 	select {
 	case c.freed <- struct{}{}:
@@ -722,9 +909,17 @@ func (c *HTTPPacketConn) sendLoop() {
 				c.stats.pathStats().waiting(errPaused)
 				break // drop it
 			}
-			if conn, opens := c.next(); conn != nil {
+			conn, opens := c.next()
+			if conn != nil {
 				c.running.Add(1)
 				go c.exchange(conn, opens, p)
+			}
+			if attempt := c.probe(conn != nil); attempt != nil {
+				attempt.underWay++
+				c.running.Add(1)
+				go c.exchange(attempt, false, p)
+			}
+			if conn != nil {
 				break
 			}
 			select {

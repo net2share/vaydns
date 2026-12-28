@@ -201,6 +201,15 @@ func ExampleResolver_fingerprints() {
 	(&client.Tunnel{Resolver: r, TunnelServer: server}).ListenAndServe(listenAddr)
 }
 
+func ExampleResolver_roundTripper() {
+	resolver := client.Resolver{ResolverType: client.ResolverTypeDOH, ResolverAddr: "https://dns.google/dns-query"}
+
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	transport.ForceAttemptHTTP2 = true
+	transport.HTTP2 = &http.HTTP2Config{SendPingTimeout: 5 * time.Second, PingTimeout: 5 * time.Second}
+	resolver.RoundTripper = transport
+}
+
 // Phone is a wrapper for apps that use gomobile.
 type Phone struct {
 	mu     sync.Mutex

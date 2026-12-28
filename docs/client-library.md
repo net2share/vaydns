@@ -359,6 +359,17 @@ By default each UDP query is sent from a new socket. With `UDPQueriesPerSocket =
 
 For DoH over HTTP/2, the client opens up to 4 connections when it is busy, because some resolvers limit the rate of each. Each one has an HTTP transport of its own, and a new one after a reconnect or when it gets no answer any more. With `Fingerprints = "none"`, that is a copy of `http.DefaultTransport`, if this is an `*http.Transport`. Protocols that were added with `RegisterProtocol` and settings that were made through `http2.ConfigureTransports` are not copied; use the `HTTP2` field of `http.Transport` for the latter. With `DialContext` or `DialerControl`, the functions of `http.DefaultTransport` that open connections are not used. Set `RoundTripper` to use a single transport of your own.
 
+A connection can die without a reset, for example when a phone changes from Wi-Fi to mobile data. When nothing has answered for 4 seconds, or up to 11 if answers take long, the client tries a new one, and the session goes on. It cannot do that for a `RoundTripper` of yours: over HTTP/2, that would use the dead connection again, even after a reconnect. So let it look for dead connections itself:
+
+```go
+transport := http.DefaultTransport.(*http.Transport).Clone()
+transport.ForceAttemptHTTP2 = true
+transport.HTTP2 = &http.HTTP2Config{SendPingTimeout: 5 * time.Second, PingTimeout: 5 * time.Second}
+resolver.RoundTripper = transport
+```
+
+It then sends a ping whenever nothing has arrived for 5 seconds. That does not happen while a tunnel with the default `KeepAlive` is open, but with a longer one, and after the tunnel is closed until the transport closes its idle connection.
+
 See the [README](../README.md) for the flags of the command-line client. Except for `-listen`, `-pubkey-file`, `-log-level` and `-v`, each is a field with the same default.
 
 ## TLS fingerprint
