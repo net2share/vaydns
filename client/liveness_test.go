@@ -38,16 +38,16 @@ func newSessionInMemory(t *testing.T, idleTimeout, keepAlive time.Duration) (*sm
 			server <- end{conn, rw}
 		}
 	}()
-	conn, sess, err := tunnel.createSession(context.Background(), &tunnel.transport, 1000)
+	sess, err := tunnel.createSession(context.Background(), &tunnel.transport, 1000, func(*pathStats, *liveness) {})
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { sess.Close(); conn.Close() })
+	t.Cleanup(sess.close)
 	s := <-server
 	if s.rw == nil {
 		t.Fatal("no session at the server")
 	}
-	return sess, s.conn, s.rw
+	return sess.Session, s.conn, s.rw
 }
 
 func waitClosed(t *testing.T, sess *smux.Session) {

@@ -10,8 +10,6 @@ import (
 	"syscall"
 	"time"
 
-	log "github.com/sirupsen/logrus"
-
 	"github.com/net2share/vaydns/dns"
 	"github.com/net2share/vaydns/internal/datagram"
 	"github.com/net2share/vaydns/turbotunnel"
@@ -55,7 +53,7 @@ type UDPPacketConn struct {
 }
 
 // answerFilter tells which responses without an error are answers. nil means all. All
-// connections that a Tunnel has with Resolver.Connect share the one of the Tunnel.
+// connections that a Tunnel has with Resolver.PacketConn share the one of the Tunnel.
 type answerFilter = atomic.Pointer[func(*dns.Message) bool]
 
 // lateAnswerTime is how long after a query its answer is still accepted.
@@ -167,10 +165,11 @@ func (c *UDPPacketConn) sendLoop() {
 // warn logs a network error, but not more often than networkErrorWarnInterval
 // for all workers together.
 func (c *UDPPacketConn) warn(err error) {
+	c.forgedStats.pathStats().failed(err)
 	c.warning.Lock()
 	defer c.warning.Unlock()
 	if time.Since(c.lastWarning) >= networkErrorWarnInterval {
-		log.Warnf("udp worker: %v", err)
+		c.forgedStats.logger().Warnf("udp worker: %v", err)
 		c.lastWarning = time.Now()
 	}
 }
@@ -293,7 +292,7 @@ func (c *UDPPacketConn) recv(conn net.PacketConn, timeout time.Duration, answere
 
 		resp, err := dns.MessageFromWireFormat(buf[:n])
 		if err != nil {
-			log.Debugf("udp worker: MessageFromWireFormat: %v", err)
+			c.forgedStats.logger().Debugf("udp worker: MessageFromWireFormat: %v", err)
 			continue
 		}
 
@@ -305,7 +304,7 @@ func (c *UDPPacketConn) recv(conn net.PacketConn, timeout time.Duration, answere
 				continue
 			}
 			// Pass it through — dns.go recvLoop will drop it as a safety net.
-			log.Debugf("udp worker: passing through error response (rcode=%d)", rcode)
+			c.forgedStats.logger().Debugf("udp worker: passing through error response (rcode=%d)", rcode)
 		} else if isAnswer := c.isAnswer.Load(); c.ignoreErrors && isAnswer != nil && !(*isAnswer)(&resp) {
 			c.forgedStats.Record(dns.RcodeNoError)
 			continue

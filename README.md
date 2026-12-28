@@ -593,7 +593,7 @@ Servers before v0.3.0 accept only one size, by default 2: add `-clientid-size 2`
 
 ## Client library
 
-The `client` package (`github.com/net2share/vaydns/client`) provides a reusable Go library for embedding VayDNS in other applications. See [docs/client-library.md](docs/client-library.md) for usage and examples.
+The `client` package (`github.com/net2share/vaydns/client`) provides a reusable Go library for embedding VayDNS in other applications. `Tunnel.Dial` opens connections inside your program, `Tunnel.Serve` forwards those of a local port, and `Tunnel.Connect` tries whether a resolver works. See [docs/client-library.md](docs/client-library.md) for usage and examples.
 
 ## E2E tests
 

@@ -11,7 +11,6 @@ import (
 	"time"
 
 	utls "github.com/refraction-networking/utls"
-	log "github.com/sirupsen/logrus"
 )
 
 const (
@@ -31,6 +30,7 @@ const (
 // one takes its place: some fingerprints do not work with some resolvers, and a
 // network may block some. Each resolver needs a list of its own.
 type fingerprintList struct {
+	log      logger
 	mu       sync.Mutex
 	list     []fingerprint
 	current  int
@@ -63,7 +63,7 @@ func newFingerprintList(spec string) (*fingerprintList, error) {
 	if err != nil {
 		return nil, err
 	}
-	f := &fingerprintList{proven: -1, now: time.Now}
+	f := &fingerprintList{log: logrusLogger, proven: -1, now: time.Now}
 	for i, label := range labels {
 		id := UTLSLookup(label)
 		if id == nil && label != noFingerprint {
@@ -143,14 +143,14 @@ func (f *fingerprintList) report(i int, err error) (again bool) {
 		f.slow = true
 	}
 	f.list[i].failed = true
-	logf := log.Warnf
+	logf := f.log.Warnf
 	if f.slow && f.changes > 0 {
-		logf = log.Debugf // it has been said that there is a problem
+		logf = f.log.Debugf // it has been said that there is a problem
 	}
 	if f.choose() {
 		if !f.slow {
-			log.Warnf("no TLS fingerprint works: %v; trying again, but not as often", err)
-			logf = log.Debugf
+			f.log.Warnf("no TLS fingerprint works: %v; trying again, but not as often", err)
+			logf = f.log.Debugf
 		}
 		f.slow = true
 	}
@@ -168,7 +168,7 @@ func (f *fingerprintList) worked(i int) {
 		return
 	}
 	if f.changes > 0 {
-		log.Infof("the TLS fingerprint %s works", f.list[i])
+		f.log.Infof("the TLS fingerprint %s works", f.list[i])
 	}
 	f.current, f.proven, f.slow, f.changes, f.failures = i, i, false, 0, 0
 	for j := range f.list {

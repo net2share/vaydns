@@ -109,7 +109,7 @@ func TestLogDuringPause(t *testing.T) {
 	mustEndWith(t, done, net.ErrClosed)
 	entries := hook.AllEntries()
 	for _, entry := range entries[slices.IndexFunc(entries, func(e *log.Entry) bool { return strings.Contains(e.Message, hint) }):] {
-		if strings.Contains(entry.Message, "waits for the DoH resolver") {
+		if reason.MatchString(entry.Message) {
 			t.Errorf("logged in another pause: %s", entry.Message)
 		}
 	}

@@ -20,7 +20,6 @@ import (
 
 	"github.com/net2share/vaydns/dns"
 	"github.com/net2share/vaydns/turbotunnel"
-	log "github.com/sirupsen/logrus"
 	"golang.org/x/net/http2"
 )
 
@@ -238,6 +237,10 @@ var logProxy sync.Once
 // connection that died without a reset. If dial is not nil, it opens the connections,
 // also those to a proxy, and the result is an *http.Transport.
 func newDoHTransport(dial dialFunc) http.RoundTripper {
+	return newLoggingDoHTransport(dial, logrusLogger)
+}
+
+func newLoggingDoHTransport(dial dialFunc, log logger) http.RoundTripper {
 	tr, ok := http.DefaultTransport.(*http.Transport)
 	switch {
 	case ok:
@@ -283,11 +286,35 @@ func newDoHTransport(dial dialFunc) http.RoundTripper {
 	return tr
 }
 
+// httpAnswerError is about an answer of a DoH resolver that is not a DNS message.
+type httpAnswerError struct {
+	code int
+	text string
+}
+
+func (e *httpAnswerError) Error() string { return e.text }
+
+var errPlainRedirect = errors.New("refusing a redirect from https to a URL without TLS")
+
+// hideURL replaces the URL in an error of package http by its host. The path or the query of
+// some resolvers identify their user.
+func hideURL(err error) error {
+	urlErr, ok := err.(*url.Error)
+	if !ok {
+		return err
+	}
+	host := "the resolver"
+	if u, err := url.Parse(urlErr.URL); err == nil && u.Host != "" {
+		host = u.Scheme + "://" + u.Host
+	}
+	return fmt.Errorf("%s %s: %w", urlErr.Op, host, urlErr.Err)
+}
+
 // checkRedirect follows redirects like http.Client does by default, but not one from
 // a resolver with https to a URL without TLS.
 func checkRedirect(req *http.Request, via []*http.Request) error {
 	if via[0].URL.Scheme == "https" && req.URL.Scheme != "https" {
-		return errors.New("refusing a redirect from https to a URL without TLS")
+		return errPlainRedirect
 	}
 	if len(via) >= 10 {
 		return errors.New("stopped after 10 redirects")
@@ -330,6 +357,8 @@ type HTTPPacketConn struct {
 	running      sync.WaitGroup
 
 	cancelDials context.CancelFunc // ends attempts to connect, or nil
+
+	stats *ForgedStats // has the logger, and counts errors; may be nil
 
 	// oldConnTime is how long after its last request a connection is closed at
 	// the latest. net/http takes some time to notice that it is idle.
@@ -442,9 +471,10 @@ func (c *HTTPPacketConn) pause() (left time.Duration, asked bool) { return c.lim
 // response to be returned from a future call to ReadFrom. It returns the major
 // version of HTTP, or 0 without a response.
 func (c *HTTPPacketConn) send(conn *dohConn, p []byte) (int, error) {
+	log := c.stats.logger()
 	req, err := http.NewRequest("POST", c.urlString, bytes.NewReader(p))
 	if err != nil {
-		return 0, err
+		return 0, hideURL(err)
 	}
 	req.Header.Set("Accept", "application/dns-message")
 	req.Header.Set("Content-Type", "application/dns-message")
@@ -456,7 +486,10 @@ func (c *HTTPPacketConn) send(conn *dohConn, p []byte) (int, error) {
 			// Some resolvers close the connection above a limit.
 			c.limit.answered(now, failure)
 		}
-		return 0, err
+		if errors.Is(err, errPlainRedirect) {
+			c.stats.pathStats().httpError(err)
+		}
+		return 0, hideURL(err)
 	}
 	defer resp.Body.Close()
 
@@ -475,7 +508,9 @@ func (c *HTTPPacketConn) send(conn *dohConn, p []byte) (int, error) {
 		c.limit.lock.Unlock()
 		ct := resp.Header.Get("Content-Type")
 		if mt, _, _ := mime.ParseMediaType(ct); mt != "application/dns-message" {
-			return resp.ProtoMajor, fmt.Errorf("unknown HTTP response Content-Type %+q", ct)
+			err := &httpAnswerError{resp.StatusCode, fmt.Sprintf("unknown HTTP response Content-Type %+q", ct)}
+			c.stats.pathStats().httpError(err)
+			return resp.ProtoMajor, err
 		}
 		body, err := io.ReadAll(io.LimitReader(resp.Body, 64000))
 		if err == nil {
@@ -498,6 +533,7 @@ func (c *HTTPPacketConn) send(conn *dohConn, p []byte) (int, error) {
 		// Ignore err != nil; don't report an error if we at least
 		// managed to send.
 	default:
+		c.stats.pathStats().httpError(&httpAnswerError{resp.StatusCode, "HTTP status " + resp.Status})
 		// We primarily are thinking of 429 Too Many Requests here, but
 		// any other unexpected response codes will also cause us to
 		// rate-limit ourselves and emit a log message.
@@ -628,8 +664,9 @@ func (c *HTTPPacketConn) exchange(conn *dohConn, opens bool, p []byte) {
 		select {
 		case <-c.Closed(): // that may be the reason
 		default:
+			c.stats.pathStats().failed(err)
 			if now-last >= int64(errorLogInterval) && c.lastError.CompareAndSwap(last, now) {
-				log.Errorf("sendLoop: %v", err)
+				c.stats.logger().Errorf("sendLoop: %v", err)
 			}
 		}
 	}
@@ -682,6 +719,7 @@ func (c *HTTPPacketConn) sendLoop() {
 			// Stop sending while we are rate-limiting ourselves (as a
 			// result of a Retry-After response header, for example).
 			if left, _ := c.limit.pause(); left > 0 {
+				c.stats.pathStats().waiting(errPaused)
 				break // drop it
 			}
 			if conn, opens := c.next(); conn != nil {

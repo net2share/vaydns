@@ -18,6 +18,7 @@ var errStreamClosed = fmt.Errorf("%w (%w)", net.ErrClosed, io.ErrClosedPipe)
 type streamConn struct {
 	*smux.Stream
 	local, remote streamAddr
+	release       func() // to be called after Close, or nil
 }
 
 func newStreamConn(stream *smux.Stream, conv uint32, domain dns.Name) *streamConn {
@@ -49,7 +50,11 @@ func (c *streamConn) Write(p []byte) (int, error) {
 }
 
 func (c *streamConn) Close() error {
-	return c.opError("close", c.Stream.Close())
+	err := c.Stream.Close()
+	if c.release != nil {
+		c.release()
+	}
+	return c.opError("close", err)
 }
 
 // WriteTo is what io.Copy calls. It returns nil at the end of the stream, and an
@@ -89,4 +94,9 @@ type errWriter struct {
 func (w *errWriter) Write(p []byte) (n int, err error) {
 	n, w.err = w.w.Write(p)
 	return n, w.err
+}
+
+// streamName is the name of a stream in the log.
+func streamName(conv uint32, stream *smux.Stream) string {
+	return fmt.Sprintf("stream %08x:%d", conv, stream.ID())
 }

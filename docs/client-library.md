@@ -1,114 +1,364 @@
 # Client Library
 
-The `client` package provides a reusable Go library for building DNS tunnel clients.
-
-## Import
+The `client` package connects a Go program to a VayDNS server: through a DNS resolver to the server, and from there to the program behind it, such as a proxy.
 
 ```go
 import "github.com/net2share/vaydns/client"
 ```
 
-## Usage
+## Which call for which need
 
-There are two ways to use the library:
+| You want | Use |
+|---|---|
+| connections inside your program, as in a proxy core | [`Dial`](#dial-connections-inside-your-program) |
+| a local port that other programs connect to | [`Serve`](#serve-a-local-port), or its short form `ListenAndServe` |
+| to know whether a resolver, a key or a domain works | [`Connect`](#connect-try-a-resolver) |
+| to show the state of the tunnel, or to change the resolver after failures | [`OnState`](#states) |
+| to protect or open the sockets yourself, as in a VPN app | [`DialerControl`, `DialContext` or `Open`](#vpn-apps-and-other-cores) |
+| an app for Android or iOS | [a small wrapper](#phone-apps-with-gomobile) |
 
-### Step-by-step API
+A `Tunnel` works like an `http.Server`: set its fields, then call a method. All of them connect by themselves. They can be used together and from several goroutines, and share one session. Call `Close` when you do not need the tunnel any more.
 
-For embedding in frameworks like xray-core where you need control over each layer:
+## Dial: connections inside your program
 
-```go
-r, err := client.NewResolver(client.ResolverTypeUDP, "8.8.8.8:53")
-if err != nil {
-	return err
-}
-ts, err := client.NewTunnelServer("t.example.com", "pubkey-hex")
-if err != nil {
-	return err
-}
-t, err := client.NewTunnel(r, ts)
-if err != nil {
-	return err
-}
-defer t.Close() // also needed when a step below fails
-
-if err := t.InitiateResolverConnection(); err != nil {
-	return err
-}
-if err := t.InitiateDNSPacketConn(ts.Addr); err != nil {
-	return err
-}
-if err := t.InitiateKCPConn(ts.MTU); err != nil {
-	return err
-}
-if err := t.InitiateNoiseChannel(); err != nil { // the first step that needs the server
-	return err
-}
-if err := t.InitiateSmuxSession(); err != nil {
-	return err
-}
-
-stream, err := t.OpenStream()
-if err != nil {
-	return err
-}
-return useStream(stream) // your code; stream is a net.Conn
-```
-
-Each `Initiate*` method sets up one layer of the protocol stack, and returns an error if the layer below is missing. `OpenStream()` returns a `net.Conn`. Unlike a TCP connection, it has no `CloseWrite`, so one direction cannot be closed alone. `t.Handle(conn)` forwards a local `*net.TCPConn` through a new stream, and returns when both are done. It does not close `conn`.
-
-The addresses of a stream are only names: `RemoteAddr()` is the tunnel domain with port 0, and `LocalAddr()` the session and the number of the stream, as in the log. Errors are like those of a TCP connection:
-
-- `net.ErrClosed`: the stream or the tunnel was closed, or the session is lost. `Read` returns `io.EOF` only when the server has closed the stream; `Write` returns it then, too.
-- `os.ErrDeadlineExceeded`: a deadline has passed. Close the stream if it was a `Write`: a part of the data may still be sent, and the returned number of bytes does not count it.
-
-Test for them with `errors.Is`. The text of an error contains the tunnel domain; remove it if your users share their logs.
-
-To connect again, for example when the session has ended, call the steps again on the same tunnel, from `InitiateResolverConnection` on. To keep the connection to the resolver, begin with `InitiateKCPConn` instead. If the handshake fails, begin again with `InitiateKCPConn` or an earlier step. `InitiateResolverConnection`, `InitiateDNSPacketConn` and `InitiateKCPConn` close the layer that they replace and those above it, so all streams of the old session end, even if the handshake fails later. If one of these three returns an error, it has closed nothing. The other two replace nothing: a second `InitiateNoiseChannel` or `InitiateSmuxSession` on the same connection returns an error, and the session goes on.
-
-### Managed API
-
-For standalone clients that need automatic session management and reconnection:
+This program gets a web page through a SOCKS5 proxy behind the server:
 
 ```go
-r, err := client.NewResolver(client.ResolverTypeUDP, "8.8.8.8:53")
+server, err := client.NewTunnelServer("t.example.com", publicKey)
 if err != nil {
-	return err
+	log.Fatal(err)
 }
-ts, err := client.NewTunnelServer("t.example.com", "pubkey-hex")
-if err != nil {
-	return err
+tunnel := &client.Tunnel{
+	Resolver:     client.Resolver{ResolverType: client.ResolverTypeDOH, ResolverAddr: "https://8.8.8.8/dns-query"},
+	TunnelServer: server,
 }
-t, err := client.NewTunnel(r, ts)
-if err != nil {
-	return err
-}
+defer tunnel.Close()
 
-return t.ListenAndServe("127.0.0.1:7000") // blocks, handles reconnection
+// Every connection of the HTTP client is a stream of the tunnel. It connects by itself.
+socks, err := proxy.SOCKS5("tcp", "behind the tunnel", nil, tunnelDialer{tunnel})
+if err != nil {
+	log.Fatal(err)
+}
+browser := http.Client{Transport: &http.Transport{DialContext: socks.(proxy.ContextDialer).DialContext}}
+resp, err := browser.Get("https://example.com/")
+if err != nil {
+	log.Fatal(err)
+}
+defer resp.Body.Close()
+io.Copy(os.Stdout, resp.Body)
 ```
-
-`ListenAndServe` opens a local TCP listener, creates tunnel sessions with automatic reconnection on failure, and forwards connections through the tunnel. The address must not be empty; `:7000` listens on all networks.
-
-To stop it, call `t.Close()` from another goroutine: it closes the listener and all connections, and `ListenAndServe` returns an error that wraps `net.ErrClosed`. Or use `ListenAndServeContext`, which also ends when its context is done. Data that a slow program has not taken yet is lost then. A closed tunnel can be started again; change its settings only after `ListenAndServe` has returned. Do not mix `ListenAndServe` with the single steps on one tunnel: each has a session of its own.
-
-## Key types
-
-| Type | Description |
-|------|-------------|
-| `Resolver` | DNS transport configuration (UDP, TCP, DoT, or DoH) |
-| `TunnelServer` | Server domain + public key + wire protocol settings |
-| `Tunnel` | Main tunnel connection with session and timeout configuration |
-| `Outbound` | High-level API that takes lists of resolvers and servers, but uses only the first of each for now |
-
-## Resolver types
 
 ```go
-client.ResolverTypeUDP  // plaintext UDP DNS
-client.ResolverTypeTCP  // plaintext DNS over TCP (RFC 7766), address such as "8.8.8.8:53"
-client.ResolverTypeDOT  // DNS over TLS (RFC 7858)
-client.ResolverTypeDOH  // DNS over HTTPS (RFC 8484)
+// tunnelDialer opens a stream for each connection. All of them end at the same program behind
+// the server, so there is no address.
+type tunnelDialer struct{ tunnel *client.Tunnel }
+
+func (d tunnelDialer) DialContext(ctx context.Context, _, _ string) (net.Conn, error) {
+	return d.tunnel.Dial(ctx)
+}
+
+func (d tunnelDialer) Dial(network, address string) (net.Conn, error) {
+	return d.DialContext(context.Background(), network, address)
+}
 ```
+
+`Dial` returns a `net.Conn` to the program behind the server.
+
+- It connects first if there is no session, and again when the last one is lost.
+- It makes one attempt, which all callers share. If that fails, all get its error, a [`*client.ConnectError`](#errors). During the pause after a failure, `Dial` returns the same error at once, so it is safe to call it for every request. The pause begins with `ReconnectMinDelay` (1 s), doubles, and is at most 5 seconds.
+- `ctx` is only for opening. A caller that gives up does not end the attempt for the others, and the stream lives on without `ctx`.
+- Give `ctx` a time limit. Without one, an attempt over UDP or DoH takes up to `HandshakeTimeout` (15 s). Over TCP or DoT, connecting to the resolver comes on top: up to 30 seconds. If a session is lost while `Dial` uses it, that can come twice, together more than a minute.
+- With `MaxStreams`, `Dial` waits for a free place until `ctx` is done.
+
+A program that wants to wait for a better network calls it again:
+
+```go
+// dialAgain is like Dial, but it does not give up when the network or the resolver fails. An
+// error is about a setting, the end of the tunnel or that of ctx.
+func dialAgain(ctx context.Context, tunnel *client.Tunnel) (net.Conn, error) {
+	for {
+		conn, err := tunnel.Dial(ctx)
+		var failed *client.ConnectError
+		if err == nil || ctx.Err() != nil || !errors.As(err, &failed) {
+			return conn, err
+		}
+		select {
+		case <-time.After(time.Second): // Dial has a pause of its own, but then returns at once
+		case <-ctx.Done():
+		}
+	}
+}
+```
+
+Always close the connection. Unlike one over TCP, it has no `CloseWrite`, so one direction cannot be closed alone. Its addresses are only names: `RemoteAddr()` is the tunnel domain with port 0, and `LocalAddr()` the session and the number of the stream, as in the log.
+
+**When a session is lost**, for example because the network is gone, the tunnel notices it after 1.5 times `IdleTimeout`, so after 15 seconds by default. When the server was restarted, it says so, and the tunnel notices it after about 3 seconds (15 with servers up to v0.2.9). Connections that were opened before fail then. `Dial` helps in one point: if the server has been silent for 2.5 times `KeepAlive` (5 seconds), it waits for a sign of life, or for a new session, before it returns a connection. `Connect` does so, too.
+
+## Serve: a local port
+
+```go
+server, err := client.NewTunnelServer("t.example.com", publicKey)
+if err != nil {
+	log.Fatal(err)
+}
+tunnel := &client.Tunnel{
+	Resolver:     client.Resolver{ResolverType: client.ResolverTypeUDP, ResolverAddr: "8.8.8.8:53"},
+	TunnelServer: server,
+}
+defer tunnel.Close()
+
+ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+defer stop()
+ln, err := net.Listen("tcp", "127.0.0.1:0") // 0 means any free port
+if err != nil {
+	log.Fatal(err)
+}
+fmt.Println("Set the proxy of your browser to", ln.Addr())
+err = tunnel.Serve(ctx, ln)
+if err != nil && ctx.Err() == nil {
+	log.Fatal(err)
+}
+```
+
+`Serve` accepts connections from any `net.Listener`, also from a Unix socket or one of your own, and forwards each to the program behind the server. It connects at once, and reconnects by itself until `ctx` is done, the listener is closed or the tunnel is closed. Then it closes the listener and all its connections, and returns the reason. After `Close`, that always matches `net.ErrClosed`.
+
+- Connections that arrive during an outage wait for the next session. Those that programs give up in the meantime are dropped.
+- The pause between two attempts grows from `ReconnectMinDelay` (1 s) to `ReconnectMaxDelay` (30 s). While a connection waits, it is at most 5 seconds. A new call of `Serve` does not take over a long pause: it connects at once, or, if the last attempt has just failed, `ReconnectMinDelay` after that began.
+- With `MaxStreams`, more connections wait until one of the others ends. The log says so.
+
+`tunnel.ListenAndServe("127.0.0.1:7000")` does the same with a port of its own, until `Close`. The address must not be empty; `:7000` listens on all networks. It is older than `Serve`: without a `Logger`, it logs with [logrus](https://github.com/sirupsen/logrus).
+
+## Connect: try a resolver
+
+`Connect` makes one attempt, and returns why it has failed:
+
+```go
+server, err := client.NewTunnelServer("t.example.com", publicKey)
+if err != nil {
+	log.Fatal(err)
+}
+for _, addr := range []string{"8.8.8.8:53", "1.1.1.1:53", "9.9.9.9:53"} {
+	if err := testResolver(server, addr); err != nil {
+		fmt.Printf("%s: %v\n", addr, err)
+		continue
+	}
+	fmt.Println(addr, "works")
+	break
+}
+```
+
+```go
+func testResolver(server client.TunnelServer, addr string) error {
+	tunnel := &client.Tunnel{
+		Resolver:     client.Resolver{ResolverType: client.ResolverTypeUDP, ResolverAddr: addr, UDPWorkers: 16},
+		TunnelServer: server,
+		Logger:       slog.New(slog.DiscardHandler),
+	}
+	defer tunnel.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	return tunnel.Connect(ctx)
+}
+```
+
+If the tunnel works, go on using it with `Dial` or `Serve` instead of closing it: `Connect` has already opened the session. Without `Close`, it stays open.
+
+Every call makes an attempt. The pause of `Dial` after a failure does not count here, so wait a bit yourself before you call `Connect` again.
+
+## Errors
+
+| Error of `Dial` or `Connect` | Meaning |
+|---|---|
+| `*client.ConnectError` | An attempt to connect has failed. Another one can work. |
+| matches `net.ErrClosed` | The tunnel was closed. |
+| the cause of `ctx` | It is done. That is `ctx.Err()`, or what `context.Cause(ctx)` returns if the program has given a cause. If it was during an attempt, it is wrapped in a `ConnectError`, which says what is known so far. |
+| a text with the name of a field, such as `KeepAlive` | This setting can never work. Nothing was sent. The next call reads the settings again. |
+
+Look for a `ConnectError` first: it wraps its causes, for example an error of your `DialContext`, and one of them can match `net.ErrClosed` as well. It is a `net.Error`, so `Timeout()` says whether the time was over, also that of `ctx` unless the program has given a cause of its own.
+
+A `ConnectError` counts what came back:
+
+| What the client sees | Most likely reason |
+|---|---|
+| nothing | The resolver cannot be reached, or does not answer. `ResolverErr` may say more. |
+| `SERVFAIL` | The resolver gets no answer from the tunnel server: it is down, or a network in between blocks it, or the domain is wrong. |
+| `NXDOMAIN` | The domain or the record type is wrong. A censor can also forge such answers. |
+| `REFUSED` | The resolver does not work for you, or not for this domain. |
+| `Other` | The answers do not come from the tunnel server: they are forged, or the resolver does not support the record type. |
+| `HTTPErrors` | The DoH resolver answers, but not with a DNS message: 403 or 429 if it refuses you or so many requests, 502 or 504 if it gets no answer from the server. With 404 or a web page, there is no resolver at this address, or the network wants its users to log in first. `ResolverErr` has the last one. |
+| `Answers`, not `Acknowledged` | The server answers, but does not understand the client: the client ID size or the dnstt mode is different. Or many packets are lost. |
+| `Acknowledged` | The server has received the handshake, but its answer has not arrived: the public key is wrong, or many packets are lost. |
+
+```go
+tunnel := &client.Tunnel{TunnelServer: server}
+defer tunnel.Close()
+err := tunnel.Connect(context.Background())
+var failed *client.ConnectError
+switch {
+case err == nil:
+	fmt.Println("connected")
+case !errors.As(err, &failed):
+	fmt.Println("wrong settings, or the tunnel was closed:", err)
+case failed.Acknowledged:
+	fmt.Println("check the public key, or try again on a better network")
+case failed.Answers > 0:
+	fmt.Println("check the client ID size")
+case failed.NXDOMAIN > 0:
+	fmt.Println("check the domain and the record type")
+default:
+	fmt.Println("try another resolver:", err)
+}
+```
+
+Connections from `Dial` have the errors of package `net`:
+
+- `net.ErrClosed`: the connection or the tunnel was closed, or the session is lost. `Read` returns `io.EOF` only when the server has closed the connection; `Write` returns it then, too. So `io.EOF` means that no session was lost, but not that you have got everything: the server also closes the connection when the program behind it has failed. As over TCP, only the protocol of that program can say whether a download is complete.
+- `os.ErrDeadlineExceeded`: a deadline has passed. Close the connection if it was a `Write`: a part of the data may still be sent, and the returned number of bytes does not count it.
+
+The texts can contain the tunnel domain and the address of the resolver, but only the host of a DoH resolver. Remove them if your users share their logs.
+
+## States
+
+`OnState` learns when a session begins, when it is lost, and of every attempt that has failed. This tunnel takes the next resolver after three failures. With a resolver that does not answer, each takes as long as `HandshakeTimeout` (15 s), so a shorter one makes the change faster:
+
+```go
+resolvers := []client.Resolver{
+	{ResolverType: client.ResolverTypeUDP, ResolverAddr: "8.8.8.8:53"},
+	{ResolverType: client.ResolverTypeDOT, ResolverAddr: "1.1.1.1:853"},
+}
+var current atomic.Int64
+failures := 0
+tunnel := &client.Tunnel{
+	TunnelServer: server,
+	Resolver: client.Resolver{Open: func(ctx context.Context) (net.PacketConn, error) {
+		return resolvers[int(current.Load())%len(resolvers)].PacketConn(ctx)
+	}},
+	OnState: func(state client.State, err error) {
+		fmt.Println("the tunnel is", state, err)
+		if err == nil {
+			failures = 0
+		} else if failures++; failures%3 == 0 {
+			current.Add(1)
+		}
+	},
+}
+defer tunnel.Close()
+fmt.Println(tunnel.ListenAndServe("127.0.0.1:7000"))
+```
+
+- `err` is nil when there is a session, and only then. Later versions may have more states, so count the errors, as here, and not everything that is not `StateConnected`.
+- With `Open`, the example gets the next resolver with the next attempt: `Open` is called for each. A program that calls `Connect` in a loop does not need `OnState` for that: it can count the errors of `Connect` instead.
+- The calls come one after another and in the right order, from a goroutine of their own. So the function may take long, and it may use the tunnel, also `Close`.
+- `Dial` and `Connect` connect only when they are called. So after `disconnected`, nothing happens until the next call. `Serve` and `ListenAndServe` try again by themselves.
+- When the last `Serve` returns, the session ends, and `OnState` gets the reason. After the end of a context, that is its cause.
+- `Close` is not reported. One call can still be running when it returns, and then no more follow.
+
+## Logging
+
+By default, `Connect`, `Dial` and `Serve` log to `slog.Default()`. Set `Logger` for something else, also for `ListenAndServe`:
+
+```go
+tunnel := &client.Tunnel{TunnelServer: server}
+
+// To a file of the app, with more details:
+file, err := os.Create("tunnel.log")
+if err != nil {
+	log.Fatal(err)
+}
+tunnel.Logger = slog.New(slog.NewTextHandler(file, &slog.HandlerOptions{Level: slog.LevelDebug}))
+
+// Nowhere:
+tunnel.Logger = slog.New(slog.DiscardHandler)
+```
+
+Each message has the attribute `tunnel` with the tunnel domain. Use `Logger.With` to add more, for example if you have several tunnels for one domain.
+
+| Level | What |
+|---|---|
+| Error | nothing of the tunnel, only a panic in your `OnState` |
+| Warn | the tunnel does not work at the moment, or a setting is bad |
+| Info | a session begins, or something else that happens seldom |
+| Debug | single connections, errors that `Connect` or `Dial` return, and all settings |
+
+Keys and passwords are not in the log, and of the URL of a DoH resolver only the host, because the rest can identify a user. `ListenAndServe` without a `Logger`, the old functions, and those for a single layer such as `NewDNSPacketConn` log to the standard logger of logrus. With `logrus.SetOutput(io.Discard)` you turn only these off.
+
+## Close
+
+`Close` ends everything, and all calls that are running: they return `net.ErrClosed`. It can be called at any time and more than once. After it, `Dial`, `Connect` and `Serve` return `net.ErrClosed` as well; make a new `Tunnel` to go on. Only `ListenAndServe` and the [old functions](#from-the-old-functions-to-the-new-ones) can start a closed tunnel again.
+
+`Close` does not wait for its last goroutines. For a moment, `Logger` can still get a few messages at the level Debug, and your `DialerControl`, `DialContext` or `Open` some calls. The latter two have to return when their `ctx` is done: `Close` returns without them, but their goroutine stays until then. A request to a DoH resolver that does not answer ends after up to a minute.
+
+The session of a tunnel that has only been used with `Serve` or `ListenAndServe` also ends with the last of these calls.
+
+## Settings
+
+All settings are fields. 0 or an empty text always means the default, so leave out what you do not need. A tunnel needs only `Resolver` and `TunnelServer`.
+
+`NewTunnelServer` makes a `TunnelServer` from the domain and the public key: the 64 hex digits that `vaydns-server -gen-key` prints, or that are in its file for the public key, without the line break at the end (`strings.TrimSpace`). A `Resolver` needs a type and an address:
+
+| `ResolverType` | | Example of `ResolverAddr` |
+|---|---|---|
+| `client.ResolverTypeUDP` | plain DNS | `8.8.8.8:53` |
+| `client.ResolverTypeTCP` | plain DNS over TCP (RFC 7766) | `8.8.8.8:53` |
+| `client.ResolverTypeDOT` | DNS over TLS (RFC 7858) | `1.1.1.1:853` |
+| `client.ResolverTypeDOH` | DNS over HTTPS (RFC 8484) | `https://dns.google/dns-query` |
 
 `ResolverTypeTCP` is for networks where UDP to port 53 does not work and DoT and DoH are blocked. It works like DoT, but without encryption, so it is as easy to recognise and to block as UDP. See the [README](../README.md#transport-pick-one) for which one to choose.
+
+The first call of `Connect`, `Dial` or `Serve` checks them and makes a copy. Changes after that have no effect; make a new `Tunnel` for other settings. Before anything is sent, a setting that can never work is an error with the name of the field, such as an unknown name, a `KeepAlive` longer than `IdleTimeout`, or a resolver address without a port. A setting that has no effect, or a bad one, is logged as a warning. `Check` returns the same error without connecting, for example for a form that a user fills in.
+
+This example shows all fields, not values to copy:
+
+```go
+// Resolver options
+r.Fingerprints = "Firefox"            // TLS fingerprints for DoT and DoH, see "TLS fingerprint"
+r.RoundTripper = customTransport      // custom HTTP transport for DoH (then Fingerprints has no effect)
+r.DialerControl = socketControl       // called for every socket to the resolver (SO_MARK, SO_BINDTODEVICE, etc.)
+r.DialContext = dialFunction          // opens every connection to the resolver, instead of DialerControl
+r.UDPWorkers = 200                    // concurrent UDP workers, see "Speed and traffic"
+r.UDPSharedSocket = true              // single socket mode
+r.UDPQueriesPerSocket = 10            // queries from one socket and source port (0 = 1, -1 = keep the socket)
+r.UDPTimeout = 500 * time.Millisecond // per-query timeout
+r.UDPAcceptErrors = true              // accept the first response, also an error or an empty one (disables forged filtering)
+
+// Tunnel server options
+ts.DnsttCompat = true   // original dnstt wire format; the record type is then always txt
+ts.ClientIDSize = 2     // must be the same as on the server; leave it 0 (the default, 4) unless the server uses another size, such as 2 before v0.3.0
+ts.MaxQnameLen = 105    // QNAME length constraint; leave it 0 for the default
+ts.MaxNumLabels = 2     // label count constraint
+ts.RPS = 200            // rate limit queries/second
+ts.MTU = 40             // most data in a query, if less than fits (at least 25)
+ts.RecordType = "cname" // DNS record type for downstream data: txt, null, cname, a, aaaa, mx, ns, srv, caa (default: "txt")
+
+// Session options
+t.IdleTimeout = 10 * time.Second // the same as on the server
+t.KeepAlive = 2 * time.Second    // the same as on the server, see below
+t.HandshakeTimeout = 15 * time.Second
+t.OpenStreamTimeout = 10 * time.Second
+t.MaxStreams = 256                              // open at the same time; more have to wait
+t.ReconnectMinDelay = 1 * time.Second           // the pause after the first failure
+t.ReconnectMaxDelay = 30 * time.Second          // the longest pause, at least ReconnectMinDelay
+t.SessionCheckInterval = 500 * time.Millisecond // the pause of Serve after a temporary error of the listener
+t.OnState = stateFunc                           // see "States"
+t.Logger = logger                               // see "Logging"
+
+// Transport queue options
+t.PacketQueueSize = 512                             // queue capacity
+t.KCPWindowSize = 256                               // KCP window, at most PacketQueueSize (0 = half of it)
+t.QueueOverflowMode = turbotunnel.QueueOverflowDrop // "drop" or "block"
+```
+
+The defaults are constants, such as `client.DefaultClientIDSize`, `client.DefaultMaxQnameLen` and `client.DefaultKeepAlive`. Do not copy the numbers: they can change with a new version.
+
+`IdleTimeout` and `KeepAlive` have to fit the server, which by default has 10 s and 2 s. A server ends a session when it has heard nothing for its own idle timeout (since v0.3.0, for twice as long). So on a server of v0.2.9 with default settings, a client with a `KeepAlive` of 10 s can lose its session when it is idle, and with more than 10 s it does lose it, and does not notice at first. For longer times, change both sides.
+
+For `DialerControl` and `DialContext`, and for `client.Resolver{Open: ...}`, which replaces all of these options of a `Resolver`, see [VPN apps and other cores](#vpn-apps-and-other-cores).
+
+By default each UDP query is sent from a new socket. With `UDPQueriesPerSocket = 10`, a worker keeps its socket for ten queries: fewer connections for home routers and old devices to remember (keep it small: on some networks a flow to a resolver goes silent after about 15 queries). With `-1` each worker keeps its socket until the socket fails, for a resolver on the same computer such as a pool on `127.0.0.1`. Use it only there: a worker then does not pause after a query without answer, so when a public resolver stops answering, the client goes on with about 200 queries per second (100 workers, 500 ms). `UDPSharedSocket` is something else: a single socket for everything. Fewer source ports make forged answers easier and the traffic easier to recognise and to block.
+
+For DoH over HTTP/2, the client opens up to 4 connections when it is busy, because some resolvers limit the rate of each. Each one has an HTTP transport of its own, and a new one after a reconnect or when it gets no answer any more. With `Fingerprints = "none"`, that is a copy of `http.DefaultTransport`, if this is an `*http.Transport`. Protocols that were added with `RegisterProtocol` and settings that were made through `http2.ConfigureTransports` are not copied; use the `HTTP2` field of `http.Transport` for the latter. With `DialContext` or `DialerControl`, the functions of `http.DefaultTransport` that open connections are not used. Set `RoundTripper` to use a single transport of your own.
+
+See the [README](../README.md) for the flags of the command-line client. Except for `-listen`, `-pubkey-file`, `-log-level` and `-v`, each is a field with the same default.
 
 ## TLS fingerprint
 
@@ -208,13 +458,13 @@ resolver := client.Resolver{
 
 - `WriteTo` gets a DNS query. It should send it to a resolver and return without waiting for the answer. `ReadFrom` returns the next answer, in any order. Neither address means anything, so ignore the one of `WriteTo`. The tunnel does not use deadlines. This also means that a plain socket is not enough: wrap one from `net.ListenPacket` so that `WriteTo` sends to your resolver, and one from `net.DialUDP` so that it calls `Write`.
 - Lost messages are sent again. Pass on all answers: the tunnel ignores those with an error, and those that are not from its server, and waits for the right one.
-- `Open` is called when the tunnel connects, and again when it reconnects. Return a new connection each time, because the tunnel closes the old one. `Close` must end a `ReadFrom` that waits.
-- An error of `ReadFrom` or `WriteTo` ends the session, and `ListenAndServe` then opens a new one. With the single steps, the streams end after 1.5 times `IdleTimeout`. An error that can pass only costs the message: a timeout, or a `syscall.Errno` such as `ENETUNREACH`. A core that has other errors for this should not return them.
-- `ctx` ends when the tunnel is closed. `Open` must return then. Unlike that of `DialContext`, it does not end when `Open` returns, so you can keep it to open a replacement later.
+- `Open` is called for every attempt to connect. Return a new connection each time, because the tunnel closes the old one. `Close` must end a `ReadFrom` that waits.
+- An error of `ReadFrom` or `WriteTo` ends the session, and the tunnel then opens a new one, as after any other loss. An error that can pass only costs the message: a timeout, or a `syscall.Errno` such as `ENETUNREACH`. A core that has other errors for this should not return them.
+- `ctx` ends when the tunnel is closed. `Open` must return then: a call of `Serve` or `ListenAndServe` that ends waits for it. Unlike that of `DialContext`, it does not end when `Open` returns, so you can keep it to open a replacement later.
 
-### Connect: several resolvers
+### PacketConn: several resolvers
 
-`Resolver.Connect` opens one of the transports of the library alone. With `Open`, this makes a tunnel over several resolvers:
+`Resolver.PacketConn` opens one of the transports of the library alone. With `Open`, this makes a tunnel over several resolvers:
 
 ```go
 resolvers := []client.Resolver{
@@ -248,7 +498,7 @@ type member struct {
 // openAll returns as soon as one resolver is connected. The others are added when they are.
 func openAll(ctx context.Context, resolvers []client.Resolver) (net.PacketConn, error) {
 	c := &roundRobin{answers: make(chan []byte)}
-	c.ctx, c.cancel = context.WithCancel(ctx) // with what Connect needs from the tunnel
+	c.ctx, c.cancel = context.WithCancel(ctx) // with what PacketConn needs from the tunnel
 	connected := make(chan net.PacketConn, len(resolvers))
 	for _, r := range resolvers {
 		go c.use(r, connected)
@@ -265,13 +515,13 @@ func openAll(ctx context.Context, resolvers []client.Resolver) (net.PacketConn, 
 
 // use connects to a resolver, sooner or later, and passes on its answers.
 func (c *roundRobin) use(r client.Resolver, connected chan<- net.PacketConn) {
-	conn, err := r.Connect(c.ctx)
+	conn, err := r.PacketConn(c.ctx)
 	for err != nil {
 		select {
 		case <-c.ctx.Done():
 			return
 		case <-time.After(5 * time.Second):
-			conn, err = r.Connect(c.ctx)
+			conn, err = r.PacketConn(c.ctx)
 		}
 	}
 	context.AfterFunc(c.ctx, func() { conn.Close() }) // also ends ReadFrom
@@ -327,71 +577,139 @@ func (c *roundRobin) Close() error {
 }
 ```
 
-`Connect` returns a connection to the resolver, not a tunnel: the tunnel server is not asked. Give it the context of `Open`, as here, also when you replace a connection later. The context carries `PacketQueueSize` and `QueueOverflowMode` of the tunnel, its domain and record type for the filter against forged answers, and what also counts after a reconnect: the time that a DoH resolver has told the client to wait, and the TLS fingerprint that has worked.
+It opens only the connection to the resolver and does not ask the tunnel server. To find out whether a tunnel works, use [`Tunnel.Connect`](#connect-try-a-resolver).
 
-`Connect` returns an error for a TCP or DoT resolver that cannot be reached, so `openAll` tries again later. UDP and DoH open their connections only when there is something to send. The connection recovers from failures by itself, so a resolver that is gone just does not answer. Only with `UDPSharedSocket` and without `DialContext`, `ReadFrom` and `WriteTo` can return an error of the network. With UDP, it ignores answers that cannot be from the tunnel server, unless `UDPAcceptErrors` is set, so ordinary DNS queries may get no answer. Use a connection for one tunnel at a time: two would take the answers of each other. Close it when you no longer need it.
+Give `PacketConn` the context of `Open`, as here, also when you replace a connection later. The context carries `PacketQueueSize` and `QueueOverflowMode` of the tunnel, its domain and record type for the filter against forged answers, and what also counts after a reconnect: the time that a DoH resolver has told the client to wait, and the TLS fingerprint that has worked.
 
-## Configuration
+It returns an error for a TCP or DoT resolver that cannot be reached, so `openAll` tries again later. UDP and DoH open their connections only when there is something to send. The connection recovers from failures by itself, so a resolver that is gone just does not answer. Only with `UDPSharedSocket` and without `DialContext`, `ReadFrom` and `WriteTo` can return an error of the network. With UDP, it ignores answers that cannot be from the tunnel server, unless `UDPAcceptErrors` is set, so ordinary DNS queries may get no answer. Use a connection for one tunnel at a time: two would take the answers of each other. Close it when you no longer need it.
 
-All configuration is done through struct fields. Set them before the first `Initiate*` step or `ListenAndServe`. `NewTunnel` copies the `Resolver` and the `TunnelServer`; after that, change `t.Resolver` and `t.TunnelServer`.
+## Phone apps with gomobile
 
-0 or an empty text always means the default, so leave out what you do not need. `ListenAndServe` checks the settings before anything is sent, and returns an error with the name of the field if one can never work, such as an unknown name, a `KeepAlive` longer than `IdleTimeout`, or a resolver address without a port. Each `Initiate*` step checks those that it uses itself. A setting that has no effect, or a bad one, is logged as a warning.
-
-This example shows all fields, not values to copy:
+gomobile can bind only functions with simple types, so an app needs a small wrapper. This one is complete:
 
 ```go
-// Resolver options
-r.Fingerprints = "Firefox"                      // TLS fingerprints for DoT and DoH, see above
-r.RoundTripper = customTransport                // custom HTTP transport for DoH (then Fingerprints has no effect)
-r.DialerControl = controlFunc                   // called for every socket to the resolver (SO_MARK, SO_BINDTODEVICE, etc.)
-r.DialContext = dialFunc                        // opens every connection to the resolver, instead of DialerControl
-r.UDPWorkers = 200                              // concurrent UDP workers, see "Speed and traffic"
-r.UDPSharedSocket = true                        // single socket mode
-r.UDPQueriesPerSocket = 10                      // queries from one socket and source port (0 = 1, -1 = keep the socket)
-r.UDPTimeout = 500 * time.Millisecond           // per-query timeout
-r.UDPAcceptErrors = true                        // accept the first response, also an error or an empty one (disables forged filtering)
+// Phone is a wrapper for apps that use gomobile.
+type Phone struct {
+	mu     sync.Mutex
+	tunnel *client.Tunnel
+	port   int
+}
 
-// Tunnel server options
-ts.DnsttCompat = true    // original dnstt wire format; the record type is then always txt
-ts.ClientIDSize = 2      // must be the same as on the server; leave it 0 (the default, 4) unless the server uses another size, such as 2 before v0.3.0
-ts.MaxQnameLen = 105     // QNAME length constraint; leave it 0 for the default
-ts.MaxNumLabels = 2      // label count constraint
-ts.RPS = 200             // rate limit queries/second
-ts.MTU = 40              // most data in a query, if less than fits (at least 25)
-ts.RecordType = "cname"  // DNS record type for downstream data: txt, null, cname, a, aaaa, mx, ns, srv, caa (default: "txt")
+// Callbacks are implemented by the app, in Kotlin or Swift.
+type Callbacks interface {
+	Protect(fd int) bool // VpnService.protect; always true where it is not needed
+	State(connected bool, reason string)
+	Log(line string)
+}
 
-// Session options
-t.IdleTimeout = 10 * time.Second // the same as on the server
-t.KeepAlive = 2 * time.Second    // the same as on the server, see below
-t.OpenStreamTimeout = 10 * time.Second
-t.HandshakeTimeout = 15 * time.Second
+// Start opens a local port and connects, instead of an earlier tunnel. It returns an error if a
+// setting is wrong; then an earlier tunnel goes on. Everything else, the app learns with State.
+func (p *Phone) Start(resolver, domain, publicKey string, app Callbacks) error {
+	server, err := client.NewTunnelServer(domain, publicKey)
+	if err != nil {
+		return err
+	}
+	tunnel := &client.Tunnel{
+		TunnelServer: server,
+		Resolver: client.Resolver{
+			ResolverType: client.ResolverTypeDOT,
+			ResolverAddr: resolver, // an IP address and a port
+			DialerControl: func(_, _ string, c syscall.RawConn) error {
+				protected := false
+				if err := c.Control(func(fd uintptr) { protected = app.Protect(int(fd)) }); err != nil {
+					return err
+				}
+				if !protected {
+					return errors.New("the socket is not protected")
+				}
+				return nil
+			},
+		},
+		Logger: slog.New(slog.NewTextHandler(logLines{app}, nil)),
+		OnState: func(state client.State, err error) {
+			reason := ""
+			if err != nil {
+				reason = err.Error()
+			}
+			app.State(state == client.StateConnected, reason)
+		},
+	}
+	if err := tunnel.Check(); err != nil { // a wrong setting
+		return err
+	}
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		return err
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.stop()
+	p.tunnel, p.port = tunnel, ln.Addr().(*net.TCPAddr).Port
+	go func() {
+		if err := tunnel.Serve(context.Background(), ln); !errors.Is(err, net.ErrClosed) {
+			app.State(false, err.Error()) // the system has taken the port away
+		}
+	}()
+	return nil
+}
 
-// Only for ListenAndServe, without effect on the steps
-t.MaxStreams = 256
-t.SessionCheckInterval = 500 * time.Millisecond
-t.ReconnectMinDelay = 1 * time.Second
-t.ReconnectMaxDelay = 30 * time.Second // at least ReconnectMinDelay
+// Port returns the port on 127.0.0.1 that leads to the program behind the server.
+func (p *Phone) Port() int {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.port
+}
 
-// Transport queue options
-t.PacketQueueSize = 512                                // queue capacity
-t.KCPWindowSize = 256                                  // KCP window, at most PacketQueueSize (0 = half of it)
-t.QueueOverflowMode = turbotunnel.QueueOverflowDrop    // "drop" or "block"
+// Stop ends the tunnel, if there is one.
+func (p *Phone) Stop() {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.stop()
+}
+
+func (p *Phone) stop() {
+	if p.tunnel != nil {
+		p.tunnel.Close()
+		p.tunnel = nil
+	}
+}
+
+type logLines struct{ app Callbacks }
+
+func (l logLines) Write(p []byte) (int, error) {
+	l.app.Log(string(p))
+	return len(p), nil
+}
 ```
 
-The defaults are constants, such as `client.DefaultClientIDSize`, `client.DefaultMaxQnameLen` and `client.DefaultKeepAlive`. Do not copy the numbers: they can change with a new version.
+After `Stop`, `Protect` and `Log` can still get a few calls, `Protect` up to about a hundred over UDP. So do not release what they need in the same moment. `State` gets at most one.
 
-`IdleTimeout` and `KeepAlive` have to fit the server, which by default has 10 s and 2 s. A server ends a session when it has heard nothing for its own idle timeout (since v0.3.0, for twice as long). So on a server of v0.2.9 with default settings, a client with a `KeepAlive` of 10 s can lose its session when it is idle, and with more than 10 s it does lose it, and does not notice at first. For longer times, change both sides.
-
-For `DialerControl` and `DialContext`, and for `client.Resolver{Open: ...}`, which replaces all of these options of a `Resolver`, see [VPN apps and other cores](#vpn-apps-and-other-cores).
-
-By default each UDP query is sent from a new socket. With `UDPQueriesPerSocket = 10`, a worker keeps its socket for ten queries: fewer connections for home routers and old devices to remember (keep it small: on some networks a flow to a resolver goes silent after about 15 queries). With `-1` each worker keeps its socket until the socket fails, for a resolver on the same computer such as a pool on `127.0.0.1`. Use it only there: a worker then does not pause after a query without answer, so when a public resolver stops answering, the client goes on with about 200 queries per second (100 workers, 500 ms). `UDPSharedSocket` is something else: a single socket for everything. Fewer source ports make forged answers easier and the traffic easier to recognise and to block.
-
-For DoH over HTTP/2, the client opens up to 4 connections when it is busy, because some resolvers limit the rate of each. Each one has an HTTP transport of its own, and a new one after a reconnect or when it gets no answer any more. With `Fingerprints = "none"`, that is a copy of `http.DefaultTransport`, if this is an `*http.Transport`. Protocols that were added with `RegisterProtocol` and settings that were made through `http2.ConfigureTransports` are not copied; use the `HTTP2` field of `http.Transport` for the latter. With `DialContext` or `DialerControl`, the functions of `http.DefaultTransport` that open connections are not used. Set `RoundTripper` to use a single transport of your own.
-
-See the [README](../README.md) for the flags of the command-line client. Except for `-listen`, `-pubkey-file`, `-log-level` and `-v`, each is a field with the same default.
+The only connections are those to the resolver, and `Protect` keeps them out of the VPN. Use an IP address for the resolver, because the system looks up a name without protection.
 
 ## Speed and traffic
 
 **UDP workers.** Over UDP, a worker waits for the answer to its query before it sends the next one, so `UDPWorkers` limits the speed. With a resolver of Google (`8.8.8.8`), `UDPWorkers = 200` is about 70 % faster than the default of 100. Other resolvers limit the number of queries, and gain nothing: Quad9 stopped answering for a while. Try it with your resolver before you change the default.
 
 **An idle tunnel.** With the defaults, an open tunnel that nobody uses needs about 95 MB a day over UDP. With a `KeepAlive` of 5 s on both sides (`-keepalive 5s` on the server), it is about 45 MB. In return, the first request after a pause takes 0.2 to 0.4 s longer, and messages that the server sends by itself arrive later.
+
+## From the old functions to the new ones
+
+Everything that a program for v0.2.9 uses still works, but these functions are deprecated and will go in the version after 0.3:
+
+| Old | New |
+|---|---|
+| `InitiateResolverConnection`, `InitiateDNSPacketConn`, `InitiateKCPConn`, `InitiateNoiseChannel`, `InitiateSmuxSession` | `Connect(ctx)`, or nothing: `Dial` connects by itself |
+| `OpenStream()` | `Dial(ctx)` |
+| `Handle(conn)` | `Serve(ctx, listener)`, or `Dial` and `io.Copy` |
+| `Outbound` | `Tunnel` |
+| `UTLSClientHelloID`, `SampleUTLSDistribution`, `UTLSLookup`, `UTLSClientHelloIDMap`, `UTLSDialContext`, `NewUTLSRoundTripper` | [`Resolver.Fingerprints`](#tls-fingerprint), `FingerprintNames` |
+
+`ListenAndServe` stays.
+
+What to know when you change:
+
+- **Your own loop for reconnecting can go.** The old steps have one session, which does not come back. `Dial` and `Serve` do that.
+- **`Close` is final** for the new calls. If your program calls `Close` before each new attempt, make a new `Tunnel` there, or leave `Close` out.
+- **`MaxStreams`, `ReconnectMinDelay` and `ReconnectMaxDelay`** had no effect on the steps. They have one on `Dial`.
+- **The log** goes to `log/slog`, no longer to logrus. If your program has turned logrus off, for example to keep addresses out of a log, set `Logger` as well.
+- The old steps have a session of their own. Do not use them beside the new calls on one tunnel, except while you change your program.

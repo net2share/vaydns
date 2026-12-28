@@ -62,7 +62,8 @@ var utlsClientHelloIDMap = []struct {
 // UTLSLookup returns a *utls.ClientHelloID by case-insensitive label match,
 // or nil if there is no match, also for "none".
 //
-// Deprecated: Use Resolver.Fingerprints, which takes the label.
+// Deprecated: Use Resolver.Fingerprints, which takes the label. It will go in the version
+// after 0.3.
 func UTLSLookup(label string) *utls.ClientHelloID {
 	for _, entry := range utlsClientHelloIDMap {
 		if strings.EqualFold(label, entry.Label) {
@@ -77,6 +78,9 @@ func UTLSLookup(label string) *utls.ClientHelloID {
 // connection. The TCP connection may take at most 30 seconds and the handshake 10,
 // or less if ctx ends earlier. It offers HTTP like a browser, which some DoT resolvers
 // refuse: for those, use a Resolver with ResolverTypeDOT.
+//
+// Deprecated: Use Resolver.Fingerprints, or a function of the uTLS package. It will go in
+// the version after 0.3.
 func UTLSDialContext(ctx context.Context, network, addr string, config *utls.Config, id *utls.ClientHelloID) (*utls.UConn, error) {
 	return dialUTLS(ctx, directDial, network, addr, config, id, false)
 }
@@ -250,6 +254,8 @@ type utlsRoundTripper struct {
 // connections per host, or as many as http.DefaultTransport sets in
 // MaxConnsPerHost. If config is nil and id is &utls.HelloGolang or nil, it uses the TLS
 // of Go and the proxy from the environment, like http.DefaultTransport.
+//
+// Deprecated: Use Resolver.Fingerprints. It will go in the version after 0.3.
 func NewUTLSRoundTripper(config *utls.Config, id *utls.ClientHelloID) *utlsRoundTripper {
 	if config == nil && id != nil && isGoTLS(id) {
 		id = nil

@@ -8,8 +8,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	log "github.com/sirupsen/logrus"
 	"net"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -58,7 +58,9 @@ type handshakeError struct {
 	err  error
 }
 
-func (e *handshakeError) Error() string { return fmt.Sprintf("TLS handshake with %s: %v", e.addr, e.err) }
+func (e *handshakeError) Error() string {
+	return fmt.Sprintf("TLS handshake with %s: %v", e.addr, e.err)
+}
 func (e *handshakeError) Unwrap() error { return e.err }
 
 // dialTLS connects to the given network address with dial, and completes a TLS
@@ -102,6 +104,7 @@ type TLSPacketConn struct {
 	cancel      context.CancelFunc        // ends an attempt to connect, or the pause before it
 	waiting     atomic.Pointer[time.Time] // when the first message after the last answer was sent
 	lastWarning time.Time                 // about the end of a connection
+	stats       *ForgedStats              // has the logger, and counts errors; may be nil
 }
 
 // How long to wait before the next attempt to connect when the last one failed,
@@ -124,12 +127,12 @@ func nextRedialDelay(delay time.Duration) time.Duration {
 // the resolver, reconnecting as necessary until it is closed. An error of the
 // first attempt to connect is returned.
 func NewTLSPacketConn(addr string, dialTLSContext func(ctx context.Context, network, addr string) (net.Conn, error), queueSize int, overflowMode turbotunnel.QueueOverflowMode) (*TLSPacketConn, error) {
-	return newTLSPacketConn(context.Background(), addr, dialTLSContext, queueSize, overflowMode)
+	return newTLSPacketConn(context.Background(), addr, dialTLSContext, queueSize, overflowMode, nil)
 }
 
 // newTLSPacketConn is like NewTLSPacketConn, but the first attempt to connect also ends
 // with connecting. Its values are passed on to dialContext, which adds TLS for DoT.
-func newTLSPacketConn(connecting context.Context, addr string, dialContext func(ctx context.Context, network, addr string) (net.Conn, error), queueSize int, overflowMode turbotunnel.QueueOverflowMode) (*TLSPacketConn, error) {
+func newTLSPacketConn(connecting context.Context, addr string, dialContext func(ctx context.Context, network, addr string) (net.Conn, error), queueSize int, overflowMode turbotunnel.QueueOverflowMode, stats *ForgedStats) (*TLSPacketConn, error) {
 	ctx, cancel := context.WithCancel(context.WithoutCancel(connecting)) // until Close
 	dial := func(ctx context.Context) (net.Conn, error) {
 		ctx, cancel := context.WithTimeout(ctx, dialTimeout)
@@ -149,6 +152,7 @@ func newTLSPacketConn(connecting context.Context, addr string, dialContext func(
 		QueuePacketConn: turbotunnel.NewQueuePacketConn(turbotunnel.DummyAddr{}, 0, queueSize, overflowMode),
 		addr:            addr,
 		cancel:          cancel,
+		stats:           stats,
 	}
 	c.setConn(conn)
 	go func() {
@@ -183,7 +187,8 @@ func newTLSPacketConn(connecting context.Context, addr string, dialContext func(
 					break
 				}
 				if ctx.Err() == nil {
-					log.Errorf("cannot connect to the resolver: %v; retrying in %v", err, delay)
+					c.stats.pathStats().failed(err)
+					c.stats.logger().Errorf("cannot connect to the resolver: %v; retrying in %v", err, delay)
 				}
 				pause = time.After(delay)
 			}
@@ -280,11 +285,15 @@ func (c *TLSPacketConn) logEnd(err error, silent, received bool) {
 	default:
 		return // Many resolvers end a connection after some time.
 	}
+	if err == nil {
+		err = errors.New(strings.TrimSuffix(message, ", connecting again"))
+	}
+	c.stats.pathStats().failed(err)
 	if time.Since(c.lastWarning) < networkErrorWarnInterval {
-		log.Debug(message)
+		c.stats.logger().Debugf("%s", message)
 		return
 	}
-	log.Warn(message)
+	c.stats.logger().Warnf("%s", message)
 	c.lastWarning = time.Now()
 }
 

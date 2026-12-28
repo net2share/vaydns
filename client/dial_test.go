@@ -108,7 +108,7 @@ func readID(t *testing.T, conn net.PacketConn) uint16 {
 
 func mustConnect(t *testing.T, resolver Resolver) net.PacketConn {
 	t.Helper()
-	conn, err := resolver.Connect(context.Background())
+	conn, err := resolver.PacketConn(context.Background())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -342,7 +342,7 @@ func TestDialContextAddress(t *testing.T) {
 					DialContext: func(_ context.Context, network, address string) (net.Conn, error) {
 						got <- network + " " + address
 						return nil, errors.New("no connection")
-					}}.Connect(context.Background())
+					}}.PacketConn(context.Background())
 				if err == nil {
 					mustWriteTo(t, conn, testQuery(t, 1, dns.RRTypeTXT))
 				}
@@ -473,7 +473,7 @@ func TestDialContextDoTHandshake(t *testing.T) {
 				}
 				return newPlainConn(conn, &open), nil
 			}}
-		err := mustReturn(t, func() error { _, err := r.Connect(context.Background()); return err })
+		err := mustReturn(t, func() error { _, err := r.PacketConn(context.Background()); return err })
 		if !errors.Is(err, context.DeadlineExceeded) || !strings.Contains(err.Error(), "handshake") {
 			t.Errorf("returned %v", err)
 		}
@@ -543,7 +543,7 @@ func TestDialerControl(t *testing.T) {
 			t.Errorf("%d calls for %d connections, expected 3", calls, opened)
 		}
 		c.err = refused
-		if _, err := r.Connect(context.Background()); !errors.Is(err, refused) {
+		if _, err := r.PacketConn(context.Background()); !errors.Is(err, refused) {
 			t.Errorf("returned %v", err)
 		}
 		if n := opened.Load(); n != 3 {
@@ -559,7 +559,7 @@ func TestDialerControl(t *testing.T) {
 				r := Resolver{ResolverType: ResolverTypeDOT, ResolverAddr: srv.Listener.Addr().String(), UTLSClientHelloID: id, Fingerprints: list, DialerControl: c.control}
 				for n := int32(1); n <= 2; n++ {
 					// The certificate is not trusted, but the socket was opened.
-					if _, err := r.Connect(context.Background()); err == nil || !strings.Contains(err.Error(), "handshake") {
+					if _, err := r.PacketConn(context.Background()); err == nil || !strings.Contains(err.Error(), "handshake") {
 						t.Fatalf("returned %v", err)
 					}
 					if calls := c.calls.Load(); calls != n || int(calls) != ln.accepted() {
@@ -567,7 +567,7 @@ func TestDialerControl(t *testing.T) {
 					}
 				}
 				c.err = refused
-				if _, err := r.Connect(context.Background()); !errors.Is(err, refused) {
+				if _, err := r.PacketConn(context.Background()); !errors.Is(err, refused) {
 					t.Errorf("returned %v", err)
 				}
 				if n := ln.accepted(); n != 2 {
@@ -669,7 +669,7 @@ func TestDialerControlAddresses(t *testing.T) {
 				called <- address
 				return nil
 			}
-			if conn, err := r.Connect(context.Background()); err == nil {
+			if conn, err := r.PacketConn(context.Background()); err == nil {
 				defer conn.Close()
 				mustWriteTo(t, conn, testQuery(t, 1, dns.RRTypeTXT))
 			}
@@ -810,7 +810,7 @@ func TestCloseDuringDialContext(t *testing.T) {
 
 type contextKey struct{}
 
-// The context of Connect is only for connecting. Later connections need its values, but
+// The context of PacketConn is only for connecting. Later connections need its values, but
 // not its end.
 func TestConnectContext(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.WithValue(context.Background(), contextKey{}, "value"))
@@ -823,13 +823,13 @@ func TestConnectContext(t *testing.T) {
 		dials.Add(1)
 		return (&net.Dialer{}).DialContext(ctx, network, address)
 	}
-	conn, err := Resolver{ResolverType: ResolverTypeUDP, ResolverAddr: resolver.LocalAddr().String(), DialContext: dial}.Connect(ctx)
+	conn, err := Resolver{ResolverType: ResolverTypeUDP, ResolverAddr: resolver.LocalAddr().String(), DialContext: dial}.PacketConn(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer conn.Close()
 	doh := newDoHServer(t, "http", slowAnswer)
-	dohConn, err := Resolver{ResolverType: ResolverTypeDOH, ResolverAddr: doh.URL, DialContext: dial}.Connect(ctx)
+	dohConn, err := Resolver{ResolverType: ResolverTypeDOH, ResolverAddr: doh.URL, DialContext: dial}.PacketConn(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -839,7 +839,7 @@ func TestConnectContext(t *testing.T) {
 			writeAnswer(conn, p)
 		}
 	})
-	dot, err := newTLSPacketConn(ctx, addr, dial, 0, "")
+	dot, err := newTLSPacketConn(ctx, addr, dial, 0, "", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -861,7 +861,7 @@ func TestConnectContext(t *testing.T) {
 		t.Errorf("%d dials after the end of the context, expected 3", n)
 	}
 
-	// Connect itself ends with the context.
+	// PacketConn itself ends with the context.
 	for _, r := range []Resolver{
 		{ResolverType: ResolverTypeUDP, ResolverAddr: "127.0.0.1:9", UDPSharedSocket: true},
 		{ResolverType: ResolverTypeTCP, ResolverAddr: "127.0.0.1:9"},
@@ -874,14 +874,14 @@ func TestConnectContext(t *testing.T) {
 			<-ctx.Done()
 			return nil, ctx.Err()
 		}
-		if err := mustReturn(t, func() error { _, err := r.Connect(ctx); return err }); !errors.Is(err, context.Canceled) {
+		if err := mustReturn(t, func() error { _, err := r.PacketConn(ctx); return err }); !errors.Is(err, context.Canceled) {
 			t.Errorf("%s: returned %v", r.ResolverType, err)
 		}
 		r.DialContext = func(context.Context, string, string) (net.Conn, error) {
 			t.Errorf("%s: DialContext is called after the end of the context", r.ResolverType)
 			return nil, errors.New("too late")
 		}
-		if _, err := r.Connect(ctx); !errors.Is(err, context.Canceled) {
+		if _, err := r.PacketConn(ctx); !errors.Is(err, context.Canceled) {
 			t.Errorf("%s: returned %v", r.ResolverType, err)
 		}
 	}
@@ -911,7 +911,7 @@ func TestCheckFields(t *testing.T) {
 		for name, connect := range map[string]func() error{
 			"ListenAndServe":             func() error { return tunnel.ListenAndServe("127.0.0.1:0") },
 			"InitiateResolverConnection": tunnel.InitiateResolverConnection,
-			"Connect":                    func() error { _, err := test.r.Connect(context.Background()); return err },
+			"PacketConn":                 func() error { _, err := test.r.PacketConn(context.Background()); return err },
 		} {
 			err := mustReturn(t, connect)
 			if err == nil || slices.ContainsFunc(strings.Fields(test.expected), func(name string) bool { return !strings.Contains(err.Error(), name) }) {
@@ -921,26 +921,26 @@ func TestCheckFields(t *testing.T) {
 	}
 
 	// Existing programs may do this. The RoundTripper wins.
-	conn, err := Resolver{ResolverType: ResolverTypeDOH, ResolverAddr: "http://127.0.0.1:9", DialerControl: control, RoundTripper: http.DefaultTransport}.Connect(context.Background())
+	conn, err := Resolver{ResolverType: ResolverTypeDOH, ResolverAddr: "http://127.0.0.1:9", DialerControl: control, RoundTripper: http.DefaultTransport}.PacketConn(context.Background())
 	if err != nil {
 		t.Error(err)
 	} else {
 		conn.Close()
 	}
-	// Connect checks the same settings as a tunnel.
+	// PacketConn checks the same settings as a tunnel.
 	for expected, r := range map[string]Resolver{
 		"ResolverAddr":        {ResolverType: ResolverTypeDOH, ResolverAddr: "127.0.0.1"},
 		"ResolverType":        {ResolverAddr: "127.0.0.1:9"},
 		"Fingerprints":        {ResolverType: ResolverTypeUDP, ResolverAddr: "127.0.0.1:9", Fingerprints: "Chorme"},
 		"UDPQueriesPerSocket": {ResolverType: ResolverTypeUDP, ResolverAddr: "127.0.0.1:9", UDPQueriesPerSocket: -2},
 	} {
-		if _, err := r.Connect(context.Background()); err == nil || !strings.Contains(err.Error(), expected) {
+		if _, err := r.PacketConn(context.Background()); err == nil || !strings.Contains(err.Error(), expected) {
 			t.Errorf("got %v, expected an error about %s", err, expected)
 		}
 	}
 }
 
-// Connect does not know the tunnel, but must ignore forged answers as well.
+// PacketConn does not know the tunnel, but must ignore forged answers as well.
 func TestConnectForgedAnswers(t *testing.T) {
 	domain, err := dns.ParseName("t.example.com")
 	if err != nil {
@@ -1077,7 +1077,7 @@ func TestConnectInOpen(t *testing.T) {
 	tunnel := openTunnel(t, func(ctx context.Context) (net.PacketConn, error) {
 		ctx, cancel := context.WithCancel(ctx)
 		defer cancel()
-		return doh.Connect(ctx)
+		return doh.PacketConn(ctx)
 	})
 	tunnel.PacketQueueSize = 3
 	connect := func() *HTTPPacketConn {
@@ -1117,7 +1117,7 @@ func TestConnectInOpen(t *testing.T) {
 	// Answers that Connect ignores count for the tunnel.
 	resolver := udpResolver(t, func(query []byte) []byte { return testAnswer(query, dns.RcodeNameError, dns.RRTypeTXT) })
 	udp := Resolver{ResolverType: ResolverTypeUDP, ResolverAddr: resolver.LocalAddr().String()}
-	tunnel = openTunnel(t, udp.Connect)
+	tunnel = openTunnel(t, udp.PacketConn)
 	if err := tunnel.InitiateResolverConnection(); err != nil {
 		t.Fatal(err)
 	}
@@ -1154,10 +1154,10 @@ func TestForgedAnswersInOpen(t *testing.T) {
 		return data
 	}
 	ways := map[string]func(ctx context.Context, r Resolver, addr net.Addr) (net.PacketConn, error){
-		"Connect": func(ctx context.Context, r Resolver, _ net.Addr) (net.PacketConn, error) { return r.Connect(ctx) },
+		"Connect": func(ctx context.Context, r Resolver, _ net.Addr) (net.PacketConn, error) { return r.PacketConn(ctx) },
 		"Connect, several queries for a socket": func(ctx context.Context, r Resolver, _ net.Addr) (net.PacketConn, error) {
 			r.UDPQueriesPerSocket = 10
-			return r.Connect(ctx)
+			return r.PacketConn(ctx)
 		},
 		"NewUDPPacketConn": func(_ context.Context, _ Resolver, addr net.Addr) (net.PacketConn, error) {
 			conn, _, err := NewUDPPacketConn(addr, nil, 1, time.Minute, true, 0, "")
@@ -1199,7 +1199,7 @@ func TestForgedAnswersInOpen(t *testing.T) {
 				if err := errors.Join(tunnel.InitiateResolverConnection(), tunnel.InitiateDNSPacketConn(domain)); err != nil {
 					t.Fatal(err)
 				}
-				if another, err := r.Connect(openCtx); err != nil {
+				if another, err := r.PacketConn(openCtx); err != nil {
 					t.Error(err)
 				} else {
 					defer another.Close()
@@ -1265,7 +1265,7 @@ func TestConnectQueueOverflow(t *testing.T) {
 			<-ctx.Done()
 			return nil, ctx.Err()
 		}
-		tunnel := openTunnel(t, r.Connect)
+		tunnel := openTunnel(t, r.PacketConn)
 		tunnel.PacketQueueSize = 1
 		tunnel.QueueOverflowMode = turbotunnel.QueueOverflowBlock
 		if err := tunnel.InitiateResolverConnection(); err != nil {
@@ -1425,7 +1425,7 @@ func TestOpenAgain(t *testing.T) {
 }
 
 // When the client waits because a DoH resolver has asked for it, the error of the handshake
-// says so, also with Connect in an Open, but not while it can send to another resolver.
+// says so, also with PacketConn in an Open, but not while it can send to another resolver.
 func TestHandshakeDuringPauseInOpen(t *testing.T) {
 	doh := func(path string) Resolver {
 		return Resolver{ResolverType: ResolverTypeDOH, ResolverAddr: "http://127.0.0.1:9/" + path}
@@ -1436,18 +1436,18 @@ func TestHandshakeDuringPauseInOpen(t *testing.T) {
 		paused    []string
 		reason    bool
 	}{
-		"one resolver, paused":        {[]Resolver{doh("a")}, []string{"a"}, true},
-		"one resolver":                {[]Resolver{doh("a")}, nil, false},
-		"both paused":                 {[]Resolver{doh("a"), doh("b")}, []string{"a", "b"}, true},
-		"one of two paused":           {[]Resolver{doh("a"), doh("b")}, []string{"a"}, false},
-		"paused, and one for UDP":     {[]Resolver{doh("a"), udp}, []string{"a"}, false},
-		"an earlier resolver, paused": {[]Resolver{udp}, []string{"a"}, false},
-		"a transport without Connect": {nil, []string{"a"}, false},
+		"one resolver, paused":           {[]Resolver{doh("a")}, []string{"a"}, true},
+		"one resolver":                   {[]Resolver{doh("a")}, nil, false},
+		"both paused":                    {[]Resolver{doh("a"), doh("b")}, []string{"a", "b"}, true},
+		"one of two paused":              {[]Resolver{doh("a"), doh("b")}, []string{"a"}, false},
+		"paused, and one for UDP":        {[]Resolver{doh("a"), udp}, []string{"a"}, false},
+		"an earlier resolver, paused":    {[]Resolver{udp}, []string{"a"}, false},
+		"a transport without PacketConn": {nil, []string{"a"}, false},
 	} {
 		t.Run(name, func(t *testing.T) {
 			tunnel := openTunnel(t, func(ctx context.Context) (net.PacketConn, error) {
 				for _, r := range test.resolvers {
-					conn, err := r.Connect(ctx)
+					conn, err := r.PacketConn(ctx)
 					if err != nil {
 						return nil, err
 					}
@@ -1480,11 +1480,11 @@ func TestLogSettingsWithOpen(t *testing.T) {
 	defer log.StandardLogger().ReplaceHooks(hooks)
 	var logged string
 	log.AddHook(hookFunc(func(message string) { logged = message }))
-	openTunnel(t, nil).logSettings()
+	openTunnel(t, nil).logSettings(logrusLogger.Infof)
 	if !strings.Contains(logged, "Fingerprints=") { // the default
 		t.Errorf("without Open: %s", logged)
 	}
-	openTunnel(t, func(context.Context) (net.PacketConn, error) { return nil, nil }).logSettings()
+	openTunnel(t, func(context.Context) (net.PacketConn, error) { return nil, nil }).logSettings(logrusLogger.Infof)
 	if !strings.Contains(logged, "RecordType=") || strings.Contains(logged, "Fingerprints") || strings.Contains(logged, "UDP") {
 		t.Errorf("with Open: %s", logged)
 	}

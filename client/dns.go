@@ -15,8 +15,6 @@ import (
 	"syscall"
 	"time"
 
-	log "github.com/sirupsen/logrus"
-
 	"github.com/net2share/vaydns/dns"
 	"github.com/net2share/vaydns/internal/datagram"
 	"github.com/net2share/vaydns/turbotunnel"
@@ -122,6 +120,24 @@ type ForgedStats struct {
 	SERVFAIL uint64
 	NXDOMAIN uint64
 	Other    uint64
+	REFUSED  uint64
+
+	log  logger     // for all connections that share it; nil means that of logrus
+	path *pathStats // the same; may be nil
+}
+
+func (s *ForgedStats) logger() logger {
+	if s == nil || s.log == nil {
+		return logrusLogger
+	}
+	return s.log
+}
+
+func (s *ForgedStats) pathStats() *pathStats {
+	if s == nil {
+		return nil
+	}
+	return s.path
 }
 
 // Record increments the appropriate counter for the given RCODE and logs
@@ -133,15 +149,19 @@ func (s *ForgedStats) Record(rcode uint16) {
 		atomic.AddUint64(&s.SERVFAIL, 1)
 	case dns.RcodeNameError:
 		atomic.AddUint64(&s.NXDOMAIN, 1)
+	case dns.RcodeRefused:
+		atomic.AddUint64(&s.REFUSED, 1)
 	default:
 		atomic.AddUint64(&s.Other, 1)
 	}
+	s.path.unusable(rcode)
 	total := atomic.AddUint64(&s.Total, 1)
 	if forgedInfoMilestone(total) {
-		log.Infof("unusable DNS responses (resolver failure, wrong settings or forged): total=%d, SERVFAIL=%d, NXDOMAIN=%d, other=%d",
+		s.logger().Infof("unusable DNS responses (resolver failure, wrong settings or forged): total=%d, SERVFAIL=%d, NXDOMAIN=%d, REFUSED=%d, other=%d",
 			total,
 			atomic.LoadUint64(&s.SERVFAIL),
 			atomic.LoadUint64(&s.NXDOMAIN),
+			atomic.LoadUint64(&s.REFUSED),
 			atomic.LoadUint64(&s.Other))
 	}
 }
@@ -243,7 +263,8 @@ func NewDNSPacketConn(transport net.PacketConn, addr net.Addr, domain dns.Name, 
 		default:
 		}
 		if err != nil {
-			log.Errorf("recvLoop: %v", err)
+			c.forgedStats.pathStats().failed(err)
+			c.forgedStats.logger().Errorf("recvLoop: %v", err)
 			select {
 			case c.transportErr <- fmt.Errorf("recvLoop: %w", err):
 			default:
@@ -258,7 +279,8 @@ func NewDNSPacketConn(transport net.PacketConn, addr net.Addr, domain dns.Name, 
 		default:
 		}
 		if err != nil {
-			log.Errorf("sendLoop: %v", err)
+			c.forgedStats.pathStats().failed(err)
+			c.forgedStats.logger().Errorf("sendLoop: %v", err)
 			select {
 			case c.transportErr <- fmt.Errorf("sendLoop: %w", err):
 			default:
@@ -300,21 +322,6 @@ func isAnswer(resp *dns.Message, domain dns.Name, rrType uint16) bool {
 	}
 	_, err := tunnelPayload(resp, domain, rrType)
 	return err == nil || fromOldServer(resp, rrType)
-}
-
-// dnsResponsePayload extracts the downstream payload of a DNS response. It
-// returns (nil, true) when the response has a non-NoError RCODE, indicating a
-// forged or hijacked response. It returns (payload, false) on success or
-// (nil, false) when the response doesn't pass format checks.
-func dnsResponsePayload(resp *dns.Message, domain dns.Name, rrType uint16) ([]byte, bool) {
-	if resp.Flags&0x8000 == 0x8000 && resp.Flags&0x000f != dns.RcodeNoError {
-		return nil, true
-	}
-	payload, err := tunnelPayload(resp, domain, rrType)
-	if err != nil {
-		return nil, false
-	}
-	return payload, false
 }
 
 // tunnelPayload extracts the downstream payload of a DNS response without an error.
@@ -420,6 +427,7 @@ func nextPacket(r *bytes.Reader) ([]byte, error) {
 // sent to. The packets are queued as coming from addr anyway, because KCP drops
 // packets whose source address changes.
 func (c *DNSPacketConn) recvLoop(transport net.PacketConn, addr net.Addr) error {
+	log, path := c.forgedStats.logger(), c.forgedStats.pathStats()
 	oldServer := false // whether we know that the server is too old
 	var lastWarning time.Time
 	var lastParseWarning time.Time // for messages that do not parse
@@ -430,6 +438,7 @@ func (c *DNSPacketConn) recvLoop(transport net.PacketConn, addr net.Addr) error 
 			if !isNetworkError(err) {
 				return err
 			}
+			path.failed(err)
 			if time.Since(lastWarning) >= networkErrorWarnInterval {
 				log.Warnf("ReadFrom: %v", err)
 				lastWarning = time.Now()
@@ -460,10 +469,15 @@ func (c *DNSPacketConn) recvLoop(transport net.PacketConn, addr net.Addr) error 
 			continue
 		}
 
-		payload, isForged := dnsResponsePayload(&resp, c.domain, c.rrType)
-		if isForged {
-			c.forgedStats.Record(resp.Flags & 0x000f)
+		if rcode := resp.Flags & 0x000f; resp.Flags&0x8000 == 0x8000 && rcode != dns.RcodeNoError {
+			c.forgedStats.Record(rcode) // forged, or the resolver has a problem
 			continue
+		}
+		payload, err := tunnelPayload(&resp, c.domain, c.rrType)
+		if err == nil {
+			path.answer()
+		} else {
+			path.unusable(dns.RcodeNoError)
 		}
 		if payload == nil && !oldServer && fromOldServer(&resp, c.rrType) {
 			oldServer = true
@@ -665,6 +679,7 @@ func (c *DNSPacketConn) sendLoop(transport net.PacketConn, addr net.Addr) error 
 	defer pollTimer.Stop()
 	outgoing := c.QueuePacketConn.OutgoingQueue(addr)
 	closed := c.QueuePacketConn.Closed()
+	log := c.forgedStats.logger()
 	var lastWarning time.Time
 	for {
 		var p []byte
@@ -727,6 +742,7 @@ func (c *DNSPacketConn) sendLoop(transport net.PacketConn, addr net.Addr) error 
 			if !isNetworkError(err) {
 				return err
 			}
+			c.forgedStats.pathStats().failed(err)
 			if time.Since(lastWarning) >= networkErrorWarnInterval {
 				log.Warnf("send: %v", err)
 				lastWarning = time.Now()

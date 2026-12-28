@@ -1,0 +1,331 @@
+package client
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"os"
+	"strings"
+	"sync/atomic"
+	"time"
+
+	"github.com/xtaci/kcp-go/v5"
+
+	"github.com/net2share/vaydns/dns"
+	"github.com/net2share/vaydns/noise"
+)
+
+// ConnectError is the error of an attempt to connect that has failed, whatever the reason is.
+// Dial, Connect and OnState have it. All other errors of Dial and Connect are about a wrong
+// setting, match net.ErrClosed, or wrap the cause of the context.
+//
+// It counts what has come back since the handshake with the tunnel server began, because that
+// says more about the reason than the error itself, which is mostly a timeout. A resolver
+// often sends several answers to one query, and forged ones can come before the right one, so
+// all the numbers can be above 0. They are 0 if there was no handshake because the connection
+// to the resolver did not open.
+type ConnectError struct {
+	// Answers is the number of DNS answers in the form of the tunnel server. If there are
+	// some, the resolver works, and Addr and RecordType are right.
+	Answers int
+
+	// Acknowledged is whether the server has confirmed the first message of the handshake,
+	// although its answer has not arrived. Then PubKey is most likely not the key of the
+	// server, unless many packets are lost. If it is false in spite of Answers,
+	// ClientIDSize or DnsttCompat do not fit the server, or packets are lost.
+	Acknowledged bool
+
+	// The number of DNS answers with an error. SERVFAIL often means that the resolver gets
+	// no answer from the tunnel server. NXDOMAIN is also the answer of the server to a
+	// wrong RecordType or Addr. REFUSED means that the resolver does not work for this
+	// client, or not for this domain.
+	SERVFAIL, NXDOMAIN, REFUSED int
+
+	// Other is the number of DNS answers with another error, and of those without data of a
+	// tunnel server, which are most likely forged.
+	Other int
+
+	// HTTPErrors is the number of requests over DoH that did not lead to a DNS message:
+	// status 429 or 403 if the resolver does not want so many requests or this client, 502
+	// or 504 if it has got no answer from the server, and 404 or a web page if there is no
+	// DoH resolver at this address, or a network wants its users to log in first.
+	HTTPErrors int
+
+	// ResolverErr is the last error of the connection to the resolver, or nil: from the
+	// network, TLS, DialerControl, DialContext or Open, or the last answer over HTTP that
+	// was not a DNS message.
+	ResolverErr error
+
+	// Err is why the attempt has ended: a timeout, the cause of the context, or ResolverErr
+	// if the connection to the resolver did not open.
+	Err error
+
+	reason string // if set, it is instead of a reason from the numbers
+}
+
+func (e *ConnectError) Error() string {
+	if e.reason != "" {
+		return e.text()
+	}
+	return "no session with the tunnel server: " + e.text()
+}
+
+// text is Error without the beginning, for the log.
+func (e *ConnectError) text() string {
+	var reason string
+	switch {
+	case e.reason != "":
+		return fmt.Sprintf("%s: %v", e.reason, e.Err)
+	case e.Acknowledged:
+		reason = "the server has received the handshake, but its answer has not arrived; the public key is wrong, or too many packets are lost"
+	case e.Answers > 0:
+		reason = fmt.Sprintf("the server answers (%d times), but not to the handshake; the client ID size or dnstt compatibility is wrong, or too many packets are lost", e.Answers)
+	case errors.Is(e.Err, errPaused): // it says for how long
+		return e.Err.Error()
+	case e.HTTPErrors > 0:
+		reason = fmt.Sprintf("%s (%d times, the last one: %v)", httpReason(e.ResolverErr), e.HTTPErrors, e.ResolverErr)
+	case e.SERVFAIL+e.NXDOMAIN+e.REFUSED+e.Other > 0:
+		reason = e.dnsReason()
+	case errors.Is(e.ResolverErr, errPaused):
+		reason = e.ResolverErr.Error()
+	case e.ResolverErr != nil:
+		reason = fmt.Sprintf("the connection to the resolver does not work: %v", e.ResolverErr)
+	default:
+		reason = "no answer from the resolver"
+	}
+	return fmt.Sprintf("%s (%v)", reason, e.Err)
+}
+
+// unclear returns whether nothing at all has come back, so that the reason can be anything. A
+// pause that the resolver has not asked for says nothing either. It also returns true if the
+// server answers but does not understand the client: a hint can say more about the client ID
+// size.
+func (e *ConnectError) unclear() bool {
+	if e.reason != "" || e.Acknowledged || errors.Is(e.Err, errPaused) {
+		return false
+	}
+	nothing := e.HTTPErrors+e.SERVFAIL+e.NXDOMAIN+e.REFUSED+e.Other == 0
+	return e.Answers > 0 || nothing && (e.ResolverErr == nil || errors.Is(e.ResolverErr, errPaused))
+}
+
+// dnsReason returns what the most frequent kind of answers without data means.
+func (e *ConnectError) dnsReason() string {
+	var most struct {
+		n      int
+		reason string
+	}
+	var counts []string
+	for _, kind := range []struct {
+		n            int
+		name, reason string
+	}{
+		{e.SERVFAIL, "SERVFAIL", "the resolver gets no answer from the tunnel server, which may be down or blocked, or the domain is wrong"},
+		{e.NXDOMAIN, "NXDOMAIN", "the domain or the record type is wrong, or the answers are forged"},
+		{e.REFUSED, "REFUSED", "the resolver refuses to work for this client or for this domain"},
+		{e.Other, "other", "the answers do not come from the tunnel server; they may be forged, or the resolver does not support the record type"},
+	} {
+		if kind.n > 0 {
+			counts = append(counts, fmt.Sprintf("%s=%d", kind.name, kind.n))
+		}
+		if kind.n > most.n {
+			most.n, most.reason = kind.n, kind.reason
+		}
+	}
+	return most.reason + "; answers: " + strings.Join(counts, ", ")
+}
+
+// httpReason returns what err, the last answer over HTTP without a DNS message, means.
+func httpReason(err error) string {
+	var answer *httpAnswerError
+	if errors.As(err, &answer) {
+		switch answer.code {
+		case http.StatusUnauthorized, http.StatusForbidden, http.StatusTooManyRequests:
+			return "the DoH resolver refuses this client, or so many requests"
+		case http.StatusBadGateway, http.StatusGatewayTimeout:
+			return "the DoH resolver gets no answer from the tunnel server, which may be down or blocked, or the domain is wrong"
+		case http.StatusOK, http.StatusNotFound, http.StatusMethodNotAllowed:
+			return "there is no DoH resolver at this address, or the network wants a login first"
+		}
+	}
+	if errors.Is(err, errPlainRedirect) {
+		return "there is no DoH resolver at this address, or the network wants a login first"
+	}
+	return "the DoH resolver answers with an error"
+}
+
+// Unwrap returns Err and ResolverErr, for errors.Is and errors.As.
+func (e *ConnectError) Unwrap() []error {
+	if e.ResolverErr == nil {
+		return []error{e.Err}
+	}
+	return []error{e.Err, e.ResolverErr}
+}
+
+// Timeout returns whether the attempt has ended because its time was over: HandshakeTimeout,
+// or that of the context. If the context has a cause of its own (see context.Cause), Err is
+// that, and Timeout goes by it. With Temporary, ConnectError is a net.Error.
+func (e *ConnectError) Timeout() bool {
+	var ne net.Error
+	return errors.As(e.Err, &ne) && ne.Timeout()
+}
+
+// Temporary returns whether Err is a timeout, or a short lack of something else such as
+// files. As with every net.Error, false does not mean that a later attempt has to fail.
+func (e *ConnectError) Temporary() bool {
+	var ne net.Error
+	return errors.As(e.Err, &ne) && (ne.Timeout() || ne.Temporary())
+}
+
+// resolverFailed is for an attempt that ends without a connection to the resolver.
+func resolverFailed(err error) *ConnectError {
+	return &ConnectError{ResolverErr: err, Err: err, reason: "no connection to the resolver"}
+}
+
+// pathStats counts what comes back from the resolver during a handshake. All connections to
+// the resolver write to it. The methods do nothing if it is nil.
+type pathStats struct {
+	answers, servfail, nxdomain, refused, other, httpErrors atomic.Int64
+	err                                                     atomic.Pointer[error] // the last one of a connection
+}
+
+// reset is for the beginning of a handshake.
+func (s *pathStats) reset() {
+	for _, n := range []*atomic.Int64{&s.answers, &s.servfail, &s.nxdomain, &s.refused, &s.other, &s.httpErrors} {
+		n.Store(0)
+	}
+	s.err.Store(nil)
+}
+
+// answer counts a DNS answer of the server.
+func (s *pathStats) answer() {
+	if s != nil {
+		s.answers.Add(1)
+	}
+}
+
+// unusable counts another DNS answer.
+func (s *pathStats) unusable(rcode uint16) {
+	if s == nil {
+		return
+	}
+	switch rcode {
+	case dns.RcodeServerFailure:
+		s.servfail.Add(1)
+	case dns.RcodeNameError:
+		s.nxdomain.Add(1)
+	case dns.RcodeRefused:
+		s.refused.Add(1)
+	default:
+		s.other.Add(1)
+	}
+}
+
+// httpError counts an answer over HTTP that is not a DNS message.
+func (s *pathStats) httpError(err error) {
+	if s != nil {
+		s.httpErrors.Add(1)
+		s.failed(err)
+	}
+}
+
+// waiting records why nothing is sent, unless there is an error that says more.
+func (s *pathStats) waiting(err error) {
+	if s != nil {
+		s.err.CompareAndSwap(nil, &err)
+	}
+}
+
+// failed records an error of a connection to the resolver.
+func (s *pathStats) failed(err error) {
+	if s != nil {
+		s.err.Store(&err)
+	}
+}
+
+func newConnectError(s *pathStats, live *liveness, err error) *ConnectError {
+	e := &ConnectError{
+		Answers:      int(s.answers.Load()),
+		Acknowledged: live.reached.Load(),
+		SERVFAIL:     int(s.servfail.Load()),
+		NXDOMAIN:     int(s.nxdomain.Load()),
+		REFUSED:      int(s.refused.Load()),
+		Other:        int(s.other.Load()),
+		HTTPErrors:   int(s.httpErrors.Load()),
+		Err:          err,
+	}
+	if err := s.err.Load(); err != nil {
+		e.ResolverErr = *err
+	}
+	return e
+}
+
+// timeoutError is an error with a text of its own that is a net.Error and matches
+// os.ErrDeadlineExceeded.
+type timeoutError string
+
+func (e timeoutError) Error() string      { return string(e) }
+func (timeoutError) Timeout() bool        { return true }
+func (timeoutError) Temporary() bool      { return true }
+func (timeoutError) Is(target error) bool { return target == os.ErrDeadlineExceeded }
+
+// noiseHandshake performs the Noise handshake on conn with a deadline.
+// It sets a deadline before the handshake and clears it after, so the
+// deadline does not affect subsequent reads/writes on the connection. The error
+// wraps errPaused while the client waits for a DoH resolver, that of resolverConn.
+func noiseHandshake(conn *kcp.UDPSession, resolverConn net.PacketConn, pubkey []byte, timeout time.Duration) (io.ReadWriteCloser, error) {
+	conn.SetDeadline(time.Now().Add(timeout))
+	rw, err := noise.NewClient(conn, pubkey)
+	conn.SetDeadline(time.Time{}) // clear deadline
+	if err == nil {
+		return rw, nil
+	}
+	var ne net.Error
+	if errors.As(err, &ne) && ne.Timeout() {
+		err = timeoutError(fmt.Sprintf("noise handshake: %v", err))
+	} else {
+		err = fmt.Errorf("noise handshake: %w", err)
+	}
+	if c, ok := resolverConn.(interface{ pause() (time.Duration, bool) }); ok {
+		if left, asked := c.pause(); asked && left > 0 {
+			err = fmt.Errorf("%w; %w (%v left)", err, errPaused, left.Round(time.Second))
+		}
+	}
+	return nil, err
+}
+
+// createSession creates a session over tr. It gives up when ctx is done. started is called
+// when the handshake begins.
+func (t *Tunnel) createSession(ctx context.Context, tr *transport, mtu int, started func(*pathStats, *liveness)) (*session, error) {
+	path := tr.forgedStats.pathStats()
+	if path == nil {
+		path = new(pathStats)
+	}
+	path.reset()
+	conn, live, err := t.openKCP(tr, mtu)
+	if err != nil {
+		return nil, err
+	}
+	started(path, live)
+	stop := context.AfterFunc(ctx, func() { conn.Close() })
+	rw, err := noiseHandshake(conn, tr.resolverConn, t.TunnelServer.decodedPubKey(), t.HandshakeTimeout)
+	stop()
+	if err != nil {
+		err = newConnectError(path, live, err)
+		conn.Close()
+		return nil, err
+	}
+	sess, err := t.openSmux(rw, live)
+	if err != nil {
+		conn.Close()
+		return nil, err
+	}
+	t.logger().Infof("session %08x ready", conn.GetConv())
+	s := &session{Session: sess, conn: conn, live: live, broken: tr.dnsPacketConn.TransportErrors(), began: time.Now()}
+	if t.MaxStreams > 0 {
+		s.places = make(chan struct{}, t.MaxStreams)
+	}
+	return s, nil
+}

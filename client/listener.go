@@ -1,14 +1,17 @@
 package client
 
 import (
-	"bufio"
 	"context"
 	"errors"
 	"io"
 	"net"
 	"os"
-	"slices"
+	"sync"
+	"sync/atomic"
+	"syscall"
 	"time"
+
+	"github.com/net2share/vaydns/internal/smux"
 )
 
 const (
@@ -16,135 +19,401 @@ const (
 	// connect while a local program is waiting.
 	shortReconnectDelay = 5 * time.Second
 
-	// maxWaiting is how many connections a localListener keeps while there is no
+	// maxWaiting is how many connections a forwarder accepts while there is no
 	// session. All others stay in the queue of the operating system.
 	maxWaiting = 100
 
-	// waitedTime is after how long without a new connection at the beginning of a
-	// session all those that had waited for it are accepted. It is long enough for a
-	// busy machine. waitedLimit is for a client that always gets new ones.
+	// Connections of that queue may have waited for long, also after an error of accept.
+	// It is empty when none has come for waitedTime, which is long enough for a busy
+	// machine. waitedLimit is for a client that always gets new ones.
 	waitedTime  = 200 * time.Millisecond
 	waitedLimit = 10 * time.Second
 )
 
-// A localListener accepts the connections of local programs. While there is no
-// session, they wait for the next one.
-type localListener struct {
-	*net.TCPListener
-	accept     func() (net.Conn, error) // from the TCPListener
-	shortPause time.Duration            // the longest while a program is waiting
-	maxWaiting int
-	waiting    []*localConn // oldest first; only the last may be open
-	began      time.Time    // when the session began; zero when all that had waited are accepted
+// forwarder is one call of Serve or ListenAndServe.
+type forwarder struct {
+	link    *link
+	ln      net.Listener
+	close   func() // closes ln, see closeOnce
+	log     logger
+	careful bool // for link.open
+
+	open       atomic.Int32  // connections that have been accepted
+	acceptLog  rarely        // about errors of ln
+	maxWaiting int           // maxWaiting, except in tests
+	room       chan struct{} // has a value for each connection that waits for a session
+	queued     time.Time     // when connections had to stay in the queue of the system last, or zero if that is empty
 }
 
-func newLocalListener(ln *net.TCPListener, accept func() (net.Conn, error), reconnectMinDelay time.Duration) *localListener {
-	return &localListener{TCPListener: ln, accept: accept, shortPause: max(reconnectMinDelay, shortReconnectDelay), maxWaiting: maxWaiting}
-}
+// serve forwards connections until ctx or the link has ended, or until ln fails. It returns
+// the reason.
+func (f *forwarder) serve(ctx context.Context) error {
+	defer f.link.remove(f)
+	defer f.close()
+	ctx, cancel := context.WithCancelCause(ctx)
+	defer cancel(nil) // closes all connections
+	defer context.AfterFunc(f.link.ctx, func() { cancel(context.Cause(f.link.ctx)) })()
+	defer context.AfterFunc(ctx, f.close)()
 
-// beginSession is to be called when a session begins.
-func (l *localListener) beginSession() { l.began = time.Now() }
-
-// next returns the oldest connection. It waits for one, but not longer than for about
-// the time d. waited reports whether the connection may have waited for the session.
-func (l *localListener) next(d time.Duration) (local *localConn, waited bool, err error) {
-	waited = time.Since(l.began) < waitedLimit
-	if len(l.waiting) > 0 {
-		local = l.waiting[0]
-		l.waiting = l.waiting[1:]
-		return local, waited, nil
-	}
-	if waited {
-		d = min(d, waitedTime)
-	}
-	l.SetDeadline(time.Now().Add(d))
-	conn, err := l.accept()
-	if err != nil {
-		if errors.Is(err, os.ErrDeadlineExceeded) {
-			l.began = time.Time{}
-		}
-		return nil, false, err
-	}
-	return &localConn{TCPConn: conn.(*net.TCPConn), r: conn}, waited, nil
-}
-
-// putBack keeps a connection of next for the next session.
-func (l *localListener) putBack(local *localConn) {
-	l.waiting = slices.Insert(l.waiting, 0, local)
-}
-
-// pause waits for the time d before the next attempt to connect, but not longer
-// than l.shortPause when a program is waiting, or when l.waiting is full, because then
-// it cannot know.
-func (l *localListener) pause(ctx context.Context, d time.Duration) {
-	start := time.Now()
-	if d > l.shortPause {
-		l.SetDeadline(start.Add(d))
-		wanted := l.wanted()
-		for !wanted && len(l.waiting) < l.maxWaiting {
-			conn, err := l.accept()
-			if err != nil {
-				break
+	f.link.mu.Lock()
+	f.link.start()
+	f.link.mu.Unlock()
+	f.room = make(chan struct{}, positiveOr(f.maxWaiting, maxWaiting))
+	for {
+		conn, waited, err := f.next(ctx)
+		if f.link.ctx.Err() != nil { // then the error of ln is only a consequence
+			if err == nil {
+				conn.Close()
 			}
-			l.waiting = append(l.waiting, &localConn{TCPConn: conn.(*net.TCPConn), r: conn})
-			wanted = l.wanted()
+			return context.Cause(f.link.ctx)
 		}
-		// Not l.wanted() again: if the program has gone in the meantime, nobody would
-		// notice the next one during a long pause.
-		if wanted || len(l.waiting) >= l.maxWaiting {
-			d = l.shortPause
+		switch {
+		case ctx.Err() != nil:
+			if err == nil {
+				conn.Close()
+			}
+			return context.Cause(ctx)
+		case err == nil:
+			f.open.Add(1)
+			go f.handle(ctx, conn, waited)
+		case isTemporary(err):
+			// For example, too many open files. This can last long, so do not warn
+			// each time.
+			logf := f.log.Debugf
+			if f.acceptLog.ok() {
+				logf = f.log.Warnf
+			}
+			logf("%v; retrying in %v", err, f.link.settings.SessionCheckInterval)
+			pause(ctx, f.link.settings.SessionCheckInterval)
+			f.queued = time.Now()
+			<-f.room
+		default:
+			return err
 		}
 	}
-	pause(ctx, time.Until(start.Add(d)))
 }
 
-// wanted reports whether the program of the last connection in l.waiting is
-// still there. It closes this connection if it is of no use any more.
-func (l *localListener) wanted() bool {
-	last := len(l.waiting) - 1
-	if last < 0 {
-		return false
-	}
-	open, useful := l.waiting[last].state()
-	if !useful {
-		l.waiting[last].Close()
-		l.waiting = l.waiting[:last]
-	}
-	return open
+func isTemporary(err error) bool {
+	var ne net.Error
+	return errors.As(err, &ne) && ne.Temporary()
 }
 
-// closeWaiting closes the connections that nobody will serve.
-func (l *localListener) closeWaiting() {
-	for _, local := range l.waiting {
+// next accepts the next connection, which has a place in f.room then. It also has one after
+// an error. waited reports whether the connection may have waited for long.
+func (f *forwarder) next(ctx context.Context) (conn net.Conn, waited bool, err error) {
+	select {
+	case f.room <- struct{}{}:
+	default:
+		// Nobody knows whether more programs wait behind these.
+		f.link.addWaiting(1)
+		select {
+		case f.room <- struct{}{}:
+		case <-ctx.Done():
+		}
+		f.link.addWaiting(-1)
+		f.queued = time.Now()
+	}
+	start := time.Now()
+	conn, err = f.accept()
+	if !f.queued.IsZero() && (time.Since(start) >= waitedTime || time.Since(f.queued) >= waitedLimit) {
+		f.queued = time.Time{}
+	}
+	return conn, !f.queued.IsZero(), err
+}
+
+// accept is like f.ln.Accept, but it already returns an error about too many open files when
+// fewer than reservedFiles more files can be opened. Sockets that only wait for a late DNS
+// answer, and those of idle workers, make room first.
+func (f *forwarder) accept() (net.Conn, error) {
+	conn, err := f.tryAccept()
+	if errors.Is(err, syscall.EMFILE) || errors.Is(err, syscall.ENFILE) {
+		if c, ok := f.link.transport().resolverConn.(*UDPPacketConn); ok {
+			c.closeLate()
+			conn, err = f.tryAccept()
+		}
+	}
+	return conn, err
+}
+
+func (f *forwarder) tryAccept() (net.Conn, error) {
+	if err := checkFreeFiles(f.link.transport().reservedFiles(int(f.open.Load()))); err != nil {
+		return nil, &net.OpError{Op: "accept", Net: f.ln.Addr().Network(), Addr: f.ln.Addr(), Err: err}
+	}
+	return f.ln.Accept()
+}
+
+// transport returns the present connection to the resolver, which may be none.
+func (l *link) transport() *transport {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	tr := l.tr
+	return &tr
+}
+
+// reservedFiles returns how many more files must be left for the connection to
+// the resolver when there are the given number of local connections. By default,
+// each query has a socket of its own, so every UDP worker needs a file. If there
+// are too few for that, the workers get as many as the local connections.
+func (tr *transport) reservedFiles(locals int) int {
+	const least = 16
+	c, ok := tr.resolverConn.(*UDPPacketConn)
+	if !ok {
+		return least
+	}
+	return min(max(least, locals), c.numWorkers) - int(c.sockets.Load())
+}
+
+// checkFreeFiles returns an error if fewer than n more files can be opened.
+func checkFreeFiles(n int) error {
+	for ; n > 0; n -= 2 {
+		r, w, err := os.Pipe()
+		if errors.Is(err, syscall.EMFILE) || errors.Is(err, syscall.ENFILE) {
+			return errors.Unwrap(err)
+		}
+		if err == nil {
+			defer r.Close()
+			defer w.Close()
+		}
+	}
+	return nil
+}
+
+// handle forwards a connection through a stream and closes it. If there is no session, or
+// if it ends before the stream is open, it waits for the next one.
+func (f *forwarder) handle(ctx context.Context, local net.Conn, waited bool) {
+	// The local program may have stopped reading, which would block the copy.
+	defer context.AfterFunc(ctx, func() { local.Close() })()
+	defer local.Close()
+	leaveRoom := sync.OnceFunc(func() { <-f.room })
+	defer leaveRoom()
+	defer f.open.Add(-1) // before leaveRoom, so that there are never more than maxWaiting
+
+	var from io.Reader = local
+	var early *earlyReader
+	for {
+		s, ready := f.link.current()
+		if early == nil && (s == nil || waited) {
+			early = newEarlyReader(local)
+			from = early
+			if waited && s != nil {
+				// Enough for what has arrived. The clock of Windows can be 16 ms behind.
+				early.wait(30 * time.Millisecond)
+			}
+		}
+		if s == nil && !f.wait(ctx, early, ready) {
+			return
+		}
+		if early != nil {
+			if _, useful := early.state(); !useful { // the program has given up
+				return
+			}
+		}
+		if s == nil {
+			continue
+		}
+		leaveRoom()
+		stream, release, err := f.link.open(ctx, s, f.log, f.careful)
+		if err != nil {
+			if ctx.Err() != nil {
+				return
+			}
+			if s.IsClosed() {
+				continue
+			}
+			f.log.Warnf("handle: %v", err)
+			return
+		}
+		name := streamName(s.conn.GetConv(), stream)
+		f.log.Debugf("%s ready", name)
+		forward(local, from, stream, func(format string, args ...any) {
+			connectionLogf(f.log)(name+" "+format, args...)
+		})
+		stream.Close()
+		release()
+		f.log.Debugf("%s closed", name)
+		return
+	}
+}
+
+// current returns the session, or nil and a channel that is closed when there is one.
+func (l *link) current() (*session, <-chan struct{}) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.live()
+}
+
+// wait waits until ready is closed. It returns false if there is no reason to wait any more.
+func (f *forwarder) wait(ctx context.Context, early *earlyReader, ready <-chan struct{}) bool {
+	f.link.addWaiting(1)
+	counted := true
+	defer func() {
+		if counted {
+			f.link.addWaiting(-1)
+		}
+	}()
+	for ended := early.ended; ; {
+		select {
+		case <-ready:
+			return true
+		case <-ended:
+			open, useful := early.state()
+			if !useful {
+				return false
+			}
+			if !open { // what it has sent can wait for the usual pause
+				f.link.addWaiting(-1)
+				counted = false
+			}
+			ended = nil
+		case <-ctx.Done():
+			return false
+		}
+	}
+}
+
+// pause waits for the given time, but not longer than until ctx is done.
+func pause(ctx context.Context, d time.Duration) {
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+	case <-timer.C:
+	}
+}
+
+// forward copies data in both directions between a local connection and a stream, until both
+// have ended. It reads from the reader from, not from local.
+func forward(local net.Conn, from io.Reader, stream *smux.Stream, logf func(format string, args ...any)) {
+	var wg sync.WaitGroup
+	wg.Go(func() {
+		_, err := io.Copy(stream, from)
+		if shouldLogCopyError(err) {
+			logf("copy stream←local: %v", err)
+		}
+		if c, ok := local.(interface{ CloseRead() error }); ok {
+			c.CloseRead()
+		}
+		stream.Close()
+	})
+	wg.Go(func() {
+		_, err := io.Copy(local, stream)
+		if shouldLogCopyError(err) {
+			logf("copy local←stream: %v", err)
+		}
+		endLocal(local)
+	})
+	wg.Wait()
+}
+
+// endLocal tells the local program that there is no more data, and does not wait for more
+// from it.
+func endLocal(local net.Conn) {
+	write, ok1 := local.(interface{ CloseWrite() error })
+	read, ok2 := local.(interface{ CloseRead() error })
+	if ok1 {
+		write.CloseWrite()
+	}
+	if ok2 {
+		read.CloseRead()
+		local.SetReadDeadline(time.Now()) // on Windows, CloseRead does not end a Read that waits
+	} else {
 		local.Close()
 	}
-	l.waiting = nil
 }
 
-// A localConn is the connection of a local program.
-type localConn struct {
-	*net.TCPConn
-	r io.Reader // for reading from TCPConn
+// earlyLimit is how much an earlyReader reads while nobody takes it.
+const earlyLimit = 4096
+
+// earlyReader reads from the connection of a program while there is no session. That shows
+// when the program gives up. Later, it returns the same data. Unlike with deadlines, that
+// works with every net.Conn.
+type earlyReader struct {
+	conn  net.Conn
+	ended chan struct{} // closed when it does not read by itself any more
+
+	mu      sync.Mutex
+	data    []byte
+	err     error
+	taken   bool          // whether somebody reads
+	arrived chan struct{} // gets a value when there is something new
 }
 
-// state reports whether the program is still there (or has sent more than r can hold, so
-// that the end cannot be seen yet), and whether there is a reason
-// to forward the connection. There is none when the program has closed it (or its
-// sending side, which the tunnel cannot tell the server) and has sent nothing
-// before, or only the greeting of SOCKS 5, which is useless without the rest.
-func (c *localConn) state() (open, useful bool) {
-	r, ok := c.r.(*bufio.Reader)
-	if !ok {
-		r = bufio.NewReader(c.TCPConn)
-		c.r = r
+func newEarlyReader(conn net.Conn) *earlyReader {
+	r := &earlyReader{conn: conn, ended: make(chan struct{}), arrived: make(chan struct{}, 1)}
+	go r.run()
+	return r
+}
+
+func (r *earlyReader) run() {
+	defer close(r.ended)
+	buf := make([]byte, earlyLimit)
+	for n := 0; ; {
+		m, err := r.conn.Read(buf[n:])
+		r.mu.Lock()
+		r.data = append(r.data, buf[n:n+m]...)
+		n += m
+		r.err = err
+		end := err != nil || r.taken || n == len(buf)
+		r.mu.Unlock()
+		select {
+		case r.arrived <- struct{}{}:
+		default:
+		}
+		if end {
+			return
+		}
 	}
-	// Enough for what has arrived. The clock of Windows can be 16 ms behind.
-	c.SetReadDeadline(time.Now().Add(30 * time.Millisecond))
-	data, err := r.Peek(r.Size())
-	c.SetReadDeadline(time.Time{})
-	if err == nil || errors.Is(err, os.ErrDeadlineExceeded) {
+}
+
+func (r *earlyReader) Read(p []byte) (int, error) {
+	for {
+		r.mu.Lock()
+		r.taken = true
+		if len(r.data) > 0 || len(p) == 0 {
+			n := copy(p, r.data)
+			r.data = r.data[n:]
+			r.mu.Unlock()
+			return n, nil
+		}
+		r.mu.Unlock()
+		select {
+		case <-r.arrived:
+		case <-r.ended:
+			r.mu.Lock()
+			more, err := len(r.data) > 0, r.err
+			r.mu.Unlock()
+			if more {
+				continue
+			}
+			if err != nil {
+				return 0, err
+			}
+			return r.conn.Read(p)
+		}
+	}
+}
+
+// wait waits until the program has given up, but not longer than for the time d.
+func (r *earlyReader) wait(d time.Duration) {
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-r.ended:
+	case <-timer.C:
+	}
+}
+
+// state reports whether the program is still there (or has sent so much that the end
+// cannot be seen yet), and whether there is a reason to forward the connection. There is
+// none when the program has closed it (or its sending side, which the tunnel cannot tell
+// the server) and has sent nothing before, or only the greeting of SOCKS 5, which is
+// useless without the rest.
+func (r *earlyReader) state() (open, useful bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.err == nil {
 		return true, true
 	}
-	greeting := len(data) > 1 && data[0] == 5 && len(data) == 2+int(data[1])
-	return false, len(data) > 0 && !greeting
+	greeting := len(r.data) > 1 && r.data[0] == 5 && len(r.data) == 2+int(r.data[1])
+	return false, len(r.data) > 0 && !greeting
 }

@@ -1,7 +1,6 @@
 package client
 
 import (
-	"context"
 	"errors"
 	"io"
 	"math"
@@ -218,17 +217,29 @@ type hookFunc func(message string)
 func (hookFunc) Levels() []log.Level           { return log.AllLevels }
 func (f hookFunc) Fire(entry *log.Entry) error { f(entry.Message); return nil }
 
-// checkRetries runs connect until it has logged failure 7 times, checks how long
-// it waited after each of them, and returns the transports that it used. It calls
-// each at every failure, with a number from 0 to 6 and the transport.
-func checkRetries(t *testing.T, tunnel *Tunnel, failure string, each func(int, *transport)) []net.PacketConn {
+// newServingLink returns a link with the settings of the tunnel, as for a call of
+// ListenAndServe. It connects when run is called.
+func newServingLink(t *testing.T, tunnel *Tunnel) *link {
+	t.Helper()
+	tunnel.applyDefaults()
+	if err := tunnel.check(); err != nil {
+		t.Fatal(err)
+	}
+	l := newLink(tunnel)
+	l.serving, l.running = 1, true
+	l.hint = tunnel.TunnelServer.whatToCheck()
+	return l
+}
+
+// checkRetries lets a link connect until it has logged failure 7 times, checks how long
+// it waited after each of them, and returns the transports that it used.
+func checkRetries(t *testing.T, tunnel *Tunnel, failure string) []net.PacketConn {
 	t.Helper()
 	tunnel.HandshakeTimeout = 20 * time.Millisecond
 	tunnel.ReconnectMinDelay = 10 * time.Millisecond
 	tunnel.ReconnectMaxDelay = 70 * time.Millisecond
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	var tr transport
+	l := newServingLink(t, tunnel)
+	defer l.cancel(nil)
 	var transports []net.PacketConn
 	var messages []string
 	var times []time.Time
@@ -238,21 +249,17 @@ func checkRetries(t *testing.T, tunnel *Tunnel, failure string, each func(int, *
 		if !strings.Contains(message, failure) {
 			return
 		}
-		transports = append(transports, tr.resolverConn)
+		transports = append(transports, l.tr.resolverConn)
 		messages = append(messages, message)
 		times = append(times, time.Now())
-		each(len(times)-1, &tr)
 		if len(times) == 7 {
-			cancel()
+			l.cancel(nil)
 		}
 	}))
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		defer tr.close()
-		if _, _, err := tunnel.connect(ctx, &tr, 100, &localListener{shortPause: time.Hour}, false); err != context.Canceled {
-			t.Errorf("connect returned %v", err)
-		}
+		l.run()
 	}()
 	select {
 	case <-done:
@@ -283,7 +290,7 @@ func TestNewTransportWhenSessionsFail(t *testing.T) {
 	}
 	defer silent.Close()
 	tunnel := sharedSocketTunnel(t, silent.LocalAddr(), nil)
-	transports := checkRetries(t, tunnel, "session creation failed", func(int, *transport) {})
+	transports := checkRetries(t, tunnel, "session creation failed")
 	// The second attempt can use a connection that the first one has opened.
 	for i := 1; i < len(transports); i++ {
 		if isNew := transports[i] != transports[i-1]; isNew != (i%2 == 0) {
@@ -297,7 +304,7 @@ func TestRetryNewTransport(t *testing.T) {
 	tunnel := sharedSocketTunnel(t, addr, func(string, string, syscall.RawConn) error {
 		return errors.New("no device")
 	})
-	checkRetries(t, tunnel, "transport rebuild failed", func(int, *transport) {})
+	checkRetries(t, tunnel, "transport rebuild failed")
 }
 
 // The pauses stay short while a program is waiting.
@@ -315,10 +322,9 @@ func TestRetryWhileProgramWaits(t *testing.T) {
 		tunnel.HandshakeTimeout = 10 * time.Millisecond
 		tunnel.ReconnectMinDelay = 10 * time.Millisecond
 		tunnel.ReconnectMaxDelay = time.Minute
-		ln := newTestListener(t, 20*time.Millisecond)
-		program(t, ln, "")
-		ctx, cancel := context.WithCancel(context.Background())
-		defer cancel()
+		l := newServingLink(t, tunnel)
+		l.shortDelay = 20 * time.Millisecond
+		l.addWaiting(1)
 		failures := 0
 		logger := log.StandardLogger()
 		hooks := logger.ReplaceHooks(log.LevelHooks{})
@@ -327,13 +333,11 @@ func TestRetryWhileProgramWaits(t *testing.T) {
 				failures++
 			}
 			if failures == 12 {
-				cancel()
+				l.cancel(nil)
 			}
 		}))
 		start := time.Now()
-		var tr transport
-		tunnel.connect(ctx, &tr, 100, ln, false)
-		tr.close()
+		l.run()
 		logger.ReplaceHooks(hooks)
 		// Without the program, the last pause alone would be 10 s.
 		if d := time.Since(start); d < 11*10*time.Millisecond || d > 10*time.Second {

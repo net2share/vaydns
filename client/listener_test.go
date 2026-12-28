@@ -7,25 +7,92 @@ import (
 	"fmt"
 	"io"
 	"net"
-	"os"
+	"strings"
+	"sync"
+	"syscall"
 	"testing"
 	"time"
+
+	"github.com/xtaci/kcp-go/v5"
+
+	"github.com/net2share/vaydns/internal/smux"
+	"github.com/net2share/vaydns/turbotunnel"
 )
 
-func newTestListener(t *testing.T, shortPause time.Duration) *localListener {
-	ln, err := net.ListenTCP("tcp", &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)})
+// echoSession returns a session without a tunnel. Its server sends back what it gets, and
+// closes the stream after a message that ends with "." or when the client has.
+func echoSession(t *testing.T) (s *session, streams func() []string) {
+	t.Helper()
+	clientConn, serverConn := net.Pipe()
+	settings := &Tunnel{KeepAlive: time.Second, IdleTimeout: time.Minute}
+	server, err := smux.Server(serverConn, settings.smuxConfig())
 	if err != nil {
 		t.Fatal(err)
 	}
-	l := &localListener{TCPListener: ln, accept: ln.Accept, shortPause: shortPause, maxWaiting: maxWaiting}
-	t.Cleanup(func() { ln.Close(); l.closeWaiting() })
-	return l
+	sess, err := smux.Client(clientConn, settings.smuxConfig())
+	if err != nil {
+		t.Fatal(err)
+	}
+	var mu sync.Mutex
+	var got []string
+	go func() {
+		for {
+			stream, err := server.AcceptStream()
+			if err != nil {
+				return
+			}
+			go func() {
+				defer stream.Close()
+				var data []byte
+				defer func() {
+					mu.Lock()
+					defer mu.Unlock()
+					got = append(got, string(data))
+				}()
+				for buf := make([]byte, 1000); !bytes.HasSuffix(data, []byte(".")); {
+					n, err := stream.Read(buf)
+					if err != nil {
+						return
+					}
+					data = append(data, buf[:n]...)
+					stream.Write(buf[:n])
+				}
+			}()
+		}
+	}()
+	conn, err := kcp.NewConn2(turbotunnel.DummyAddr{}, nil, 0, 0, turbotunnel.NewQueuePacketConn(turbotunnel.DummyAddr{}, 0, 0, ""))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { sess.Close(); server.Close(); conn.Close() })
+	return &session{Session: sess, conn: conn, live: newLiveness(), began: time.Now()}, func() []string {
+		mu.Lock()
+		defer mu.Unlock()
+		return append([]string(nil), got...)
+	}
 }
 
-// program connects to l and sends data.
-func program(t *testing.T, l net.Listener, data string) *net.TCPConn {
+// begin gives the link a session.
+func (l *link) begin(s *session) { l.finish(newAttempt(), s, nil, 0) }
+
+// newTestForwarder starts a forwarder. Its link does not connect by itself.
+func newTestForwarder(t *testing.T, maxWaiting int) (*forwarder, *link) {
+	l := newServingLink(t, withSettings(new(Tunnel)))
+	ln := mustListen(t)
+	f := &forwarder{link: l, ln: ln, close: func() { ln.Close() }, log: logrusLogger, maxWaiting: maxWaiting}
+	done := make(chan error, 1)
+	go func() { done <- f.serve(context.Background()) }()
+	t.Cleanup(func() {
+		l.cancel(errClosed)
+		mustEndWith(t, done, net.ErrClosed)
+	})
+	return f, l
+}
+
+// program connects to ln and sends data.
+func program(t *testing.T, ln net.Listener, data string) *net.TCPConn {
 	t.Helper()
-	conn, err := net.Dial("tcp", l.Addr().String())
+	conn, err := net.Dial("tcp", ln.Addr().String())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -36,50 +103,54 @@ func program(t *testing.T, l net.Listener, data string) *net.TCPConn {
 	return conn.(*net.TCPConn)
 }
 
+func (l *link) waitingConns() int {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.waiting
+}
+
 // A pause is short only when a program is waiting that has not given up.
 func TestPauseWhileProgramWaits(t *testing.T) {
 	const short, long = 200 * time.Millisecond, 2 * time.Second
-	l := newTestListener(t, short)
-	check := func(name string, d, expected time.Duration) {
+	f, l := newTestForwarder(t, 0)
+	l.mu.Lock()
+	l.shortDelay = short
+	l.mu.Unlock()
+	check := func(name string, waiting int, d, expected time.Duration) {
 		t.Helper()
+		if waiting >= 0 {
+			eventually(t, fmt.Sprintf("%s: not %d waiting", name, waiting), func() bool { return l.waitingConns() == waiting })
+		}
 		start := time.Now()
-		l.pause(context.Background(), d)
+		l.finish(newAttempt(), nil, errors.New("failed"), d)
+		if l.next() == nil {
+			t.Fatal("the link has ended")
+		}
 		if took := time.Since(start); took < expected || expected < long && took >= long {
 			t.Errorf("%s: %v, expected %v", name, took, expected)
 		}
 	}
-	check("nobody", long, long)
-	first, second := program(t, l, ""), program(t, l, "second")
-	check("two programs", long, short)
-	check("still two programs", long, short)
-	check("a short pause", short/4, short/4)
+	check("nobody", 0, long, long)
+	first, second := program(t, f.ln, ""), program(t, f.ln, "second.")
+	check("two programs", 2, long, short)
+	check("still two programs", 2, long, short)
+	check("a short pause", 2, short/4, short/4)
 	first.Close()
-	program(t, l, "third").Close()
-	check("one program is left", long, short)
+	program(t, f.ln, "third.").Close()
+	check("one program is left", 1, long, short)
 	second.CloseWrite()
-	check("all have given up", long, long)
-	time.AfterFunc(3*short, func() { program(t, l, "late") })
-	check("a new program", long, 3*short)
+	check("all have given up", 0, long, long)
+	time.AfterFunc(3*short, func() { program(t, f.ln, "late.") })
+	check("a new program", -1, long, 3*short)
 
-	for _, expected := range []string{"second", "third", "late"} {
-		local, _, err := l.next(20 * time.Second)
-		if err != nil {
-			t.Fatal(err)
+	s, streams := echoSession(t)
+	l.begin(s)
+	eventually(t, "the connections are not forwarded", func() bool { return len(streams()) == 3 })
+	got := strings.Join(streams(), " ")
+	for _, expected := range []string{"second.", "third.", "late."} {
+		if !strings.Contains(got, expected) {
+			t.Errorf("%q is missing in %q", expected, got)
 		}
-		data := make([]byte, len(expected))
-		if _, err := io.ReadFull(local.r, data); err != nil || string(data) != expected {
-			t.Errorf("got %q and %v, expected %q", data, err, expected)
-		}
-		local.Close()
-	}
-
-	ctx, cancel := context.WithCancel(context.Background())
-	context.AfterFunc(ctx, func() { l.Close() })
-	time.AfterFunc(short, cancel)
-	start := time.Now()
-	l.pause(ctx, time.Minute)
-	if d := time.Since(start); d > 20*time.Second {
-		t.Errorf("%v after the end of the context", d)
 	}
 }
 
@@ -90,17 +161,23 @@ func TestPauseAfterProgramHasGivenUp(t *testing.T) {
 	for i := range 20 {
 		t.Run(fmt.Sprintf("after %d ms", 5*i), func(t *testing.T) {
 			t.Parallel()
-			l := newTestListener(t, 50*time.Millisecond)
-			first := program(t, l, "")
+			f, l := newTestForwarder(t, 0)
+			l.mu.Lock()
+			l.shortDelay = 50 * time.Millisecond
+			l.mu.Unlock()
+			first := program(t, f.ln, "")
 			start := time.Now()
 			time.AfterFunc(time.Duration(5*i)*time.Millisecond, func() { first.Close() })
 			time.AfterFunc(300*time.Millisecond, func() {
-				if next, err := net.Dial("tcp", l.Addr().String()); err == nil {
+				if next, err := net.Dial("tcp", f.ln.Addr().String()); err == nil {
 					defer next.Close()
 					time.Sleep(long)
 				}
 			})
-			l.pause(context.Background(), long)
+			l.finish(newAttempt(), nil, errors.New("failed"), long)
+			if l.next() == nil {
+				t.Fatal("the link has ended")
+			}
 			if d := time.Since(start); d >= long {
 				t.Errorf("a pause of %v", d)
 			}
@@ -113,110 +190,113 @@ func TestShortestPause(t *testing.T) {
 		time.Millisecond: 5 * time.Second,
 		time.Minute:      time.Minute,
 	} {
-		l := newLocalListener(nil, nil, minDelay)
-		if l.shortPause != expected {
-			t.Errorf("with a minimum of %v: %v, expected %v", minDelay, l.shortPause, expected)
-		}
-		if l.maxWaiting != maxWaiting {
-			t.Errorf("room for %d connections", l.maxWaiting)
+		tunnel := withSettings(new(Tunnel))
+		tunnel.ReconnectMinDelay = minDelay
+		if d := newServingLink(t, tunnel).shortDelay; d != expected {
+			t.Errorf("with a minimum of %v: %v, expected %v", minDelay, d, expected)
 		}
 	}
 }
 
-// Connections that are of no use any more are not kept, and only a limited number of
-// the others.
+// While there is no session, only a limited number of connections is accepted. Those that
+// are of no use any more make room, also at the beginning of a session.
 func TestWaitingConnections(t *testing.T) {
 	const limit, more = 10, 5
-	l := newTestListener(t, 50*time.Millisecond)
-	l.maxWaiting = limit
-	for i := range limit + more {
-		program(t, l, "").Close()
-		program(t, l, "\x05\x01\x00").Close()
-		program(t, l, fmt.Sprintf("message %3d", i)).Close()
-	}
-	program(t, l, "waiting")
-	// When the limit is reached, nobody knows whether a program waits behind them.
-	start := time.Now()
-	l.pause(context.Background(), time.Minute)
-	if d := time.Since(start); d > 50*time.Second {
-		t.Errorf("a pause of %v", d)
-	}
-	if len(l.waiting) != limit {
-		t.Errorf("%d connections, expected %d", len(l.waiting), limit)
+	f, l := newTestForwarder(t, limit)
+	useless := func() {
+		program(t, f.ln, "").Close()
+		program(t, f.ln, "\x05\x01\x00").Close()
 	}
 	for i := range limit {
-		local, _, err := l.next(20 * time.Second)
-		if err != nil {
-			t.Fatal(err)
-		}
-		data, err := io.ReadAll(local.r)
-		if expected := fmt.Sprintf("message %3d", i); err != nil || string(data) != expected {
-			t.Fatalf("got %q and %v, expected %q", data, err, expected)
-		}
-		local.Close()
+		useless()
+		program(t, f.ln, fmt.Sprintf("message %3d.", i))
 	}
-	l.pause(context.Background(), time.Minute)
-	if n := len(l.waiting); n != more+1 { // the last of them is still open
-		t.Errorf("%d connections, expected %d", n, more+1)
+	eventually(t, "the connections are not accepted", func() bool { return l.waitingConns() == limit+1 }) // and serve itself
+	for i := range more {
+		useless()
+		program(t, f.ln, fmt.Sprintf("message %3d.", limit+i))
+	}
+	if n := f.open.Load(); n > limit {
+		t.Errorf("%d connections are accepted, expected at most %d", n, limit)
+	}
+	// Those that have given up make room for others.
+	eventually(t, "there is still room", func() bool { return f.open.Load() == limit && l.waitingConns() == limit+1 })
+	s, streams := echoSession(t)
+	l.begin(s)
+	eventually(t, "the connections are not forwarded", func() bool { return len(streams()) >= limit+more })
+	eventually(t, "connections are left", func() bool { return f.open.Load() == 0 })
+	// On a busy machine, the end of a useless one may be noticed too late.
+	if n := len(streams()); n > limit+more+more {
+		t.Errorf("%d streams, expected about %d: %q", n, limit+more, streams())
+	}
+
+	// Once the queue is empty, connections are not looked at any more: a program may well
+	// close its side before it has sent anything.
+	before := len(streams())
+	eventually(t, "the queue is not empty", func() bool {
+		time.Sleep(waitedTime + 50*time.Millisecond)
+		program(t, f.ln, "").Close()
+		return len(streams()) > before
+	})
+}
+
+// After an error of the listener, programs may have given up as well.
+func TestConnectionsAfterAcceptError(t *testing.T) {
+	l := newServingLink(t, withSettings(new(Tunnel)))
+	l.settings.SessionCheckInterval = 100 * time.Millisecond
+	s, streams := echoSession(t)
+	l.begin(s)
+	ln := &failingListener{Listener: mustListen(t), failed: make(chan struct{})}
+	f := &forwarder{link: l, ln: ln, close: func() { ln.Close() }, log: logrusLogger}
+	done := make(chan error, 1)
+	go func() { done <- f.serve(context.Background()) }()
+	<-ln.failed
+	for range 5 {
+		program(t, ln, "").Close()
+	}
+	program(t, ln, "message.")
+	eventually(t, "the connection is not forwarded", func() bool { return len(streams()) > 0 })
+	if got := streams(); len(got) != 1 || got[0] != "message." {
+		t.Errorf("forwarded %q", got)
+	}
+	l.cancel(errClosed)
+	mustEndWith(t, done, net.ErrClosed)
+}
+
+// failingListener has a temporary error first.
+type failingListener struct {
+	net.Listener
+	once   sync.Once
+	failed chan struct{}
+}
+
+func (l *failingListener) Accept() (conn net.Conn, err error) {
+	l.once.Do(func() { close(l.failed); err = &net.OpError{Op: "accept", Err: syscall.EMFILE} })
+	if err != nil {
+		return nil, err
+	}
+	return l.Listener.Accept()
+}
+
+// Connections that come just when a session has ended wait for the next one.
+func TestConnectionsBetweenSessions(t *testing.T) {
+	f, l := newTestForwarder(t, 0)
+	first, _ := echoSession(t)
+	l.begin(first)
+	first.Close() // run has not noticed it yet
+	conn := program(t, f.ln, "message.")
+	eventually(t, "the connection does not wait", func() bool { return l.waitingConns() == 1 })
+	second, _ := echoSession(t)
+	l.begin(second)
+	conn.SetDeadline(time.Now().Add(20 * time.Second))
+	if data, err := io.ReadAll(conn); err != nil || string(data) != "message." {
+		t.Errorf("got %q and %v", data, err)
 	}
 }
 
-// At the beginning of a session, the listener looks often until all connections that
-// have waited for it are accepted, and then no more. One that comes back is the next.
-func TestBeginSession(t *testing.T) {
-	const long = time.Second
-	l := newTestListener(t, time.Second)
-	for _, data := range []string{"conn 1", "conn 2", "conn 3"} {
-		program(t, l, data)
-	}
-	l.beginSession()
-	next := func() *localConn {
-		t.Helper()
-		local, waited, err := l.next(20 * time.Second)
-		if err != nil || !waited {
-			t.Fatalf("waited %v, %v", waited, err)
-		}
-		return local
-	}
-	first := next()
-	l.waiting = append(l.waiting, next())
-	l.putBack(first)
-	for _, expected := range []string{"conn 1", "conn 2", "conn 3"} {
-		local := next()
-		local.SetReadDeadline(time.Now().Add(20 * time.Second))
-		data := make([]byte, len(expected))
-		if _, err := io.ReadFull(local.r, data); err != nil || string(data) != expected {
-			t.Errorf("got %q and %v, expected %q", data, err, expected)
-		}
-		local.Close()
-	}
-	start := time.Now()
-	if _, _, err := l.next(time.Minute); !errors.Is(err, os.ErrDeadlineExceeded) || time.Since(start) > 50*time.Second {
-		t.Errorf("%v after %v", err, time.Since(start))
-	}
-	start = time.Now()
-	if _, _, err := l.next(long); !errors.Is(err, os.ErrDeadlineExceeded) || time.Since(start) < long {
-		t.Errorf("%v after only %v", err, time.Since(start))
-	}
-	program(t, l, "third")
-	local, waited, err := l.next(20 * time.Second)
-	if err != nil || waited {
-		t.Fatalf("waited %v, %v", waited, err)
-	}
-	local.Close()
-
-	// A client that always gets new connections stops as well.
-	l.began = time.Now().Add(-waitedLimit)
-	program(t, l, "fourth")
-	if local, waited, err = l.next(20 * time.Second); err != nil || waited {
-		t.Fatalf("waited %v, %v", waited, err)
-	}
-	local.Close()
-}
-
-func TestLocalConnState(t *testing.T) {
-	l := newTestListener(t, time.Second)
-	large := bytes.Repeat([]byte("large"), 2000)
+// An earlyReader notices when a program gives up, and does not lose what it has sent.
+func TestEarlyReader(t *testing.T) {
+	large := string(bytes.Repeat([]byte("large"), 2000))
 	for _, test := range []struct {
 		name, data   string
 		end          func(*net.TCPConn)
@@ -233,26 +313,46 @@ func TestLocalConnState(t *testing.T) {
 		{"closed after a request", "\x05\x01\x00\x05\x01\x00\x01\x01\x02\x03\x04\x00\x50", func(c *net.TCPConn) { c.Close() }, false, true},
 		{"closed after half a greeting", "\x05\x02\x00", func(c *net.TCPConn) { c.Close() }, false, true},
 		{"closed after one byte", "\x05", func(c *net.TCPConn) { c.Close() }, false, true},
-		{"closed after much data", string(large), func(c *net.TCPConn) { c.Close() }, true, true},
+		{"closed after much data", large, func(c *net.TCPConn) { c.Close() }, true, true},
 	} {
-		conn := program(t, l, test.data)
-		local, _, err := l.next(20 * time.Second)
-		if err != nil {
-			t.Fatal(err)
-		}
-		test.end(conn)
-		time.Sleep(20 * time.Millisecond)
-		for range 2 { // the second time after the data was read
-			if open, useful := local.state(); open != test.open || useful != test.useful {
-				t.Errorf("%s: open %v, useful %v", test.name, open, useful)
+		t.Run(test.name, func(t *testing.T) {
+			ln := mustListen(t)
+			conn := program(t, ln, test.data)
+			local, err := ln.Accept()
+			if err != nil {
+				t.Fatal(err)
 			}
-		}
-		conn.CloseWrite()
-		if test.name != "reset" {
-			if data, err := io.ReadAll(local.r); err != nil || string(data) != test.data {
-				t.Errorf("%s: got %d bytes and %v, expected %d", test.name, len(data), err, len(test.data))
+			defer local.Close()
+			r := newEarlyReader(local)
+			test.end(conn)
+			if !test.open || test.data == large {
+				select {
+				case <-r.ended:
+				case <-time.After(20 * time.Second):
+					t.Fatal("it does not notice the end")
+				}
+			} else {
+				eventually(t, "the data does not arrive", func() bool { r.mu.Lock(); defer r.mu.Unlock(); return string(r.data) == test.data })
 			}
-		}
-		local.Close()
+			if open, useful := r.state(); open != test.open || useful != test.useful {
+				t.Errorf("open %v, useful %v", open, useful)
+			}
+			if test.name == "reset" {
+				return
+			}
+			go func() {
+				if test.open { // it goes on when somebody reads
+					conn.Write([]byte(" and more"))
+				}
+				conn.CloseWrite()
+			}()
+			expected := test.data
+			if test.open && test.data != large {
+				expected += " and more"
+			}
+			if data, err := io.ReadAll(r); err != nil || string(data) != expected {
+				t.Errorf("got %d bytes and %v, expected %d", len(data), err, len(expected))
+			}
+		})
 	}
 }

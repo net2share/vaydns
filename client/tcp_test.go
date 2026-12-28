@@ -49,7 +49,7 @@ func TestTCPResolver(t *testing.T) {
 func TestTCPRefused(t *testing.T) {
 	const hint = "does the resolver offer DNS over TCP?"
 	addr := freeAddr(t)
-	_, err := Resolver{ResolverType: ResolverTypeTCP, ResolverAddr: addr}.Connect(context.Background())
+	_, err := Resolver{ResolverType: ResolverTypeTCP, ResolverAddr: addr}.PacketConn(context.Background())
 	if err == nil || !strings.Contains(err.Error(), hint) || !strings.Contains(err.Error(), addr) {
 		t.Errorf("got error %v", err)
 	}
@@ -61,7 +61,7 @@ func TestTCPRefused(t *testing.T) {
 	} {
 		_, err := Resolver{ResolverType: ResolverTypeTCP, ResolverAddr: addr, DialContext: func(context.Context, string, string) (net.Conn, error) {
 			return nil, &net.OpError{Op: "dial", Net: "tcp", Err: expected}
-		}}.Connect(context.Background())
+		}}.PacketConn(context.Background())
 		if !errors.Is(err, expected) || strings.Contains(err.Error(), hint) != hinted {
 			t.Errorf("got error %v, expected %v with the hint: %v", err, expected, hinted)
 		}

@@ -80,7 +80,7 @@ func ExampleResolver_open() {
 	tunnel.ListenAndServe(listenAddr)
 }
 
-func ExampleResolver_Connect() {
+func ExampleResolver_PacketConn() {
 	resolvers := []client.Resolver{
 		{ResolverType: client.ResolverTypeUDP, ResolverAddr: "8.8.8.8:53"},
 		{ResolverType: client.ResolverTypeDOT, ResolverAddr: "1.1.1.1:853"},
@@ -116,7 +116,7 @@ type member struct {
 // openAll returns as soon as one resolver is connected. The others are added when they are.
 func openAll(ctx context.Context, resolvers []client.Resolver) (net.PacketConn, error) {
 	c := &roundRobin{answers: make(chan []byte)}
-	c.ctx, c.cancel = context.WithCancel(ctx) // with what Connect needs from the tunnel
+	c.ctx, c.cancel = context.WithCancel(ctx) // with what PacketConn needs from the tunnel
 	connected := make(chan net.PacketConn, len(resolvers))
 	for _, r := range resolvers {
 		go c.use(r, connected)
@@ -133,13 +133,13 @@ func openAll(ctx context.Context, resolvers []client.Resolver) (net.PacketConn, 
 
 // use connects to a resolver, sooner or later, and passes on its answers.
 func (c *roundRobin) use(r client.Resolver, connected chan<- net.PacketConn) {
-	conn, err := r.Connect(c.ctx)
+	conn, err := r.PacketConn(c.ctx)
 	for err != nil {
 		select {
 		case <-c.ctx.Done():
 			return
 		case <-time.After(5 * time.Second):
-			conn, err = r.Connect(c.ctx)
+			conn, err = r.PacketConn(c.ctx)
 		}
 	}
 	context.AfterFunc(c.ctx, func() { conn.Close() }) // also ends ReadFrom

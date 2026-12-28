@@ -7,8 +7,6 @@ import (
 	"sync"
 	"time"
 
-	log "github.com/sirupsen/logrus"
-
 	"github.com/net2share/vaydns/turbotunnel"
 )
 
@@ -23,6 +21,7 @@ type redialingConn struct {
 	dial   func(ctx context.Context) (net.PacketConn, error)
 	ctx    context.Context // for dial, ends with Close
 	cancel context.CancelFunc
+	stats  *ForgedStats // has the logger, and counts errors; may be nil
 
 	mu          sync.Mutex
 	conn        net.PacketConn // the current connection
@@ -129,6 +128,7 @@ func (c *redialingConn) redial() {
 // warn logs an error, but not more often than networkErrorWarnInterval. The caller must
 // not hold c.mu, because a log hook of the program may close the tunnel.
 func (c *redialingConn) warn(err error) {
+	c.stats.pathStats().failed(err)
 	c.mu.Lock()
 	now := time.Now()
 	early := now.Sub(c.lastWarning) < networkErrorWarnInterval
@@ -137,7 +137,7 @@ func (c *redialingConn) warn(err error) {
 	}
 	c.mu.Unlock()
 	if !early {
-		log.Warnf("shared UDP connection: %v; connecting again", err)
+		c.stats.logger().Warnf("shared UDP connection: %v; connecting again", err)
 	}
 }
 

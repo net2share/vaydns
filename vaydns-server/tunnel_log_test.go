@@ -3,7 +3,6 @@ package main
 import (
 	"encoding/hex"
 	"net"
-	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -53,17 +52,15 @@ func TestClientLog(t *testing.T) {
 	tunnel.KeepAlive = 100 * time.Millisecond
 	tunnel.ReconnectMinDelay = 10 * time.Millisecond
 
+	tunnel.HandshakeTimeout = 500 * time.Millisecond
+
 	hook := logtest.NewGlobal()
 	done := make(chan struct{})
 	failures := 0
-	log.AddHook(hookFunc(func(message string) { // called by ListenAndServe
-		switch {
-		case strings.Contains(message, "closed, reconnecting"):
-			tunnel.HandshakeTimeout = 100 * time.Millisecond
-		case strings.Contains(message, "session creation failed"):
+	log.AddHook(hookFunc(func(message string) { // called by the goroutine that connects
+		if strings.Contains(message, "session creation failed") {
 			if failures++; failures == 2 {
-				close(done)
-				runtime.Goexit() // it cannot be stopped in another way
+				tunnel.Close()
 			}
 		}
 	}))
@@ -76,7 +73,10 @@ func TestClientLog(t *testing.T) {
 		}
 		return n
 	}
-	go tunnel.ListenAndServe("127.0.0.1:0")
+	go func() {
+		defer close(done)
+		tunnel.ListenAndServe("127.0.0.1:0")
+	}()
 	for deadline := time.Now().Add(20 * time.Second); count(" ready") < 2; time.Sleep(10 * time.Millisecond) {
 		if time.Now().After(deadline) {
 			t.Fatal("no session")

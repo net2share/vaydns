@@ -6,8 +6,6 @@ import (
 	"sync/atomic"
 	"time"
 
-	log "github.com/sirupsen/logrus"
-
 	"github.com/net2share/vaydns/dns"
 	"github.com/net2share/vaydns/internal/datagram"
 )
@@ -58,7 +56,7 @@ func (c *UDPPacketConn) sendKept(kept **keptSocket, p []byte, answered *atomic.B
 	if s != nil {
 		select {
 		case <-s.failed: // while the worker had nothing to send
-			log.Debugf("udp worker: %v", s.err)
+			c.forgedStats.logger().Debugf("udp worker: %v", s.err)
 			c.closeKept(s)
 			s = nil
 		default:
@@ -178,7 +176,7 @@ func (c *UDPPacketConn) recvKept(s *keptSocket) {
 
 		resp, err := dns.MessageFromWireFormat(buf[:n])
 		if err != nil {
-			log.Debugf("udp worker: MessageFromWireFormat: %v", err)
+			c.forgedStats.logger().Debugf("udp worker: MessageFromWireFormat: %v", err)
 			continue
 		}
 		if rcode := resp.Flags & 0x000f; rcode != dns.RcodeNoError {
@@ -186,7 +184,7 @@ func (c *UDPPacketConn) recvKept(s *keptSocket) {
 				c.forgedStats.Record(rcode)
 				continue
 			}
-			log.Debugf("udp worker: passing through error response (rcode=%d)", rcode)
+			c.forgedStats.logger().Debugf("udp worker: passing through error response (rcode=%d)", rcode)
 		} else if isAnswer := c.isAnswer.Load(); c.ignoreErrors && isAnswer != nil && !(*isAnswer)(&resp) {
 			c.forgedStats.Record(dns.RcodeNoError)
 			continue

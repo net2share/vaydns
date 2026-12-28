@@ -77,7 +77,9 @@ func TestAcceptClosesLateSockets(t *testing.T) {
 				}
 			})
 			ln.SetDeadline(time.Now().Add(10 * time.Second))
-			local, err := (&transport{resolverConn: c}).accept(ln, 1)
+			f := &forwarder{link: &link{tr: transport{resolverConn: c}}, ln: ln}
+			f.open.Store(1)
+			local, err := f.accept()
 			<-done
 			if err != nil {
 				t.Fatal(err)

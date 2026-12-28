@@ -115,11 +115,19 @@ func TestStopClient(t *testing.T) {
 		ctx, cancel := context.WithCancelCause(context.Background())
 		defer cancel(nil)
 		stop, expected := func() { tunnel.Close() }, net.ErrClosed
+		serve := func() error { return tunnel.ListenAndServe(addr) }
 		if i%2 == 1 {
+			// Close is final for Serve.
+			tunnel = newClient(t, resolverAddr, pubkey)
+			ln, err := net.Listen("tcp", addr)
+			if err != nil {
+				t.Fatal(err)
+			}
 			stop, expected = func() { cancel(errStop) }, errStop
+			serve = func() error { return tunnel.Serve(ctx, ln) }
 		}
 		done := make(chan error, 1)
-		go func() { done <- tunnel.ListenAndServeContext(ctx, addr) }()
+		go func() { done <- serve() }()
 		var conns []net.Conn
 		for start := time.Now(); len(conns) < 3; {
 			conn, err := net.Dial("tcp", addr)
@@ -158,7 +166,7 @@ func TestStopClient(t *testing.T) {
 func blockedWrites() (n int) {
 	buf := make([]byte, 1<<22)
 	for _, g := range strings.Split(string(buf[:runtime.Stack(buf, true)]), "\n\n") {
-		if strings.Contains(g, "client.(*Tunnel).handleConn.") && (strings.Contains(g, "waitWrite(") ||
+		if strings.Contains(g, "client.forward.") && (strings.Contains(g, "waitWrite(") ||
 			strings.Contains(g, "poll.(*FD).Write(") && strings.Contains(g, "waitIO(")) { // on Windows
 			n++
 		}
