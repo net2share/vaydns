@@ -649,7 +649,7 @@ func TestResponsesToClients(t *testing.T) {
 			}, func(response []byte) []byte {
 				m, err := dns.MessageFromWireFormat(response)
 				limit := min(test.size, maxUDPPayload)
-				if err == nil && maxUDPPayload > classicSize {
+				if err == nil && maxUDPPayload > classicSize && !hasOtherBorders(&m) {
 					limit = min(limit, maxUDPPayload-(maxNameLen-nameLen(m.Question[0].Name)))
 				}
 				if err != nil || m.Flags != 0x8400 || len(response) > limit {
@@ -687,4 +687,14 @@ func TestResponsesToClients(t *testing.T) {
 			}
 		})
 	}
+}
+
+// hasOtherBorders says whether a response has data that was sent before, so that it may be larger,
+// see otherBorders.
+func hasOtherBorders(m *dns.Message) bool {
+	if len(m.Answer) == 0 {
+		return false
+	}
+	data, err := dns.DecodeRDataTXT(m.Answer[0].Data)
+	return err == nil && !bytes.Equal(dns.EncodeRDataTXT(data), m.Answer[0].Data)
 }

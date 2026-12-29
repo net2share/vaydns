@@ -516,7 +516,7 @@ The smallest `-mtu` is 730 for `a`, 450 for `aaaa`, and about 380 for `txt`, `nu
 
 A resolver that accepts less gets the larger responses over TCP, which is slower. If TCP port 53 cannot be opened, use `-mtu 512` for clients behind such resolvers.
 
-Both client and server log their effective MTU at startup. Every response repeats the name of its query, and the server always leaves room for the longest possible name. So the responses to clients with shorter names stay about 150 bytes below `-mtu`: with the default settings, they have at most about 1080 bytes. Only with a `-mtu` of `512` or less do responses use all of it, except with `cname`, `ns`, `mx` and `srv`. Then clients with shorter names get larger packets: with the default `-max-qname-len` of 101, the MTU is 367 instead of 215. With a `-max-qname-len` above about 140, the packets get larger once the client has sent a larger request.
+Both client and server log their effective MTU at startup. Every response repeats the name of its query, and the server always leaves room for the longest possible name. So the responses to clients with shorter names stay about 150 bytes below `-mtu`: with the default settings, they have at most about 1080 bytes. Data that is sent for the third time or more often may take all of `-mtu`, see [Wire protocol differences](#wire-protocol-differences). Only with a `-mtu` of `512` or less do responses use all of it, except with `cname`, `ns`, `mx` and `srv`. Then clients with shorter names get larger packets: with the default `-max-qname-len` of 101, the MTU is 367 instead of 215. With a `-max-qname-len` above about 140, the packets get larger once the client has sent a larger request.
 
 ## dnstt compatibility
 
@@ -617,7 +617,7 @@ If the server uses any other size, set `-clientid-size` to the same. The log of 
 | Poll packet | `[ClientID][Nonce:4]` | `[ClientID][224+8][Padding:8]` |
 | Max data/query | 255 bytes | 223 bytes |
 
-**Repeated data.** The same data always gives the same name, and some networks silently drop queries with certain words in the name. So since v0.3.0, the client puts an empty packet (`[0]`) before every second packet (with `-dnstt-compat`, one byte less of padding instead). It does so in turns, also when the same data is sent again. All letters behind the client ID are other ones then. Servers skip empty packets. When a query has room for at most 8 bytes of data, full packets have no room for that, and repeated data looks the same.
+**Repeated data.** The same data always gives the same name, and some networks silently drop queries with certain words in the name. So since v0.3.0, the client puts an empty packet (`[0]`) before every second packet (with `-dnstt-compat`, one byte less of padding instead). It does so in turns, also when the same data is sent again. All letters behind the client ID are other ones then. Servers skip empty packets. When a query has room for at most 8 bytes of data, full packets have no room for that, and repeated data looks the same. When the server repeats data, it does the same with the record types `cname`, `ns`, `mx` and `srv` (`[0][0]`, because the length has 2 bytes there). With `txt`, it puts the borders between the strings of the record at other places, as many as possible.
 
 **Lost sessions.** Since v0.3.0, a server tells a client when it does not have its session, for example because the server was started again or has ended the session. This is the same in both modes:
 

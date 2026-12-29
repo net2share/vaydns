@@ -1373,8 +1373,8 @@ func sendLoop(dnsConn net.PacketConn, paths *clientPaths, ttConn *turbotunnel.Qu
 			timer.Stop()
 			rec.Answer.payload = bytes.Clone(payload.Bytes()) // without spare capacity
 			rec.Answer.ready = !tooSmall
-			before := paths.sent(rec.ClientID, rec.Answer.payload, time.Now())
-			if before%2 != 0 && nameBased(rec.Resp.Question[0].Type) {
+			rec.Answer.before, rec.Answer.room = paths.sent(rec.ClientID, rec.Answer.payload, time.Now()), room
+			if rec.Answer.before%2 != 0 && nameBased(rec.Resp.Question[0].Type) {
 				// See fillers in the client: some networks drop messages with certain
 				// words, and the same data always gives the same letters. An empty packet,
 				// which is only its length, makes all letters after it other ones.
@@ -1432,6 +1432,52 @@ func (rec *record) response(data []byte, domain dns.Name) ([]byte, error) {
 	return rec.Resp.WireFormat()
 }
 
+// otherBorders returns the response buf, whose data was sent before, with the borders between the
+// strings of the TXT record at other places. Some networks silently drop messages that have
+// certain bytes in a row, and then the same data would never arrive. A border between them, which
+// is the length of the next string, breaks the row.
+//
+// We do not know the bytes, so there are as many borders as possible, and they move each time. With
+// one after every 6 bytes, which is what fits beside a full packet, a row of three bytes is broken
+// after at most three attempts. This needs most of -mtu, but some networks lose responses that are
+// larger than usual, see payloadSizes. So only every second repetition is larger, and from the
+// sixth one on, when the usual ones have not arrived either, three of four.
+func (rec *record) otherBorders(buf []byte) ([]byte, error) {
+	data := rec.Answer.payload
+	isLarge := func(before int) bool { return before%2 == 0 || before > 6 && before%4 == 3 }
+	round := 0 // how many larger ones there were
+	for i := 2; i < rec.Answer.before; i++ {
+		if isLarge(i) {
+			round++
+		}
+	}
+	stringsFor := func(n int) int { return max((n+254)/255, 1) } // how many EncodeRDataTXT makes
+	limit := maxUDPPayload
+	if !isLarge(rec.Answer.before) {
+		limit = len(buf) - len(data) - stringsFor(len(data)) + rec.Answer.room + stringsFor(rec.Answer.room)
+	}
+	most := stringsFor(len(data)) + min(limit, rec.Size) - len(buf)
+	if most <= stringsFor(len(data))+1 {
+		return buf, nil
+	}
+	n := (len(data) + most - 2) / (most - 1) // the first string can be a short one more
+	n += n % 2                               // even, because the borders move by 2 bytes
+	if n == 4 {
+		n = 6 // there is less room beside a query with data, and both must have the same places
+	}
+	// After all even places come the odd ones: the length n can be a part of the row itself.
+	first := (2*round + 2*round/n) % n
+	var rdata []byte
+	if first > 0 && first < len(data) {
+		rdata, data = append([]byte{byte(first)}, data[:first]...), data[first:]
+	}
+	for s := range slices.Chunk(data, n) {
+		rdata = append(append(rdata, byte(len(s))), s...)
+	}
+	rec.Resp.Answer[0].Data = rdata
+	return rec.Resp.WireFormat()
+}
+
 // sendResponse sends one response. It returns an error only if dnsConn is closed.
 func sendResponse(dnsConn net.PacketConn, paths *clientPaths, rec *record, domain dns.Name) error {
 	var buf []byte
@@ -1440,6 +1486,9 @@ func sendResponse(dnsConn net.PacketConn, paths *clientPaths, rec *record, domai
 		buf, err = rec.Resp.WireFormat()
 	} else if rec.Answer.ready {
 		buf, err = rec.response(rec.Answer.payload, domain)
+		if err == nil && rec.Answer.before > 0 && rec.Resp.Question[0].Type == dns.RRTypeTXT {
+			buf, err = rec.otherBorders(buf)
+		}
 	}
 	if err == nil && (len(buf) == 0 || len(buf) > rec.Size) {
 		rec.Resp.Answer = nil
@@ -1548,6 +1597,7 @@ func maxPayload(limit, octets int, domain dns.Name) int {
 // v0.2.9. So the responses to shorter names stay smaller than -mtu. With the room of short
 // names, downloads would be faster, but some networks lose larger responses without an
 // error. A tunnel that has worked there would still connect, and then downloads would stop.
+// Only some responses with data that was sent before use the room, see otherBorders.
 //
 // Only with a -mtu of up to classicSize do responses use all of it, because the longest
 // name would take half of that.
