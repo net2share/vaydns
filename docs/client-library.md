@@ -6,6 +6,8 @@ The `client` package connects a Go program to a VayDNS server: through a DNS res
 import "github.com/net2share/vaydns/client"
 ```
 
+Keep the version of `github.com/xtaci/kcp-go/v5` that our `go.mod` has. `go get -u` raises it to 5.7.x. The tunnel then still connects, but uploads get much slower, and the large packets that servers up to v0.2.9 send with a high `-mtu` are cut.
+
 ## Which call for which need
 
 | You want | Use |
@@ -93,7 +95,16 @@ func dialAgain(ctx context.Context, tunnel *client.Tunnel) (net.Conn, error) {
 
 Always close the connection. Unlike one over TCP, it has no `CloseWrite`, so one direction cannot be closed alone. Its addresses are only names: `RemoteAddr()` is the tunnel domain with port 0, and `LocalAddr()` the session and the number of the stream, as in the log.
 
-**When a session is lost**, for example because the network is gone, the tunnel notices it after 1.5 times `IdleTimeout`, so after 15 seconds by default. If the server does not answer anything at all, it waits up to 20 seconds, and up to 3 more if answers come again at the end of that. So open connections survive a short outage. When the server was restarted, it says so, and the tunnel notices it after about 3 seconds (15 with servers up to v0.2.9). If one packet never gets through although others do, for example because of a filter, the tunnel begins a new session after about 10 to 25 seconds, or later on a slow path: with its new keys, the same data has other bytes. Connections that were opened before fail then. If your program learns that the network has changed, [`Reset`](#a-changed-network) saves that time and the connections. `Dial` helps in one point: if the server has been silent for 2.5 times `KeepAlive` (5 seconds), it waits for a sign of life, or for a new session, before it returns a connection. `Connect` does so, too.
+**When a session is lost**, the connections that were opened before fail, and `Dial` makes a new one. With the default settings, the tunnel notices it after this time:
+
+| What has happened | Time |
+|---|---|
+| No data comes from the server any more. | 15 seconds (1.5 times `IdleTimeout`) |
+| The server does not answer anything at all, for example because the network is gone. | up to 20 seconds, and up to 3 more if answers come again at the end of that. So open connections survive a short outage. |
+| The server was started again. | 3 to 5 seconds, or 15 with servers up to v0.2.9 |
+| One packet never gets through although others do, for example because of a filter. | about 10 to 25 seconds, or later on a slow path. With the new keys of a new session, the same data has other bytes. |
+
+If your program learns that the network has changed, [`Reset`](#a-changed-network) saves that time and the connections. If the server has been silent for 2.5 times `KeepAlive` (5 seconds), `Dial` and `Connect` wait for a sign of life, or for a new session, before they return.
 
 ## Serve: a local port
 
@@ -386,6 +397,8 @@ t.QueueOverflowMode = turbotunnel.QueueOverflowDrop // "drop" or "block"
 
 The defaults are constants, such as `client.DefaultClientIDSize`, `client.DefaultMaxQnameLen` and `client.DefaultKeepAlive`. Do not copy the numbers: they can change with a new version.
 
+The record types `a` and `aaaa` need v0.3.0 or later on both sides. For the size of the client ID, see [the README](../README.md#client-ids).
+
 `IdleTimeout` and `KeepAlive` have to fit the server, which by default has 10 s and 2 s. A server ends a session when it has heard nothing for its own idle timeout (since v0.3.0, for twice as long). So on a server of v0.2.9 with default settings, a client with a `KeepAlive` of 10 s can lose its session when it is idle, and with more than 10 s it does lose it, and does not notice at first. For longer times, change both sides.
 
 For `DialerControl` and `DialContext`, and for `client.Resolver{Open: ...}`, which replaces all of these options of a `Resolver`, see [VPN apps and other cores](#vpn-apps-and-other-cores).
@@ -394,7 +407,7 @@ By default each UDP query is sent from a new socket. With `UDPQueriesPerSocket =
 
 For TCP and DoT, the client uses more than one connection only if the resolver or the network allows too little on it, see [the README](../README.md#transport-pick-one). For DoH over HTTP/2, it opens up to 4 connections when it is busy, because some resolvers limit the rate of each. Each one has an HTTP transport of its own, and a new one after a reconnect or when it gets no answer any more. With `Fingerprints = "none"`, that is a copy of `http.DefaultTransport`, if this is an `*http.Transport`. Protocols that were added with `RegisterProtocol` and settings that were made through `http2.ConfigureTransports` are not copied; use the `HTTP2` field of `http.Transport` for the latter. With `DialContext` or `DialerControl`, the functions of `http.DefaultTransport` that open connections are not used. Set `RoundTripper` to use a single transport of your own.
 
-A connection can die without a reset, for example when a phone changes from Wi-Fi to mobile data. When nothing has answered for 4 seconds, or up to 11 if answers take long, the client tries a new one, and the session goes on. It cannot do that for a `RoundTripper` of yours: over HTTP/2, that would use the dead connection again, even after a reconnect. So let it look for dead connections itself:
+A connection can die without a reset, for example when a phone changes from Wi-Fi to mobile data. When nothing answers any more, the client tries a new one, and the session goes on: over TCP and DoT after about 2 seconds, over DoH after 4, and after up to 11 if answers take long. It cannot do that for a `RoundTripper` of yours: over HTTP/2, that would use the dead connection again, even after a reconnect. So let it look for dead connections itself:
 
 ```go
 transport := http.DefaultTransport.(*http.Transport).Clone()
@@ -756,7 +769,7 @@ The only connections are those to the resolver, and `Protect` keeps them out of 
 
 **UDP workers.** Over UDP, a worker waits for the answer to its query before it sends the next one, so `UDPWorkers` limits the speed. With a resolver of Google (`8.8.8.8`), `UDPWorkers = 200` is about 70 % faster than the default of 100. Other resolvers limit the number of queries, and gain nothing: Quad9 stopped answering for a while. Try it with your resolver before you change the default.
 
-**An idle tunnel.** With the defaults, an open tunnel that nobody uses needs about 95 MB a day over UDP. With a `KeepAlive` of 5 s on both sides (`-keepalive 5s` on the server), it is about 45 MB. In return, the first request after a pause takes 0.2 to 0.4 s longer, and messages that the server sends by itself arrive later.
+**An idle tunnel.** With the defaults, an open tunnel that nobody uses needs about 70 MB a day over UDP. With a `KeepAlive` of 5 s on both sides (`-keepalive 5s` on the server), it is about 30 MB. In return, messages that the server sends by itself arrive later.
 
 ## From the old functions to the new ones
 
@@ -777,5 +790,6 @@ What to know when you change:
 - **Your own loop for reconnecting can go.** The old steps have one session, which does not come back. `Dial` and `Serve` do that.
 - **`Close` is final** for the new calls. If your program calls `Close` before each new attempt, make a new `Tunnel` there, or leave `Close` out.
 - **`MaxStreams`, `ReconnectMinDelay` and `ReconnectMaxDelay`** had no effect on the steps. They have one on `Dial`.
+- **TLS:** without a fingerprint, a tunnel now looks like a browser and not like a Go program, and DoH does not use `http.DefaultTransport`. See [TLS fingerprint](#tls-fingerprint).
 - **The log** goes to `log/slog`, no longer to logrus. If your program has turned logrus off, for example to keep addresses out of a log, set `Logger` as well.
 - The old steps have a session of their own. Do not use them beside the new calls on one tunnel, except while you change your program.

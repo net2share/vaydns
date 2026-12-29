@@ -1,6 +1,6 @@
 # VayDNS
 
-Userspace DNS tunnel with support for DoH, DoT, and plaintext DNS over UDP or TCP.
+Userspace DNS tunnel with support for DoH, DoT, and plaintext DNS over UDP or TCP. It carries TCP connections inside DNS messages, for networks where little else gets through.
 
 > VayDNS is a fork of [dnstt](https://www.bamsoftware.com/software/dnstt/) by David Fifield, with protocol optimizations and additional features. The wire protocol differs from upstream dnstt by default, but the `-dnstt-compat` flag enables interoperability with original dnstt clients and servers.
 
@@ -9,9 +9,9 @@ Userspace DNS tunnel with support for DoH, DoT, and plaintext DNS over UDP or TC
 - **Multiple transports** — DNS over HTTPS (DoH), DNS over TLS (DoT), and plaintext DNS over UDP or TCP
 - **Reliable delivery** — KCP/smux session protocol with automatic retransmission
 - **End-to-end encryption** — Noise protocol with server authentication by public key
-- **TLS fingerprint camouflage** — uTLS randomizes the client's TLS fingerprint
-- **Censorship resistance** — per-query UDP sockets with forged-response filtering
-- **Auto-recovery** — client automatically reconnects on session failure
+- **TLS fingerprint camouflage** — the client's TLS connections look like those of a browser, or random (uTLS)
+- **Censorship resistance** — forged answers are ignored, each UDP query has a new source port, and data that a filter drops is sent again in another form
+- **Auto-recovery** — the client keeps connections in short outages, and [reconnects by itself](#what-the-client-does-by-itself)
 
 ## Architecture
 
@@ -33,18 +33,85 @@ A connection through the tunnel can only be closed as a whole. If a program clos
 
 ## Quick start
 
-### 1. Build
+### 1. Get the programs
+
+Download `vaydns-server` for the server and `vaydns-client` for your computer from the [releases page](https://github.com/net2share/vaydns/releases). `amd64` is for most PCs and servers, `386` for 32-bit ones, `arm64` for 64-bit ARM, such as Macs with Apple silicon, and `armv7` for 32-bit ARM from version 7 on, with a floating point unit. For routers, see [below](#files-for-openwrt). Rename the files to `vaydns-server` and `vaydns-client`, and make them executable (`chmod +x`).
+
+Or get the source, and build it in that directory with Go 1.27 or later:
 
 ```sh
+git clone https://github.com/net2share/vaydns
+cd vaydns
 go build -o bin/ ./vaydns-server ./vaydns-client
 cd bin
 ```
 
-Building needs Go 1.27 or later. Run the commands below in this directory.
+On macOS, both ways need version 13 or later. Run the commands below in the directory of the programs. On Windows, write each command in one line.
 
-Binaries for Linux, macOS and Windows are on the [releases page](https://github.com/net2share/vaydns/releases). `amd64` is for most PCs and servers, `386` for 32-bit ones, `arm64` for 64-bit ARM, such as Macs with Apple silicon, and `armv7` for 32-bit ARM from version 7 on, with a floating point unit. Rename the files to `vaydns-server` and `vaydns-client`, and make them executable. On macOS, building and the released binaries from v0.3.0 on need macOS 13 or later.
+### 2. Generate keys
 
-For a router with OpenWrt, `grep ARCH /etc/openwrt_release` shows which file it needs:
+On the server:
+
+```sh
+./vaydns-server -gen-key -privkey-file server.key -pubkey-file server.pub
+```
+
+Copy `server.pub` to the client. Keep `server.key` on the server only.
+
+### 3. Run the server
+
+For real use, first set up the [DNS zone](#dns-zone-setup) and [port 53](#port-forwarding). You can also test without them: in step 4, use `-udp 203.0.113.2:5300` with the address of your server instead of the resolver. UDP port 5300 must be open in its firewall.
+
+```sh
+./vaydns-server -udp :5300 -privkey-file server.key \
+  -domain t.example.com -upstream 127.0.0.1:8000
+```
+
+The server keeps running, so open a second terminal for the next command. The server also needs a program to forward to (a proxy, SSH, etc.). For a test, use Ncat, from the package `ncat` or `nmap`:
+
+```sh
+ncat -l -k -v 127.0.0.1 8000
+```
+
+### 4. Run the client
+
+The client needs a public resolver. This is the simplest way, over plain UDP, which everybody on the way can recognise:
+
+```sh
+./vaydns-client -udp 8.8.8.8:53 \
+  -pubkey-file server.pub -domain t.example.com -listen 127.0.0.1:7000
+```
+
+For another way, replace `-udp 8.8.8.8:53`:
+
+| Way | Flag | Resolvers |
+| --- | ---- | --------- |
+| DNS over HTTPS (DoH), encrypted | `-doh https://dns.google/dns-query` | [curl wiki](https://github.com/curl/curl/wiki/DNS-over-HTTPS#publicly-available-servers) |
+| DNS over TLS (DoT), encrypted | `-dot dns.google:853` | [dnsprivacy.org](https://dnsprivacy.org/wiki/display/DP/DNS+Privacy+Public+Resolvers#DNSPrivacyPublicResolvers-DNS-over-TLS%28DoT%29), [dnsencryption.info](https://dnsencryption.info/imc19-doe.html) |
+| DNS over TCP, if UDP does not work | `-tcp 8.8.8.8:53` | many of those for UDP |
+
+[Transport](#transport-pick-one) says when to use which.
+
+### 5. Test
+
+The client keeps running, too, so open a second terminal on this side as well:
+
+```sh
+ncat -v 127.0.0.1 7000
+```
+
+What you type here appears at the Ncat listener on the server, and the other way round. For browsing, put a [proxy](#proxy-examples) in the place of the listener.
+
+If it does not work:
+
+- When the client has reached the server, both logs say `session … ready`. If not, the log of the client says after about 15 seconds what to check.
+- Try the address of the server instead of a resolver, as in step 3. If that works, the fault is in the DNS zone, port 53 or the resolver.
+- Try another resolver. Some take only [short names](#qname-constraints).
+- If small requests work, but downloads stop, use a smaller [`-mtu`](#payload-sizes) on the server, for example `512`.
+
+### Files for OpenWrt
+
+On the router, `grep ARCH /etc/openwrt_release` shows which file it needs:
 
 | Architecture | File |
 |---|---|
@@ -55,68 +122,44 @@ For a router with OpenWrt, `grep ARCH /etc/openwrt_release` shows which file it 
 | `x86_64` | `linux-amd64` |
 | `i386_pentium4` | `linux-386` |
 
-There is no file for others, such as `mips64_…` or `i386_pentium-mmx`. The client has about 10 MB, more than many routers have left in their flash. It can also run from `/tmp`, which is in memory and empty after a restart.
+There is no file for others, such as `mips64_…` or `i386_pentium-mmx`. The client has about 11 MB, more than many routers have left in their flash. It can also run from `/tmp`, which is in memory and empty after a restart.
 
-### 2. Generate keys
+## DNS zone setup
 
-```sh
-./vaydns-server -gen-key -privkey-file server.key -pubkey-file server.pub
-```
+The server acts as an authoritative nameserver, so you need a domain with an NS record pointing to it. For example, if your domain is `example.com` and your server IP is `203.0.113.2`:
 
-Copy `server.pub` to the client. Keep `server.key` on the server only.
+| Type | Name            | Value           |
+| ---- | --------------- | --------------- |
+| A    | tns.example.com | 203.0.113.2     |
+| AAAA | tns.example.com | 2001:db8::2     |
+| NS   | t.example.com   | tns.example.com |
 
-### 3. Run the server
+- `tns` is the glue record pointing to your server's IP
+- `t` is the tunnel subdomain (keep it short to maximize payload space)
+- `tns` must **not** be a subdomain of `t`
+- Leave out the AAAA record if your server has no IPv6 address.
+- Some networks silently drop DNS messages that contain certain words, for example names of well-known programs. With such a word in the domain, the tunnel does not work there. Choose a neutral one.
 
-First set up the [DNS zone](#dns-zone-setup) and [port 53](#port-forwarding). For a test without them, give the client the address of the server: `-udp 203.0.113.2:5300`.
+Queries for `*.t.example.com` will now be forwarded to your tunnel server.
 
-```sh
-./vaydns-server -udp :5300 -privkey-file server.key \
-  -domain t.example.com -upstream 127.0.0.1:8000
-```
+### Port forwarding
 
-You also need something for the server to forward to (a proxy, SSH, etc.). For testing, use an Ncat listener:
-
-```sh
-ncat -l -k -v 127.0.0.1 8000
-```
-
-### 4. Run the client
-
-Choose a public resolver. Lists of DoH resolvers: [curl wiki](https://github.com/curl/curl/wiki/DNS-over-HTTPS#publicly-available-servers). DoT resolvers: [dnsprivacy.org](https://dnsprivacy.org/wiki/display/DP/DNS+Privacy+Public+Resolvers#DNSPrivacyPublicResolvers-DNS-over-TLS%28DoT%29), [dnsencryption.info](https://dnsencryption.info/imc19-doe.html).
-
-Using plaintext UDP (no covertness):
+The server needs to receive DNS on port 53. Rather than running as root, listen on an unprivileged port and redirect:
 
 ```sh
-./vaydns-client -udp 8.8.8.8:53 \
-  -pubkey-file server.pub -domain t.example.com -listen 127.0.0.1:7000
+for proto in udp tcp; do
+  sudo iptables -I INPUT -p $proto --dport 5300 -j ACCEPT
+  sudo iptables -t nat -I PREROUTING -i eth0 -p $proto --dport 53 -j REDIRECT --to-ports 5300
+  sudo ip6tables -I INPUT -p $proto --dport 5300 -j ACCEPT
+  sudo ip6tables -t nat -I PREROUTING -i eth0 -p $proto --dport 53 -j REDIRECT --to-ports 5300
+done
 ```
 
-Using DoH:
+Replace `eth0` with your network interface. The rules are gone after a restart of the machine, unless you save them.
 
-```sh
-./vaydns-client -doh https://doh.example/dns-query \
-  -pubkey-file server.pub -domain t.example.com -listen 127.0.0.1:7000
-```
+Most queries come over UDP. Resolvers use TCP for responses that are too large for them over UDP, and some also after timeouts. If TCP does not work then, a resolver such as Knot Resolver may not use the server again for an hour or more.
 
-Using DoT:
-
-```sh
-./vaydns-client -dot dot.example:853 \
-  -pubkey-file server.pub -domain t.example.com -listen 127.0.0.1:7000
-```
-
-Using plaintext TCP (no covertness), if UDP does not work:
-
-```sh
-./vaydns-client -tcp 8.8.8.8:53 \
-  -pubkey-file server.pub -domain t.example.com -listen 127.0.0.1:7000
-```
-
-### 5. Test
-
-```sh
-ncat -v 127.0.0.1 7000
-```
+If another program on the machine uses TCP port 53, add `-tcp none`, and leave `tcp` out of the rules above. Otherwise it depends on the order of the start which of the two gets the port.
 
 ## Docker
 
@@ -141,9 +184,9 @@ docker run -d --restart unless-stopped --network host -v vaydns-keys:/keys ghcr.
 
 **Key files.** The user in the container has to be able to read them. For a directory of the host: in rootful Docker, either give them to that user (`sudo chown 65532 server.key`), or run the container as their owner with `--user "$(id -u):$(id -g)"`. Neither is right for rootless Podman, where the numbers in the container are others: use `--userns keep-id --user "$(id -u):$(id -g)"` there. The working directory of the container is not writable for the user, so give `-gen-key` a path below `/keys` or another mounted directory.
 
-**Crash reports.** `GOTRACEBACK` and the stacks after `SIGQUIT` or a fatal error of the Go runtime work only with `--cap-drop ALL` or `--user 0`.
+**Crash reports.** Some have a stack only with `--cap-drop ALL` or `--user 0`.
 
-**Upgrading.** Earlier images ran as root, so the keys that they made belong to root, and the server now stops with `permission denied`. Give them to the new user once:
+**Upgrading.** Images before v0.3.0 ran as root, so the keys that they made belong to root, and the server now stops with `permission denied`. Give them to the new user once:
 
 ```sh
 docker run --rm --user 0 -v vaydns-keys:/keys ghcr.io/net2share/vaydns chown -R 65532:65532 /keys
@@ -151,41 +194,20 @@ docker run --rm --user 0 -v vaydns-keys:/keys ghcr.io/net2share/vaydns chown -R 
 
 `--user 0` runs the container as root as before, if you need that. An image built `FROM` this one needs `USER 0` before `apk add`, and `USER 65532:65532` again after it.
 
-## DNS zone setup
+## Updating to v0.3.0
 
-The server acts as an authoritative nameserver, so you need a domain with an NS record pointing to it. For example, if your domain is `example.com` and your server IP is `203.0.113.2`:
+Replace the program files and start them again. Your keys, your domain and your flags stay as they are.
 
-| Type | Name            | Value           |
-| ---- | --------------- | --------------- |
-| A    | tns.example.com | 203.0.113.2     |
-| AAAA | tns.example.com | 2001:db8::2     |
-| NS   | t.example.com   | tns.example.com |
+Update servers first, then clients. Old and new versions work together, except with `-record-type a` and `aaaa`. A new client with an old server connects [a little later](#client-ids), and misses a part of [what it does by itself](#what-the-client-does-by-itself).
 
-- `tns` is the glue record pointing to your server's IP
-- `t` is the tunnel subdomain (keep it short to maximize payload space)
-- `tns` must **not** be a subdomain of `t`
-- Some networks silently drop DNS messages that contain certain words, for example names of well-known programs. With such a word in the domain, the tunnel does not work there. Choose a neutral one.
-
-Queries for `*.t.example.com` will now be forwarded to your tunnel server.
-
-### Port forwarding
-
-The server needs to receive DNS on port 53. Rather than running as root, listen on an unprivileged port and redirect:
-
-```sh
-for proto in udp tcp; do
-  sudo iptables -I INPUT -p $proto --dport 5300 -j ACCEPT
-  sudo iptables -t nat -I PREROUTING -i eth0 -p $proto --dport 53 -j REDIRECT --to-ports 5300
-  sudo ip6tables -I INPUT -p $proto --dport 5300 -j ACCEPT
-  sudo ip6tables -t nat -I PREROUTING -i eth0 -p $proto --dport 53 -j REDIRECT --to-ports 5300
-done
-```
-
-Replace `eth0` with your network interface.
-
-Most queries come over UDP. Resolvers use TCP for responses that are too large for them over UDP, and some also after timeouts. If TCP does not work then, a resolver such as Knot Resolver may not use the server again for an hour or more.
-
-If another program on the machine uses TCP port 53, add `-tcp none`, and leave `tcp` out of the rules above. Otherwise it depends on the order of the start which of the two gets the port.
+| You have | Do this |
+| --- | --- |
+| `-record-type a` or `aaaa` | Update both sides at the same time. If you have set `-mtu` on the server, it must be at least 730 for `a`, and 450 for `aaaa`. |
+| a server with many users | Set `-clientid-size 4` on the server once most clients are updated. Older clients cannot connect any more then, see [Client IDs](#client-ids). |
+| a firewall or a redirect for port 53 | Let TCP through as well, see [Port forwarding](#port-forwarding). |
+| scripts that replace keys with `-gen-key` | Add `-force`. |
+| the Docker image | It does not run as root any more, see [Upgrading](#docker). |
+| a program with the client library | See [what has changed](docs/client-library.md#from-the-old-functions-to-the-new-ones). |
 
 ## Configuration reference
 
@@ -202,15 +224,15 @@ If another program on the machine uses TCP port 53, add `-tcp none`, and leave `
 | `-gen-key`           | Generate a new keypair and exit                                   | —          |
 | `-pubkey-file PATH`  | With `-gen-key`, write the public key to this file                | —          |
 | `-force`             | With `-gen-key`, replace key files that exist and are not empty   | `false`    |
-| `-mtu N`             | Max UDP payload size for responses                                | `1232`     |
-| `-idle-timeout D`    | Session idle timeout (must match client)                          | `10s`      |
-| `-keepalive D`       | Keepalive ping interval (must match client, must be < idle-timeout) | `2s`      |
+| `-mtu N`             | Largest DNS response in bytes, at most 4096. See [Payload sizes](#payload-sizes). The smallest value depends on the [record type](#record-types). | `1232`     |
+| `-idle-timeout D`    | Session idle timeout, the same as on the clients                  | `10s`      |
+| `-keepalive D`       | Keepalive ping interval, the same as on the clients. Must be less than `-idle-timeout`. | `2s`      |
 | `-fallback ADDR`     | UDP endpoint to forward non-DNS packets to (e.g. `127.0.0.1:8888`), for at most 4096 senders at a time: when one more comes, the one that has been silent the longest is dropped | —          |
-| `-dnstt-compat`      | Use original dnstt wire format (8-byte ClientID, padding prefixes). Also sets `-idle-timeout` to 2m and `-keepalive` to 10s unless explicitly overridden. | `false`    |
-| `-clientid-size N`   | Accept only clients with this ClientID size in bytes. Normally, leave it out. With many users, set `4`, see [Client IDs](#client-ids). Ignored when `-dnstt-compat` is set. | `4` and `2` |
-| `-record-type TYPE`  | DNS record type for downstream data: `txt`, `null`, `cname`, `a`, `aaaa`, `mx`, `ns`, `srv`, `caa`. Must match the client. Ignored (forced to `txt`) when `-dnstt-compat` is set. | `txt`      |
+| `-dnstt-compat`      | Use original dnstt wire format (8-byte ClientID, padding prefixes). Also changes some defaults, see [below](#what--dnstt-compat-changes). | `false`    |
+| `-clientid-size N`   | Accept only clients with this ClientID size in bytes. Normally, leave it out. With many users, set `4`, see [Client IDs](#client-ids). No effect with `-dnstt-compat`. | `4` and `2` |
+| `-record-type TYPE`  | DNS record type for downstream data: `txt`, `null`, `cname`, `a`, `aaaa`, `mx`, `ns`, `srv`, `caa`. Must match the client, see [Record types](#record-types). With `-dnstt-compat`, it is always `txt`. | `txt`      |
 | `-queue-size N`      | Packet queue size for transport and DNS layers, at least 32       | `512`      |
-| `-kcp-window-size N` | KCP send/receive window size in packets (0 = queue-size/2)        | `0`        |
+| `-kcp-window-size N` | KCP send/receive window size in packets (0 = queue-size/2). Must be <= queue-size. | `0`        |
 | `-queue-overflow MODE` | Queue overflow behavior: `drop` (silent discard) or `block` (backpressure) | `drop`     |
 | `-log-level LEVEL`   | Log level: debug, info, warning, error                            | `info`     |
 | `-v`                 | Print the version and exit                                        | —          |
@@ -219,25 +241,18 @@ If another program on the machine uses TCP port 53, add `-tcp none`, and leave `
 
 #### Transport (pick one)
 
-| Flag        | Description                                      |
-| ----------- | ------------------------------------------------ |
-| `-doh URL`  | Use DNS over HTTPS with the given resolver URL   |
-| `-dot ADDR` | Use DNS over TLS with the given resolver address |
-| `-udp ADDR` | Use plaintext UDP DNS (no covertness)            |
-| `-tcp ADDR` | Use plaintext DNS over TCP (no covertness)       |
+| Flag | DNS over | Encrypted | Use it when |
+| ---- | -------- | --------- | ----------- |
+| `-doh URL` | HTTPS | yes | DoH resolvers can be reached. On the network, it looks like other HTTPS connections. |
+| `-dot ADDR` | TLS | yes | DoH is blocked. DoT has a port of its own, 853, so it is easy to block as well. |
+| `-udp ADDR` | UDP | no | DoH and DoT are blocked, or nobody has to be kept from seeing the tunnel. Nearly every resolver offers it. |
+| `-tcp ADDR` | TCP | no | DoH and DoT are blocked, and UDP to port 53 is blocked, forged or throttled. |
 
-Which one to choose:
+`-tcp` is no protection from a censor: the queries can be read and recognised as easily as with `-udp`. It only helps where a network treats TCP differently. Not all resolvers offer DNS over TCP; the log says if there is no answer. In some networks, a TCP connection to port 53 opens, but no data gets through. Then use `-dot`, `-doh` or `-udp`.
 
-| Transport | Encrypted | Use it when |
-| --------- | --------- | ----------- |
-| `-doh` | yes | DoH resolvers can be reached. On the network, it looks like other HTTPS connections. |
-| `-dot` | yes | DoH is blocked. DoT has a port of its own, 853, so it is easy to block as well. |
-| `-udp` | no | DoH and DoT are blocked, or nobody has to be kept from seeing the tunnel. Nearly every resolver offers it. |
-| `-tcp` | no | DoH and DoT are blocked, and UDP to port 53 is blocked, forged or throttled. |
+With `-tcp` and `-dot`, the client normally uses one connection. Some resolvers and networks allow only a few queries on each: Cloudflare may answer only about 20 per second, and some home routers break a connection to port 53 when there is more than one query at a time. When the client notices that, it uses more connections, up to 16 with `-tcp` and 8 with `-dot`. It also tries a second one when a transfer takes more than a few seconds, and uses more if that is clearly faster. With `-tcp`, some resolvers end each connection after a number of queries, Google after 64, or at any time, as OpenDNS does. Then the client opens the next one, in time if it can.
 
-`-tcp` is no protection from a censor: the queries can be read and recognised as easily as with `-udp`. It only helps where a network treats TCP differently. Not all resolvers offer DNS over TCP; the log says if there is no answer.
-
-With `-tcp` and `-dot`, the client normally uses one connection. Some resolvers and networks allow only a few queries on each: Cloudflare may answer only about 20 per second, and some home routers break a connection to port 53 when there is more than one query at a time. When the client notices that, it uses more connections, up to 16 with `-tcp` and 8 with `-dot`. It also does so if a second connection, which it tries when a transfer takes more than a few seconds, makes that clearly faster. Some resolvers end each connection after a number of queries, Google with `-tcp` after 64; then the client opens the next one in time. Anyone on the way can see the connections. When the client begins to use more, the log has a line like this, which is no error. Short trials and replaced connections are not in the log.
+With `-doh`, it normally uses up to 4 connections when it is busy. Anyone on the way can see the connections. When the client begins to use more with `-tcp` or `-dot`, the log has a line like this, which is no error:
 
 ```
 using up to 4 connections to the resolver at 1.1.1.1:53, because it answers only about 20 queries per second on each
@@ -256,30 +271,46 @@ using up to 4 connections to the resolver at 1.1.1.1:53, because it answers only
 
 | Flag                        | Description                                        | Default |
 | --------------------------- | -------------------------------------------------- | ------- |
-| `-idle-timeout D`           | Session idle timeout (must match server)                                                    | `10s`   |
-| `-keepalive D`              | Keepalive ping interval (must match server, must be < idle-timeout)                         | `2s`   |
-| `-max-streams N`            | Max concurrent streams per session (0 = unlimited)                                          | `0`   |
+| `-idle-timeout D`           | Session idle timeout, the same as on the server                                             | `10s`   |
+| `-keepalive D`              | Keepalive ping interval, the same as on the server. Must be less than `-idle-timeout`.      | `2s`    |
+| `-max-streams N`            | Max connections at the same time (0 = unlimited). More have to wait.                        | `0`     |
 | `-open-stream-timeout D`    | Timeout for opening an smux stream                                                          | `10s`   |
 | `-reconnect-min D`          | Initial backoff delay for session reconnect                                                  | `1s`    |
 | `-reconnect-max D`          | Max backoff delay (must be >= reconnect-min); while a local connection waits, it is at most `5s`, but not below reconnect-min | `30s`   |
 
-> **Note:** `idle-timeout` and `keepalive` must be set to the same values on both client and server — mismatched values will cause one side to close the session before the other detects it. Keep `keepalive` well below `idle-timeout` (the default 5x ratio allows ~5 ping attempts before timeout).
+> **Same values on both sides:** Set `-idle-timeout` and `-keepalive` to the same values on client and server. Otherwise, one side can end a session that the other one still uses. Keep `-keepalive` well below `-idle-timeout`; by default, it is a fifth.
 >
-> **How they relate:** `keepalive` controls how often smux sends ping frames to prove the session is alive. `idle-timeout` is for how long no data (pings included) may arrive before the session counts as dead: the client reconnects after 1.5 times this, or up to twice this if the server does not answer anything at all, because the network may be back soon. The server ends the session after twice this. While the streams of a session do not take their data, the server ends it after 5 minutes without any packet, or after twice the idle timeout if that is longer.
+> **How they relate:** `-keepalive` is how often both sides send a ping to show that the session is alive. `-idle-timeout` is for how long no data (pings included) may arrive before the session counts as dead. The client reconnects after 1.5 times this, or up to twice this if the server does not answer anything at all, because the network may be back soon. The server ends the session after twice this. If programs behind the server have stopped taking their data, it waits for at least 5 minutes.
 >
-> **Less traffic:** `-keepalive 5s` on both sides halves the traffic of an idle tunnel, from about 95 to 45 MB a day over UDP. In return, the first request after a pause takes 0.2 to 0.4 s longer, and messages from the server arrive later.
+> **Less traffic:** `-keepalive 5s` on both sides halves the traffic of an idle tunnel, from about 70 to 30 MB a day over UDP. In return, messages that the server sends by itself arrive later.
+
+#### What the client does by itself
+
+There is nothing to set for this. The times are those with the default `-idle-timeout`.
+
+| What happens | What the client does |
+| ------------ | -------------------- |
+| The network or the resolver fails for up to about 15 seconds | It keeps the session, and open connections go on. |
+| The outage is longer | It tries again until it has a new session. Open connections end with an error, so a program does not take a part of a file for all of it. |
+| The server was started again | It connects again after 3 to 5 seconds. Open connections end. |
+| A connection to the resolver is dead, hangs while it is opened, or allows only a few queries | It opens another one, or [uses several](#transport-pick-one). |
+| Something on the way drops certain messages, for example because of a word in them | It sends the data again in [another form](#wire-protocol-differences), and so does the server. If one packet still never gets through, it begins a new session after 10 to 25 seconds, or later on a slow path. Open connections end then. |
+| A TLS handshake fails | It tries [another fingerprint](#tls-fingerprinting-client). |
+| The server uses client IDs of 2 bytes, as before v0.3.0 | It uses them too, see [Client IDs](#client-ids). |
+
+This is so since v0.3.0. With an older server, the client notices a restart only after 15 seconds, and fewer connections survive an outage.
 
 #### UDP transport tuning
 
-These flags only apply when using `-udp`. By default, each query is sent from a fresh socket with a randomized source port.
+These flags only apply when using `-udp`.
 
 | Flag                 | Description                                                                                                                                                | Default |
 | -------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------- | ------- |
 | `-udp-workers N`     | Concurrent UDP worker goroutines                                                                                                                           | `100`   |
-| `-udp-queries-per-socket N` | Queries that a worker sends from one socket, and so from one source port, before it opens a new one. See below. | `1`     |
-| `-udp-timeout D`     | Per-query response timeout — the total time a worker waits for an answer of the tunnel server. Forged responses (errors, and answers without a record that the client can decode) are discarded but the deadline is not extended — if no valid response arrives within this window, the worker goes on with the next query. After a forged one with NXDOMAIN or without an error, it goes on at once, but only as often as there are real answers. A response that arrives within 5 s of the query can still be used. | `500ms` |
-| `-udp-shared-socket` | Use a single shared UDP socket instead of per-query sockets. By default, each query is sent from a new socket with a random ephemeral source port, making the tunnel harder to fingerprint or block by port. With this flag, all queries share one socket and source port until the client reconnects — blocking that port interrupts the tunnel. | `false` |
-| `-udp-accept-errors` | In per-query mode, accept the first DNS response, also an error or an empty one, instead of waiting for an answer of the tunnel server. This disables forged response filtering — the socket is closed after the first forged response, so the real response is likely lost, unless the worker keeps its socket (see `-udp-queries-per-socket`). Only useful for debugging; not recommended in production. Ignored when `-udp-shared-socket` is set. | `false` |
+| `-udp-queries-per-socket N` | Queries that a worker sends from one socket before it opens a new one (-1 = keep the socket). See below. | `1`     |
+| `-udp-timeout D`     | How long a worker waits for an answer before it goes on with the next query. Forged answers (errors, and those without data of the tunnel server) do not count. After one with NXDOMAIN or without an error, the worker goes on at once, but only as often as there are real answers. An answer that arrives within 5 s of the query can still be used. | `500ms` |
+| `-udp-shared-socket` | Use a single socket for all queries until the client reconnects. See below. | `false` |
+| `-udp-accept-errors` | Take the first answer, also an error or an empty one. This turns the filter for forged answers off, and the real ones that come after them are mostly lost. Only for debugging. No effect with `-udp-shared-socket`. | `false` |
 
 The client can use its sockets, and so its source ports, in four ways:
 
@@ -290,7 +321,7 @@ The client can use its sockets, and so its source ports, in four ways:
 | One for each worker | `-udp-queries-per-socket -1` | only a resolver on this computer, for example a pool of resolvers on `127.0.0.1` |
 | A single one for everything | `-udp-shared-socket` | one source port for the whole client |
 
-A new socket for each query makes every query an entry in the connection table of a router, and costs CPU. With `10`, keep the number that small: on some networks a UDP flow to a resolver goes silent after about 15 queries, while a new source port is answered at once. Use `-1` only for a resolver on this computer, where changing ports buys nothing and only costs CPU. A worker then does not pause after a query without answer, so when a public resolver stops answering, the client goes on with about 200 queries per second (100 workers, 500 ms).
+With a new socket for each query, every query is an entry in the connection table of a router. If that is too much, use `10`, but not much more: on some networks, a UDP flow to a resolver goes silent after about 15 queries, while a new source port is answered at once. Use `-1` only for a resolver on this computer: a worker then does not pause after a query without answer, so when a public resolver stops answering, the client goes on with about 200 queries per second.
 
 With a resolver of Google (`8.8.8.8`), `-udp-workers 200` is about 70 % faster than the default. Others limit the number of queries and gain nothing: Quad9 stopped answering for a while.
 
@@ -306,38 +337,34 @@ These flags apply to all transports (UDP, TCP, DoH, DoT) on the client side. The
 | `-kcp-window-size N`   | KCP send/receive window size in packets (0 = queue-size/2). Must be <= queue-size. | `0`     |
 | `-queue-overflow MODE` | Queue overflow behavior: `drop` (silent discard, KCP retransmits) or `block` (backpressure). | `drop`  |
 
-> **Note:** Keep the default, `drop`: KCP sends lost packets again. `block` waits instead of dropping, but with the default sizes the queue hardly ever overflows, because KCP has at most `-kcp-window-size` packets under way. The client and the server can use different modes.
+> **Note:** Keep the default, `drop`: KCP sends lost packets again. With the default sizes, a queue hardly ever overflows. The client and the server can use different modes.
 
 #### QNAME constraints
 
-Many resolvers drop queries with names of more than 101 characters, and answer with an error or not at all. With the default, no name is longer. Some need even shorter names. There are resolvers, for example in Iran, that take names of at most 60 characters and 5 labels, and drop all others without an answer. If the client does not connect through a resolver that otherwise works, try `-max-qname-len 80`, and then `61`. With 61:
+Many resolvers drop queries with names of more than 101 characters, and answer with an error or not at all. With the default, no name is longer. Some need even shorter names: they take at most 60 characters and 5 labels, and drop all others without an answer. If the client does not connect through a resolver that otherwise works, try `-max-qname-len 80`, and then `61`. With 61:
 
 - Names have at most 60 characters. The tunnel domain can have up to 14 characters, or 11 if the server accepts only client IDs of 4 bytes, and up to 4 labels for the resolvers above.
-- Downloads work, but a query has room for only 1 to 6 bytes of data. An upload of 20 kB takes thousands of queries, and larger ones may never finish. Every character counts: use a tunnel domain that is as short as possible, and `-clientid-size 2`, unless the server accepts only 4.
+- Downloads work, but a query has room for only 1 to 6 bytes of data. An upload of 20 kB takes thousands of queries, and larger ones may never finish. Use a tunnel domain that is as short as possible, and `-clientid-size 2`, unless the server accepts only 4.
 
 | Flag                | Description                                                                 | Default |
 | ------------------- | --------------------------------------------------------------------------- | ------- |
 | `-max-qname-len N`  | Max total QNAME length in wire format (0 = default)                         | `101`   |
 | `-max-num-labels N` | Max data labels before the tunnel domain (0 = unlimited, 1 = most DNS-like) | `0`     |
 
-These reduce upstream throughput but improve compatibility. The minimum effective MTU is 25 bytes — below that the client exits with an error. Below 48 bytes, a query has room for only one acknowledgement, which makes downloads slower. With the default, a tunnel domain of up to 13 characters leaves room for 48.
+Lower values make uploads slower, but work with more resolvers.
 
-> **How these interact:** The client computes the upstream MTU from the tunnel domain length, `max-qname-len`, and `max-num-labels`. The relationship is:
->
-> ```
-> maxQnameLen >= dataLabelWireBytes + domainWireLen
-> ```
->
-> Where `domainWireLen` is the wire-format length of the tunnel domain (`1 + len` per label — e.g. `t.example.com` = 14 bytes), and `dataLabelWireBytes` must leave enough room for the MTU and the framing overhead (5 bytes in default mode, 13 bytes with `-dnstt-compat`) after base32 encoding. The default `max-qname-len=101` gives an MTU of 48 bytes with a domain like `t.example.com`. With `-dnstt-compat`, the default is raised to 253 to accommodate the larger overhead. The client will exit with an error if the combination produces an MTU below 25 bytes.
+The client logs how much fits into a query as `effective MTU`. It must be at least 25 bytes, otherwise the client exits with an error that says what helps. Below 48, a query has room for only one acknowledgement, which makes downloads slower. With the default, a tunnel domain of up to 13 characters leaves room for 48.
+
+> **How to calculate it:** (`-max-qname-len` - domain) * 63/64 * 5/8 - 5, rounded down after each step. The domain counts with its length and 1 more, so 14 for `t.example.com`: 87, 85, 53, 48. In the place of the 5 at the end, it is 3 with client IDs of 2 bytes, and 13 with `-dnstt-compat`. With `-max-num-labels`, the result of the second step is at most 63 for each label.
 
 #### Other
 
 | Flag               | Description                                                | Default         |
 | ------------------ | ---------------------------------------------------------- | --------------- |
-| `-rps N`           | Rate limit outgoing DNS queries per second (0 = unlimited). Uses a token bucket with 1-second burst allowance. Useful for resolvers that block clients above a limit. Below 5, even small requests can take many seconds or fail. | `0`             |
-| `-dnstt-compat`    | Use original dnstt wire format (8-byte ClientID, padding prefixes). Sets `-max-qname-len` to 253, `-idle-timeout` to 2m and `-keepalive` to 10s unless explicitly overridden. Forces `-record-type` to `txt` with a warning if another type is set. | `false`         |
-| `-clientid-size N` | ClientID size in bytes. Normally, leave it out: `0` means 4, or 2 if the server does not understand 4, as before v0.3.0 (see [Client IDs](#client-ids)). Ignored when `-dnstt-compat` is set. | `0`             |
-| `-record-type TYPE` | DNS record type for downstream data: `txt`, `null`, `cname`, `a`, `aaaa`, `mx`, `ns`, `srv`, `caa`. Must match the server. | `txt`           |
+| `-rps N`           | Rate limit outgoing DNS queries per second (0 = unlimited). After a pause, it can send the queries of one second at once. For resolvers that block clients above a limit. Below 5, even small requests can take many seconds or fail. | `0`             |
+| `-dnstt-compat`    | Use original dnstt wire format (8-byte ClientID, padding prefixes). Also changes some defaults, see [below](#what--dnstt-compat-changes). | `false`         |
+| `-clientid-size N` | ClientID size in bytes. Normally, leave it out: `0` means 4, or 2 if the server does not understand 4, as before v0.3.0 (see [Client IDs](#client-ids)). No effect with `-dnstt-compat`. | `0`             |
+| `-record-type TYPE` | DNS record type for downstream data: `txt`, `null`, `cname`, `a`, `aaaa`, `mx`, `ns`, `srv`, `caa`. Must match the server, see [Record types](#record-types). | `txt`           |
 | `-utls SPEC`       | TLS fingerprint distribution (see below)                   | weighted random |
 | `-log-level LEVEL` | Log level: debug, info, warning, error                     | `info`          |
 | `-v`               | Print the version and exit                                 | —               |
@@ -376,19 +403,17 @@ The fingerprints `iOS`, `iOS_13`, `iOS_14`, `Safari`, and `Safari_16` do not wor
 
 ## Proxy examples
 
-VayDNS is only a tunnel — pair it with a proxy server for web browsing.
+VayDNS is only a tunnel — pair it with a proxy server for web browsing. Where nothing else is said, the server and the client run as in the [quick start](#quick-start).
 
 ### HTTP proxy (Ncat)
 
 > Ncat's proxy is not intended for use by untrusted clients — it won't prevent them from connecting to localhost ports on the server.
 
 ```sh
-# Server
+# Server, instead of the listener for the test
 ncat -l -k --proxy-type http 127.0.0.1 8000
-./vaydns-server -udp :5300 -privkey-file server.key -domain t.example.com -upstream 127.0.0.1:8000
 
 # Client
-./vaydns-client -doh https://doh.example/dns-query -pubkey-file server.pub -domain t.example.com -listen 127.0.0.1:7000
 curl --proxy http://127.0.0.1:7000/ https://wtfismyip.com/text
 ```
 
@@ -399,10 +424,8 @@ Server-side SOCKS (accessible to anyone with tunnel access):
 ```sh
 # Server
 ssh -N -D 127.0.0.1:8000 -o NoHostAuthenticationForLocalhost=yes 127.0.0.1
-./vaydns-server -udp :5300 -privkey-file server.key -domain t.example.com -upstream 127.0.0.1:8000
 
 # Client
-./vaydns-client -doh https://doh.example/dns-query -pubkey-file server.pub -domain t.example.com -listen 127.0.0.1:7000
 curl --proxy socks5h://127.0.0.1:7000/ https://wtfismyip.com/text
 ```
 
@@ -428,15 +451,9 @@ sshd before 9.8 refuses to start with this line. If sshd runs on another machine
 
 ### Tor bridge
 
-```sh
-# Server (ORPort 9001)
-./vaydns-server -udp :5300 -privkey-file server.key -domain t.example.com -upstream 127.0.0.1:9001
+Start the server with `-upstream 127.0.0.1:9001`, if 9001 is the ORPort of the bridge.
 
-# Client
-./vaydns-client -doh https://doh.example/dns-query -pubkey-file server.pub -domain t.example.com -listen 127.0.0.1:7000
-```
-
-Add to `/etc/tor/torrc` or Tor Browser (`FINGERPRINT` from `/var/lib/tor/fingerprint`):
+On the client, add to `/etc/tor/torrc` or Tor Browser (`FINGERPRINT` from `/var/lib/tor/fingerprint`):
 
 ```
 Bridge 127.0.0.1:7000 FINGERPRINT
@@ -465,15 +482,9 @@ An observer at the resolver level can see KCP headers but cannot read smux frame
 
 #### Key management
 
-Generate and save keys to files:
+[Step 2](#2-generate-keys) of the quick start saves the keys to files. If one of the files exists and is not empty, both stay as they are. `-force` replaces them. On Windows, a new file gets the permissions of its folder, not those of the one that it replaces: if you restricted those, set them again.
 
-```sh
-./vaydns-server -gen-key -privkey-file server.key -pubkey-file server.pub
-```
-
-If one of the files exists and is not empty, both stay as they are. `-force` replaces them. On Windows, a new file gets the permissions of its folder, not those of the one that it replaces: if you restricted those, set them again.
-
-Or use hex strings directly:
+You can also use the keys as text:
 
 ```sh
 ./vaydns-server -gen-key
@@ -483,8 +494,6 @@ Or use hex strings directly:
 ./vaydns-server -udp :5300 -privkey 0123456789abcdef... -domain t.example.com -upstream 127.0.0.1:8000
 ./vaydns-client -dot dot.example:853 -pubkey 0000111122223333... -domain t.example.com -listen 127.0.0.1:7000
 ```
-
-Other users of the server machine can see a key given with `-privkey`, for example with `ps`, so prefer `-privkey-file`.
 
 If no key is provided, the server generates a temporary keypair on each start.
 
@@ -498,25 +507,17 @@ An observer watching traffic leaving the tunnel server can see any unencrypted d
 
 ### Payload sizes
 
-Upstream (client → server) payload depends on the domain name length. Shorter domains = more space.
+Upstream (client → server), the room for data depends on the length of the tunnel domain, see [QNAME constraints](#qname-constraints). Shorter domains leave more.
 
-Downstream (server → client) payload depends on the UDP response size. The `-mtu` flag on the server controls the max UDP payload:
+Downstream (server → client), it depends on the size of the responses, which `-mtu` on the server limits:
 
-```sh
-./vaydns-server -mtu 512 -udp :5300 -privkey-file server.key -domain t.example.com -upstream 127.0.0.1:8000
-```
-
-- Default: `1232` bytes (safe for most EDNS(0) resolvers). If the tunnel connects but downloads stop, use a smaller value.
-- Larger: the tunnel connects, but larger transfers stop behind resolvers that accept only smaller responses, and many accept at most 1232 bytes. Only with `-dot`, `-doh` or `-tcp` and an open TCP port 53 of the server do they work. Above about 1452 bytes, responses are also split into IP fragments, which some networks drop. The maximum is `4096`.
-- Smaller: less bandwidth, but some resolvers accept only `512` bytes. Between `513` and about `660`, there is less room for data than with `512`, see below. The server warns about that.
-
-With the record types `cname`, `ns`, `mx` and `srv`, responses are small anyway, and a larger `-mtu` does not make room for more data.
-
-The smallest `-mtu` is 730 for `a`, 450 for `aaaa`, and about 380 for `txt`, `null` and `caa`. The types `cname`, `ns`, `mx` and `srv` need about 400 bytes, and up to 554 with a larger `-max-qname-len`. The tunnel domain can have up to 118 characters with them.
+- Default: `1232` bytes, which most resolvers accept. If the tunnel connects but downloads stop, use a smaller value.
+- Larger: many resolvers accept at most 1232 bytes. Behind them, the tunnel connects, but larger transfers stop, unless the clients use `-dot`, `-doh` or `-tcp` and TCP port 53 of the server is open. Above about 1452 bytes, responses are also split into IP fragments, which some networks drop. The maximum is `4096`.
+- Smaller: less room for data, but some resolvers accept only `512` bytes. Between `513` and about `660`, there is less room than with `512`, see below. The server warns about that. The smallest values are in the table of the [record types](#record-types).
 
 A resolver that accepts less gets the larger responses over TCP, which is slower. If TCP port 53 cannot be opened, use `-mtu 512` for clients behind such resolvers.
 
-Both client and server log their effective MTU at startup. Every response repeats the name of its query, and the server always leaves room for the longest possible name. So the responses to clients with shorter names stay about 150 bytes below `-mtu`: with the default settings, they have at most about 1080 bytes. Data that is sent for the third time or more often may take all of `-mtu`, see [Wire protocol differences](#wire-protocol-differences). Only with a `-mtu` of `512` or less do responses use all of it, except with `cname`, `ns`, `mx` and `srv`. Then clients with shorter names get larger packets: with the default `-max-qname-len` of 101, the MTU is 367 instead of 215. With a `-max-qname-len` above about 140, the packets get larger once the client has sent a larger request.
+Every response repeats the name of its query, and the server leaves room for the longest possible name. So with the default settings, responses have at most about 1080 bytes. With `txt`, data that is sent for the third time or more often can take all of `-mtu`, see [Wire protocol differences](#wire-protocol-differences). With a `-mtu` of `512` or less, the server uses the room that shorter names leave: with the default `-max-qname-len`, a packet then has 367 bytes instead of 215. This is not so for `cname`, `ns`, `mx` and `srv`.
 
 ## dnstt compatibility
 
@@ -534,11 +535,9 @@ By default, VayDNS uses a leaner wire protocol than dnstt (4-byte ClientID, no p
 
 Both sides must use the same mode, otherwise the client never connects; its log then says which settings to check.
 
-The `-clientid-size` flag sets the size of the ClientID without the dnstt padding format, see [Client IDs](#client-ids). It is ignored when `-dnstt-compat` is set.
-
 ### What `-dnstt-compat` changes
 
-On both client and server, `-dnstt-compat` switches to the original dnstt wire format (8-byte ClientID, padding prefixes) and overrides the following defaults to match dnstt's values:
+On both client and server, `-dnstt-compat` uses the original dnstt wire format (8-byte ClientID, padding prefixes) and these defaults of dnstt:
 
 | Setting | VayDNS default | With `-dnstt-compat` | Applies to |
 | ------- | -------------- | -------------------- | ---------- |
@@ -546,47 +545,42 @@ On both client and server, `-dnstt-compat` switches to the original dnstt wire f
 | `-idle-timeout` | `10s` | `2m` | client and server |
 | `-keepalive` | `2s` | `10s` | client and server |
 
-All three can be explicitly overridden even when `-dnstt-compat` is set — the flag only changes the defaults, it does not lock the values. For example, `-dnstt-compat -idle-timeout 30s` uses the dnstt wire format with a 30-second idle timeout.
+You can still set all three yourself. For example, `-dnstt-compat -idle-timeout 30s` uses the dnstt wire format with a 30-second idle timeout. But keep these defaults when the other side is dnstt: it sends a keepalive only every 10 seconds, so with a much shorter idle timeout, the client ends sessions that work.
 
-> **Note:** `-dnstt-compat` forces `-record-type` to `txt` (with a warning if another type was set). dnstt only supports TXT records, so other record types are incompatible.
->
-> The timeout defaults are critical for interop with original dnstt binaries. dnstt uses a 10-second keepalive interval (smux default) and a 2-minute idle timeout. Setting the client's `-idle-timeout` below 10s in compat mode will cause sessions to churn because dnstt servers only send keepalives every 10 seconds. When connecting to dnstt, keep the compat defaults unless you know what you're doing.
+The record type is always `txt`, because dnstt knows no other. `-clientid-size` has no effect.
 
 ### Record types
 
-VayDNS supports multiple DNS record types for downstream data encoding. Both client and server must use the same `-record-type`. The default is `txt`, which is compatible with original dnstt and older VayDNS versions.
+The server can put its data into different DNS records. Client and server must use the same `-record-type`. The default is `txt`. With `null` and `caa`, it has the most room for data, and it is the only one that dnstt and VayDNS before v0.2.4 know. Try another one if TXT records do not get through.
 
-| Type | Description | Capacity |
-| ---- | ----------- | -------- |
-| `txt` | TXT record (default). Highest capacity, compatible with dnstt. | Bounded by UDP payload (~1200 bytes) |
-| `null` | NULL record. Raw binary payload in a single RR. Some recursive resolvers may filter or refuse to relay NULL records. | Bounded by UDP payload |
-| `cname` | CNAME record. Data encoded as a DNS name under the tunnel domain. | Bounded by 255-byte DNS name limit |
-| `ns` | NS record. Same encoding as CNAME. | Same as CNAME |
-| `mx` | MX record. 2-byte preference header + name encoding. | Same as CNAME |
-| `srv` | SRV record. 6-byte header + name encoding. | Same as CNAME |
-| `a` | A records. Data split over up to 100 numbered answer RRs with 3 bytes each. | Bounded by UDP payload (173 bytes, up to 296 with a larger `-mtu`) |
-| `aaaa` | AAAA records. Data split over up to 100 numbered answer RRs with 15 bytes each. | Bounded by UDP payload |
-| `caa` | CAA record. Payload encoded in the value portion of a fixed `issue` property. | Bounded by UDP payload |
+| Type | How the data is stored | Bytes in a packet | Smallest `-mtu` |
+| ---- | ---------------------- | ----------------- | --------------- |
+| `txt` | in one TXT record | 932 | 377 |
+| `null` | in one NULL record, without any encoding. Some resolvers do not pass on NULL records. | 936 | 376 |
+| `caa` | in the value of one CAA record with the property `issue` | 929 | 383 |
+| `aaaa` | in up to 100 numbered AAAA records with 15 bytes each | 491, up to 1496 with a larger `-mtu` | 450 |
+| `a` | in up to 100 numbered A records with 3 bytes each | 173, up to 296 with a larger `-mtu` | 730 |
+| `cname`, `ns`, `mx`, `srv` | in a name below the tunnel domain | 145 with `t.example.com`, less with longer domains | about 400, or 554 if clients set a larger `-max-qname-len` |
 
-> **Compatibility:** Old VayDNS clients (pre-record-type) only send TXT queries. A new server with the default `-record-type txt` works with old clients. Using a non-TXT type requires updating both client and server. The types `a` and `aaaa` need v0.3.0 or later on both sides, because resolvers change the order of the records and older versions could not restore it.
+The bytes in a packet are those with the default `-mtu`; the server logs them as `effective MTU`. With `cname`, `ns`, `mx` and `srv`, a larger `-mtu` makes no difference, and the tunnel domain can have up to 118 characters.
+
+> **Compatibility:** The types `a` and `aaaa` need v0.3.0 or later on both sides, because resolvers change the order of the records and older versions could not restore it.
 
 ### Client IDs
 
-Each client draws a random ClientID when it connects. The default size is 4 bytes since v0.3.0 and was 2 before.
+Each client draws a random ClientID when it connects. It has 4 bytes since v0.3.0 and had 2 before. Normally, there is nothing to set: servers accept both sizes, and clients find out which one the server uses.
 
-**What to set:**
+| Client | Server | Do they work together? |
+| ------ | ------ | ---------------------- |
+| any version | v0.3.0 or later | yes |
+| v0.3.0 or later | before v0.3.0 | yes, but connecting takes a little longer |
+| before v0.3.0 | v0.3.0 or later with `-clientid-size 4` | only if the client sets `-clientid-size 4` too, which it can since v0.1.2 |
 
-- **Clients:** nothing. They find out by themselves whether the server uses 4 or 2 bytes.
-- **Servers:** nothing. They accept clients with 4 and with 2 bytes at the same time.
-- **Servers with many users:** `-clientid-size 4`, once most clients are updated. Clients before v0.3.0 can then connect only if they set `-clientid-size 4` too. The tunnel domain must have at most 51 characters then, because longer ones have no room for 4 bytes with the default settings of a client.
+#### Servers with many users
 
-If a client cannot connect because of the size, the log of the server says so.
+Set `-clientid-size 4` on the server once most clients are updated. Clients before v0.3.0 can then no longer connect, unless they set `-clientid-size 4` too.
 
-#### Server
-
-Without `-clientid-size`, a server accepts clients of both sizes at the same time, so clients can be updated later. With the flag, it accepts only that size. When a client uses another one, the log of the server says so. After an update of an older server, clients that are already running can keep 2 bytes until they are restarted, or until the server is set to 4.
-
-With 2 bytes, clients can get the same ID. Then the newer client works, and the older one loses its connections and has to reconnect (servers before v0.2.9 mix up the two). Clients with 4 bytes are not affected by those with 2. This is how likely it is at any moment that at least two clients share an ID:
+With 2 bytes, two clients can get the same ID. Then the newer one works, and the older one loses its connections and has to reconnect (servers before v0.2.9 mix up the two). Clients with 4 bytes are not affected by those with 2. This is how likely it is at any moment that at least two clients share an ID:
 
 | Clients at the same time | 2 bytes | 4 bytes |
 | ------------------------ | ------- | ------- |
@@ -596,28 +590,33 @@ With 2 bytes, clients can get the same ID. Then the newer client works, and the 
 
 Clients draw a new ID each time they connect, so over time it happens more often: with 36 clients that connect 10 times a day each, about once in five days, and with 100 clients more than once a day.
 
-That is why a server with many users should have `-clientid-size 4`. Newer clients find this by themselves. Those before v0.3.0 can no longer connect then, until they are updated or set `-clientid-size 4` too, which they support since v0.1.2. The log of the server gives this advice when it notices that two clients have the same ID, but it does not notice all of them. A single message is no reason to follow it, because everybody who can use the server can also cause one on purpose.
+The log of the server gives the same advice when it notices that two clients have the same ID. It does not notice all of them. A single message is no reason to follow it: everybody who can use the server can also cause one on purpose.
 
-#### Client
+#### New clients with an old server
 
-Without `-clientid-size`, the client finds out which of these two the server uses. It begins with 4 bytes. A server that uses 2 answers without data. When the client is sure of that, it also tries 2 bytes, and keeps the size that works. The log says so. After two connections in a row with 2 bytes, the next one begins with them, and looks for the other size only if the server does not understand this one any more.
+The client begins with 4 bytes. A server that uses 2 answers without data, and then the client also tries 2 bytes. So the first two connections take about two round trips and 0.1 seconds longer. After these, the client begins with 2 bytes. With a low `-rps`, it takes much longer until the first answer, for example 6 seconds instead of 2 with `-rps 5`. With `-rps 2`, the first requests can fail. To avoid that, set `-clientid-size 2` on the client.
 
-With a server that uses 4 bytes, connecting takes no longer, and at most a few more queries when the server is busy. With one that uses 2, the first two connections take about two round trips and 0.1 seconds longer, and about 10 more queries. With a low `-rps`, it takes much longer until the first answer, for example 4 seconds instead of 2 with `-rps 5`, and 16 instead of 6 with `-rps 2`. To avoid that, set `-clientid-size 2`.
+When the server is updated, clients that are already running can keep 2 bytes until they are restarted, or until the server is set to 4.
 
-If the tunnel domain is so long that a query has no room for 4 bytes, the client uses 2 from the start. With the default `-max-qname-len`, these are domains of 52 to 54 characters. They do not work with a server that accepts only 4.
+#### Long domains and other sizes
 
-If the server uses any other size, set `-clientid-size` to the same. The log of the client says so when the server understands neither 4 nor 2 bytes.
+With the default `-max-qname-len`, a tunnel domain of 52 to 54 characters has no room for 4 bytes. The client then uses 2 from the start, and cannot connect to a server with `-clientid-size 4`.
+
+If the server uses another size than 4 and 2, set the same on the client. When the sizes do not fit, the logs of both sides say so.
 
 ### Wire protocol differences
 
 | Aspect | VayDNS (default) | dnstt / `-dnstt-compat` |
 | ------ | ---------------- | ----------------------- |
-| ClientID | 4 bytes | 8 bytes |
+| ClientID | 4 bytes, or 2 as before v0.3.0 | 8 bytes |
 | Data packet | `[ClientID][DataLen:1][Data]`, or `[ClientID][0][DataLen:1][Data]` | `[ClientID][224+3][Padding:3][DataLen:1][Data]`, or 2 instead of 3 |
 | Poll packet | `[ClientID][Nonce:4]` | `[ClientID][224+8][Padding:8]` |
 | Max data/query | 255 bytes | 223 bytes |
 
-**Repeated data.** The same data always gives the same name, and some networks silently drop queries with certain words in the name. So since v0.3.0, the client puts an empty packet (`[0]`) before every second packet (with `-dnstt-compat`, one byte less of padding instead). It does so in turns, also when the same data is sent again. All letters behind the client ID are other ones then. Servers skip empty packets. When a query has room for at most 8 bytes of data, full packets have no room for that, and repeated data looks the same. When the server repeats data, it does the same with the record types `cname`, `ns`, `mx` and `srv` (`[0][0]`, because the length has 2 bytes there). With `txt`, it puts the borders between the strings of the record at other places, as many as possible.
+**Repeated data.** The same data always gives the same letters or bytes, and some networks silently drop DNS messages with certain words or bytes in them. So since v0.3.0, repeated data looks different:
+
+- **Queries:** The client puts an empty packet (`[0]`) before every second packet (with `-dnstt-compat`, one byte less of padding instead). It does so in turns, also when the same data is sent again. All letters behind the client ID are other ones then. Servers skip empty packets. It costs one byte in each query with data, so uploads take about 5 % longer, and about 10 % with `-max-qname-len 80`. When a query has room for at most 8 bytes of data, full packets have no room for that, and repeated data looks the same.
+- **Answers:** With the types `cname`, `ns`, `mx` and `srv`, the server puts an empty packet (`[0][0]`, because the length has 2 bytes there) before every second repetition. With `txt`, it puts the borders between the strings of the record at other places. For more borders, every second repetition can take all of `-mtu`. The other types always look the same.
 
 **Lost sessions.** Since v0.3.0, a server tells a client when it does not have its session, for example because the server was started again or has ended the session. This is the same in both modes:
 
@@ -630,22 +629,9 @@ If the server uses any other size, set `-clientid-size` to the same. The log of 
 
 The `client` package (`github.com/net2share/vaydns/client`) provides a reusable Go library for embedding VayDNS in other applications. `Tunnel.Dial` opens connections inside your program, `Tunnel.Serve` forwards those of a local port, and `Tunnel.Connect` tries whether a resolver works. See [docs/client-library.md](docs/client-library.md) for usage and examples.
 
-## E2E tests
+## Development
 
-End-to-end tests run the full tunnel stack in Docker containers. Requires Docker. Run them in the root of the repository.
-
-```sh
-# Run all tests
-bash e2e/run-test.sh
-
-# Or individually
-bash e2e/tunnel/run.sh           # basic tunnel (TXT, default)
-bash e2e/tunnel/run.sh cname     # tunnel with CNAME records
-bash e2e/socks-download/run.sh   # 10MB file download via SOCKS5
-bash e2e/recovery/run.sh         # server crash recovery
-bash e2e/transport-recovery/run.sh  # resolver restart
-bash e2e/compatibility/run.sh    # last release and dnstt, several resolvers
-```
+[CONTRIBUTING.md](CONTRIBUTING.md) says how to run the tests.
 
 ## License
 
