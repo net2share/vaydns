@@ -116,6 +116,11 @@ when operating with a recursive intermediate resolver,
 unless you have made some other provision for forwarding
 port 53 to
 .Ar PORT .
+On a server with several IP addresses, name the one that the DNS record points to.
+With only
+.Cm :53 ,
+the answers can come from the main address of the server,
+and resolvers ignore them.
 .
 .It Fl tcp Ar ADDR : Ns Ar PORT | Cm none
 Listen for DNS over TCP at the given address, or not at all with

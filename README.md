@@ -266,6 +266,8 @@ If your program speaks our message format itself: the description of the new one
 | `-log-level LEVEL`   | Log level: debug, info, warning, error                            | `info`     |
 | `-v`                 | Print the version and exit                                        | —          |
 
+**A server with several IP addresses:** if the DNS record of the tunnel points to an address that is not the main one of the server, name it, for example `-udp 203.0.113.7:53`. With only `:53`, the answers can come from the main address, and resolvers ignore them. Then no client connects, although queries arrive.
+
 A session has at most 2048 connections at a time. One that the client has closed counts until the program behind the server has closed it too, at most about a minute. More are closed at once, the others go on, and the log says so.
 
 ### Client flags
