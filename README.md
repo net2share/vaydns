@@ -10,7 +10,7 @@ Userspace DNS tunnel with support for DoH, DoT, and plaintext DNS over UDP or TC
 - **Reliable delivery** — KCP/smux session protocol with automatic retransmission
 - **End-to-end encryption** — Noise protocol with server authentication by public key
 - **TLS fingerprint camouflage** — the client's TLS connections look like those of a browser, or random (uTLS)
-- **Censorship resistance** — forged answers are ignored, each UDP query has a new source port, and data that a filter drops is sent again in another form
+- **Censorship resistance** — forged answers are ignored, the source ports of UDP queries change all the time, and data that a filter drops is sent again in another form
 - **Auto-recovery** — the client keeps connections in short outages, and [reconnects by itself](#what-the-client-does-by-itself)
 
 ## Architecture
@@ -338,25 +338,42 @@ These flags only apply when using `-udp`.
 | Flag                 | Description                                                                                                                                                | Default |
 | -------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------- | ------- |
 | `-udp-workers N`     | Concurrent UDP worker goroutines                                                                                                                           | `100`   |
-| `-udp-queries-per-socket N` | Queries that a worker sends from one socket before it opens a new one (-1 = keep the socket). See below. | `1`     |
+| `-udp-queries-per-socket N` | Queries that a worker sends from one socket before it opens a new one (-1 = keep the socket). See below. | `5`     |
 | `-udp-timeout D`     | How long a worker waits for an answer before it goes on with the next query. Forged answers (errors, and those without data of the tunnel server) do not count. After one with NXDOMAIN or without an error, the worker goes on at once, but only as often as there are real answers. An answer that arrives within 5 s of the query can still be used. | `500ms` |
 | `-udp-shared-socket` | Use a single socket for all queries until the client reconnects. See below. | `false` |
-| `-udp-accept-errors` | Take the first answer, also an error or an empty one. This turns the filter for forged answers off, and the real ones that come after them are mostly lost. Only for debugging. No effect with `-udp-shared-socket`. | `false` |
+| `-udp-accept-errors` | Take the first answer, also an error or an empty one. This turns the filter for forged answers off, and real ones that come after them can be lost. Only for debugging. No effect with `-udp-shared-socket`. | `false` |
 
 The client can use its sockets, and so its source ports, in four ways:
 
 | Sockets | Flags | For |
 | ------- | ----- | --- |
-| A new one for each query | none (default) | the source port changes all the time |
-| A new one after 10 queries | `-udp-queries-per-socket 10` | home routers and old devices with a small connection table |
+| A new one after 5 queries or 1.5 s | none (default) | most networks, also behind home routers |
+| A new one for each query | `-udp-queries-per-socket 1` | the source port changes with every query |
 | One for each worker | `-udp-queries-per-socket -1` | only a resolver on this computer, for example a pool of resolvers on `127.0.0.1` |
 | A single one for everything | `-udp-shared-socket` | one source port for the whole client |
 
-With a new socket for each query, every query is an entry in the connection table of a router. If that is too much, use `10`, but not much more: on some networks, a UDP flow to a resolver goes silent after about 15 queries, while a new source port is answered at once. Use `-1` only for a resolver on this computer: a worker then does not pause after a query without answer, so when a public resolver stops answering, the client goes on with about 200 queries per second.
+A router, and a computer with a firewall such as ufw, remembers connections in a table, so that it knows where an answer belongs. For UDP, each source port is an entry. When the table is full, queries are lost. With the default, a worker sends up to 5 queries from a port, for at most 1.5 seconds, because Linux remembers a port that is used longer for 2 minutes instead of 30 seconds. A busy tunnel then needs far fewer entries than with a port for each query (`1`, which makes forged answers a little harder). With little traffic it makes no difference. The time limit applies to numbers up to `10`.
+
+If the table of this computer is full, the client may log `operation not permitted`. A firewall rule gives the same message; a full table also shows as `nf_conntrack: table full` in the kernel log. On a Linux machine of your own, look at the size of the table first:
+
+```sh
+cat /proc/sys/net/netfilter/nf_conntrack_max
+```
+
+If there is no such file, this computer has no such table at the moment. Only if the number is below 65536, make it larger, also for after a restart (about 17 MB if it is full):
+
+```sh
+echo nf_conntrack | sudo tee /etc/modules-load.d/conntrack.conf
+echo 'net.netfilter.nf_conntrack_max = 65536' | sudo tee /etc/sysctl.d/99-conntrack.conf
+sudo modprobe nf_conntrack
+sudo sysctl --system
+```
+
+Most home routers cannot be changed like that. There, a larger number of queries per port can help, but not above `10`: on some networks, a UDP flow to a resolver goes silent after 11 to 31 queries, while a new source port is answered at once. Use `-1` only for a resolver on this computer: a worker then does not pause after a query without answer, so when a public resolver stops answering, the client goes on with about 200 queries per second.
 
 With a resolver of Google (`8.8.8.8`), `-udp-workers 200` is about 70 % faster than the default. Others limit the number of queries and gain nothing: Quad9 stopped answering for a while.
 
-The fewer source ports the client uses, the easier it is to forge answers to it, and the easier its traffic is to recognise and to block. With a number above 1, a worker takes a new socket early if 6 queries in a row get no answer, because the port may be blocked. With a number above 1 or `-1`, it takes a new one after a socket error.
+The fewer source ports the client uses, the easier it is to forge answers to it, and the easier its traffic is to recognise and to block. With a number above 10, a worker takes a new socket early if 6 queries in a row get no answer, because the port may be blocked. It also takes a new one after a socket error.
 
 #### Queue and KCP tuning
 

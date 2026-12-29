@@ -18,6 +18,15 @@ const (
 	// leaves its socket, because the port may be blocked. It is high enough
 	// that a resolver that loses half of the queries seldom causes it.
 	silentQueries = 6
+	// keptTime is for how long a worker sends from a socket, if it may send at most
+	// timedQueries from it. After 2 seconds, Linux takes a flow for a connection and remembers
+	// it for 2 minutes instead of 30 seconds, so with few queries, a port that is used longer
+	// saves nothing. An idle tunnel also has few sockets open then, and none that belongs to
+	// an old network.
+	keptTime = 1500 * time.Millisecond
+	// timedQueries is up to how many queries from a socket keptTime applies. With many more,
+	// such as 50, fewer ports save more than the shorter memory of the router.
+	timedQueries = 10
 	// keptQueries is for how many unanswered queries a socket remembers.
 	keptQueries = 16
 )
@@ -27,7 +36,9 @@ const (
 // nothing to send.
 type keptSocket struct {
 	conn   net.PacketConn
-	sent   int           // queries, only used by the worker
+	sent   int // queries; this and the next two are only used by the worker
+	opened time.Time
+	last   time.Time     // the last query
 	silent atomic.Int32  // queries since the last answer
 	failed chan struct{} // closed after err is set
 	err    error
@@ -39,6 +50,7 @@ type keptSocket struct {
 
 type keptQuery struct {
 	id       uint16
+	until    time.Time // for how long the worker waits
 	answered *atomic.Bool
 	forged   bool       // whether done has got errForged
 	done     chan error // gets nil when the answer arrives, and maybe errForged before
@@ -46,9 +58,9 @@ type keptQuery struct {
 
 // sendKept sends a query from the socket of the worker, which it opens if there
 // is none, and waits for the answer with the ID of the query. It leaves the
-// socket after perSocket queries, or if nothing answers on it, unless perSocket
-// is keepSocket. Returns an error if the query could not be sent or the socket failed,
-// and errForged.
+// socket after perSocket queries, if nothing answers on it, or after keptTime
+// if timed says so, unless perSocket is keepSocket. Returns an error if the
+// query could not be sent or the socket failed, and errForged.
 func (c *UDPPacketConn) sendKept(kept **keptSocket, p []byte, answered *atomic.Bool) error {
 	s := *kept
 	*kept = nil
@@ -70,11 +82,11 @@ func (c *UDPPacketConn) sendKept(kept **keptSocket, p []byte, answered *atomic.B
 			return err
 		}
 		c.sockets.Add(1)
-		s = &keptSocket{conn: conn, failed: make(chan struct{})}
+		s = &keptSocket{conn: conn, opened: time.Now(), failed: make(chan struct{})}
 		go c.recvKept(s)
 	}
 
-	query := keptQuery{answered: answered, done: make(chan error, 2)}
+	query := keptQuery{until: time.Now().Add(c.responseTimeout), answered: answered, done: make(chan error, 2)}
 	if len(p) >= 2 {
 		query.id = uint16(p[0])<<8 | uint16(p[1])
 	}
@@ -87,7 +99,7 @@ func (c *UDPPacketConn) sendKept(kept **keptSocket, p []byte, answered *atomic.B
 	s.sent++
 	s.silent.Add(1)
 
-	sent := time.Now()
+	s.last = time.Now()
 	if _, err := s.conn.WriteTo(p, c.remoteAddr); err != nil {
 		c.closeKept(s)
 		c.warn(err)
@@ -107,8 +119,9 @@ func (c *UDPPacketConn) sendKept(kept **keptSocket, p []byte, answered *atomic.B
 		c.warn(s.err)
 		return s.err
 	}
-	if c.perSocket != keepSocket && (s.sent >= c.perSocket || s.silent.Load() >= silentQueries) {
-		c.leave(s, sent.Add(lateAnswerTime))
+	if c.perSocket != keepSocket && (s.sent >= c.perSocket || s.silent.Load() >= silentQueries ||
+		c.timed() && time.Since(s.opened) >= c.keptTime) {
+		c.leave(s, s.last.Add(lateAnswerTime))
 		return forged
 	}
 	c.closing.Lock()
@@ -116,6 +129,11 @@ func (c *UDPPacketConn) sendKept(kept **keptSocket, p []byte, answered *atomic.B
 	c.closing.Unlock()
 	*kept = s
 	return forged
+}
+
+// timed returns whether a socket is left after keptTime.
+func (c *UDPPacketConn) timed() bool {
+	return c.perSocket != keepSocket && c.perSocket <= timedQueries
 }
 
 // takeKept takes the socket of a worker for its next query. It returns false if
@@ -197,7 +215,7 @@ func (c *UDPPacketConn) recvKept(s *keptSocket) {
 				query.answered.Store(true)
 				query.done <- nil
 				s.waiting = slices.Delete(s.waiting, i, i+1)
-			} else if !query.forged && c.mayGoOn() {
+			} else if !query.forged && time.Now().Before(query.until) && c.mayGoOn() {
 				query.forged = true
 				query.done <- errForged
 			}

@@ -366,7 +366,7 @@ func ExampleTunnel_settings() {
 	r.DialContext = dialFunction          // opens every connection to the resolver, instead of DialerControl
 	r.UDPWorkers = 200                    // concurrent UDP workers, see "Speed and traffic"
 	r.UDPSharedSocket = true              // single socket mode
-	r.UDPQueriesPerSocket = 10            // queries from one socket and source port (0 = 1, -1 = keep the socket)
+	r.UDPQueriesPerSocket = 10            // queries from one socket and source port (0 = 5, -1 = keep the socket)
 	r.UDPTimeout = 500 * time.Millisecond // per-query timeout
 	r.UDPAcceptErrors = true              // accept the first response, also an error or an empty one (disables forged filtering)
 

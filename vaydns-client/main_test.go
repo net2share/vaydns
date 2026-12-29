@@ -480,9 +480,9 @@ func TestAnotherFingerprint(t *testing.T) {
 	t.Error("the client has not tried another one")
 }
 
-// By default every query has a source port of its own.
+// By default a source port is used for 5 queries.
 func TestQueriesPerSocket(t *testing.T) {
-	for args, ports := range map[string]int{"": 3, "-udp-queries-per-socket 100": 1, "-udp-queries-per-socket -1": 1} {
+	for args, ports := range map[string]int{"": 2, "-udp-queries-per-socket 1": 6, "-udp-queries-per-socket 100": 1, "-udp-queries-per-socket -1": 1} {
 		t.Run(args, func(t *testing.T) {
 			resolver, err := net.ListenPacket("udp", "127.0.0.1:0")
 			if err != nil {
@@ -492,17 +492,35 @@ func TestQueriesPerSocket(t *testing.T) {
 			startClient(t, resolver.LocalAddr().String(), append([]string{"-udp-workers", "1"}, strings.Fields(args)...)...)
 			resolver.SetReadDeadline(time.Now().Add(20 * time.Second))
 			seen := map[string]bool{}
-			for range 3 {
+			for range 6 {
 				var buf [4096]byte
-				_, addr, err := resolver.ReadFrom(buf[:])
+				n, addr, err := resolver.ReadFrom(buf[:])
 				if err != nil {
 					t.Fatal(err)
 				}
 				seen[addr.String()] = true
+				resolver.WriteTo(answerWithData(t, buf[:n]), addr)
 			}
 			if len(seen) != ports {
-				t.Errorf("three queries came from %d ports, expected %d", len(seen), ports)
+				t.Errorf("six queries came from %d ports, expected %d", len(seen), ports)
 			}
 		})
 	}
+}
+
+// answerWithData answers query with a packet, so that the client sends the next query at
+// once. The number of its ports then does not depend on how long the queries take.
+func answerWithData(t *testing.T, query []byte) []byte {
+	message, err := dns.MessageFromWireFormat(query)
+	if err != nil {
+		t.Fatal(err)
+	}
+	question := message.Question[0]
+	answer, err := (&dns.Message{ID: message.ID, Flags: 0x8180, Question: message.Question, Answer: []dns.RR{
+		{Name: question.Name, Type: question.Type, Class: question.Class, Data: dns.EncodeRDataTXT([]byte{0, 1, 'x'})},
+	}}).WireFormat()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return answer
 }

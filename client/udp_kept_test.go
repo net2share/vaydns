@@ -42,6 +42,7 @@ func newKeptResolver(t *testing.T, perSocket int, timeout time.Duration, ignoreE
 	}
 	t.Cleanup(func() { c.Close() })
 	c.perSocket = perSocket // before the first query
+	c.keptTime = time.Hour  // the tests count queries, however slow the computer is
 	r.testResolver = &testResolver{conn, t, c}
 	return r
 }

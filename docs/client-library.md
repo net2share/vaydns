@@ -364,7 +364,7 @@ r.DialerControl = socketControl       // called for every socket to the resolver
 r.DialContext = dialFunction          // opens every connection to the resolver, instead of DialerControl
 r.UDPWorkers = 200                    // concurrent UDP workers, see "Speed and traffic"
 r.UDPSharedSocket = true              // single socket mode
-r.UDPQueriesPerSocket = 10            // queries from one socket and source port (0 = 1, -1 = keep the socket)
+r.UDPQueriesPerSocket = 10            // queries from one socket and source port (0 = 5, -1 = keep the socket)
 r.UDPTimeout = 500 * time.Millisecond // per-query timeout
 r.UDPAcceptErrors = true              // accept the first response, also an error or an empty one (disables forged filtering)
 
@@ -403,7 +403,7 @@ The record types `a` and `aaaa` need v0.3.0 or later on both sides. For the size
 
 For `DialerControl` and `DialContext`, and for `client.Resolver{Open: ...}`, which replaces all of these options of a `Resolver`, see [VPN apps and other cores](#vpn-apps-and-other-cores).
 
-By default each UDP query is sent from a new socket. With `UDPQueriesPerSocket = 10`, a worker keeps its socket for ten queries: fewer connections for home routers and old devices to remember (keep it small: on some networks a flow to a resolver goes silent after about 15 queries). With `-1` each worker keeps its socket until the socket fails, for a resolver on the same computer such as a pool on `127.0.0.1`. Use it only there: a worker then does not pause after a query without answer, so when a public resolver stops answering, the client goes on with about 200 queries per second (100 workers, 500 ms). `UDPSharedSocket` is something else: a single socket for everything. Fewer source ports make forged answers easier and the traffic easier to recognise and to block.
+By default, a worker sends at most 5 UDP queries from one socket, for at most 1.5 seconds, and then opens a new one, so that home routers and firewalls have fewer connections to remember when the tunnel is busy. Do not set `UDPQueriesPerSocket` above 10: on some networks a flow to a resolver goes silent after 11 to 31 queries. With `UDPQueriesPerSocket = 1` each query has a new socket. With `-1` each worker keeps its socket until the socket fails, for a resolver on the same computer such as a pool on `127.0.0.1`. Use it only there: a worker then does not pause after a query without answer, so when a public resolver stops answering, the client goes on with about 200 queries per second (100 workers, 500 ms). `UDPSharedSocket` is something else: a single socket for everything. Fewer source ports make forged answers easier and the traffic easier to recognise and to block.
 
 For TCP and DoT, the client uses more than one connection only if the resolver or the network allows too little on it, see [the README](../README.md#transport-pick-one). For DoH over HTTP/2, it opens up to 4 connections when it is busy, because some resolvers limit the rate of each. Each one has an HTTP transport of its own, and a new one after a reconnect or when it gets no answer any more. With `Fingerprints = "none"`, that is a copy of `http.DefaultTransport`, if this is an `*http.Transport`. Protocols that were added with `RegisterProtocol` and settings that were made through `http2.ConfigureTransports` are not copied; use the `HTTP2` field of `http.Transport` for the latter. With `DialContext` or `DialerControl`, the functions of `http.DefaultTransport` that open connections are not used. Set `RoundTripper` to use a single transport of your own.
 
@@ -479,7 +479,7 @@ resolver := client.Resolver{
 
 It is called for every socket for UDP, TCP, DoT and DoH, after it is created and before it is connected, also for each address of a resolver that has several, and for the connection to a proxy from the environment, which only DoH with `Fingerprints = "none"` uses. If it returns an error, the socket is not used, and the client tries again later. Calls can overlap, so it has to be safe for parallel use. For TCP, DoT and DoH, `address` is that of the resolver. For UDP it is the local one, `:0`, because these sockets are not connected.
 
-By default, it is called for every UDP query, because each has a new socket. With `UDPQueriesPerSocket`, there are fewer. With `UDPSharedSocket`, it is called when the client connects or reconnects, and when sending fails, for example after a change of the network, up to once a second.
+For UDP, it is called for every new socket, by default after 5 queries of a worker or 1.5 seconds. With `UDPSharedSocket`, it is called when the client connects or reconnects, and when sending fails, for example after a change of the network, up to once a second.
 
 **Host names:** the system looks up a name such as `dns.google`, with sockets of its own. `DialerControl` is not called for them, so in a VPN app the lookup goes into the tunnel, which does not work yet. Use an IP address, such as `https://8.8.8.8/dns-query`, or `DialContext`.
 

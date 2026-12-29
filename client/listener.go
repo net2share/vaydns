@@ -154,8 +154,8 @@ func (l *link) transport() *transport {
 }
 
 // reservedFiles returns how many more files must be left for the connection to
-// the resolver when there are the given number of local connections. By default,
-// each query has a socket of its own, so every UDP worker needs a file. If there
+// the resolver when there are the given number of local connections. Over UDP,
+// every busy worker needs a file for its socket. If there
 // are too few for that, the workers get as many as the local connections.
 func (tr *transport) reservedFiles(locals int) int {
 	const least = 16
