@@ -841,8 +841,8 @@ func TestDoHCloseDeadConnection(t *testing.T) {
 		p := newProxy(t, srv, 100)
 		tunnel := dohTunnel(t, "https://"+p.Addr().String(), fingerprint)
 		conn := connect(t, tunnel)
-		conn.conns[0].client.Timeout = 500 * time.Millisecond
 		exchange(t, conn, 1)
+		conn.conns[0].client.Timeout = 2 * time.Second // not before, because the handshake may take long
 		p.frozen.Store(1)
 		for range 5 {
 			conn.WriteTo([]byte("lost"), turbotunnel.DummyAddr{})
