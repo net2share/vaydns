@@ -197,7 +197,7 @@ A `ConnectError` counts what came back:
 | `SERVFAIL` | The resolver gets no answer from the tunnel server: it is down, or a network in between blocks it, or the domain is wrong. |
 | `NXDOMAIN` | The domain or the record type is wrong. A censor can also forge such answers. |
 | `REFUSED` | The resolver does not work for you, or not for this domain. |
-| `Other` | The answers do not come from the tunnel server: they are forged, or the resolver does not support the record type. |
+| `Other` | The answers do not come from the tunnel server: they are forged, or the resolver does not support the record type. With `a` and `aaaa`, the server can also be older than v0.3.0. |
 | `HTTPErrors` | The DoH resolver answers, but not with a DNS message: 403 or 429 if it refuses you or so many requests, 502 or 504 if it gets no answer from the server. With 404 or a web page, there is no resolver at this address, or the network wants its users to log in first. `ResolverErr` has the last one. |
 | `Answers`, not `Acknowledged` | The server answers, but does not understand the client: the dnstt mode is different, or the client ID size (with `ClientIDSize` 0, the client understands servers with 4 and with 2 bytes, but only with 2 if the domain is too long for 4). Or many packets are lost, or the resolver drops long names (see `MaxQnameLen`). |
 | `Acknowledged` | The server has received the handshake, but its answer has not arrived: the public key is wrong, or many packets are lost, or the resolver drops long names (see `MaxQnameLen`). |

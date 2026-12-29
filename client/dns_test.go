@@ -2,14 +2,17 @@ package client
 
 import (
 	"bytes"
+	"encoding/binary"
 	"io"
 	"net"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/net2share/vaydns/dns"
 	"github.com/net2share/vaydns/turbotunnel"
+	"github.com/xtaci/kcp-go/v5"
 )
 
 func allPackets(buf []byte) ([][]byte, error) {
@@ -192,4 +195,38 @@ func TestLabelConstraints(t *testing.T) {
 			t.Errorf("%+v: packet is not complete in %v (%v)", tc, name, err)
 		}
 	}
+}
+
+// Over TCP, DoT and DoH, an answer can be larger than 4096 bytes. All of its packets arrive.
+func TestLargeAnswer(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		resolver, tr := openRecorded(TunnelServer{})
+		conn := tr.dnsPacketConn
+		defer close(resolver.answers)
+		defer conn.Close()
+		conn.WriteTo(kcpSegment(kcp.IKCP_CMD_PUSH, 0, 0, 0, "data"), tr.remoteAddr)
+		synctest.Wait()
+		const size, packets = 1400, 5
+		var payload []byte
+		for i := range packets {
+			payload = append(binary.BigEndian.AppendUint16(payload, size), bytes.Repeat([]byte{byte(i)}, size)...)
+		}
+		question := resolver.queries[0].Question
+		answer, err := (&dns.Message{Flags: 0x8180, Question: question, Answer: []dns.RR{
+			{Name: question[0].Name, Type: dns.RRTypeTXT, Class: dns.ClassIN, Data: dns.EncodeRDataTXT(payload)},
+		}}).WireFormat()
+		if err != nil {
+			t.Fatal(err)
+		}
+		resolver.answers <- answer
+		synctest.Wait()
+		time.AfterFunc(time.Second, func() { conn.Close() }) // ends ReadFrom if there is nothing
+		buf := make([]byte, 2*size)
+		for i := range packets {
+			n, _, err := conn.ReadFrom(buf)
+			if err != nil || !bytes.Equal(buf[:n], bytes.Repeat([]byte{byte(i)}, size)) {
+				t.Fatalf("packet %d of an answer of %d bytes: %d bytes, %v", i, len(answer), n, err)
+			}
+		}
+	})
 }
