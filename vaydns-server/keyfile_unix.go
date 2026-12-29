@@ -29,3 +29,8 @@ var keepOwner = func(f *os.File, info os.FileInfo) error {
 
 // replaceFile is a variable for tests.
 var replaceFile = os.Rename
+
+// othersCanRead reports whether others than the owner can read the file of info.
+func othersCanRead(info os.FileInfo) bool {
+	return info.Mode().Perm()&0044 != 0
+}

@@ -16,6 +16,11 @@ var keepOwner = func(*os.File, os.FileInfo) error {
 // removeOld removes the file that a new one has replaced.
 var removeOld = os.Remove
 
+// othersCanRead is false: the mode says nothing about who can read a file here.
+func othersCanRead(os.FileInfo) bool {
+	return false
+}
+
 // Windows has no such flag.
 const noFollow = 0
 

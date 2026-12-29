@@ -27,6 +27,16 @@ const (
 	maxPendingSessions  = 256
 	maxAcceptedSessions = 512
 
+	// maxStreams is how many streams a session can have open. No one should meet it
+	// in normal use: it limits how much of the memory and of the connections to the
+	// upstream, which all share, a program with a mistake can take. An idle stream
+	// takes about 65 kB, and one whose data nobody takes about 250 kB, so one session
+	// at the limit can take about 120 MB idle and 500 MB at worst. More streams are
+	// refused, and those that are there stay.
+	maxStreams = 2048
+	// maxClosing is how many refused streams of a session are being closed at once.
+	maxClosing = 256
+
 	// maxRepeats and repeatTime bound the packets that a handover repeats.
 	maxRepeats = 4
 	repeatTime = defaultHandshakeTimeout
@@ -289,6 +299,7 @@ type sessionTable struct {
 
 	handshakeWarning limitedWarning // for sessions without a Noise handshake
 	sameIDWarning    limitedWarning // for clients with the same short ClientID
+	streamsWarning   limitedWarning // for streams above maxStreams
 
 	// mtu returns the size of KCP packets that fit into the responses to all queries
 	// of a client so far. If it is nil, sessions keep the size that they start with.
@@ -296,6 +307,7 @@ type sessionTable struct {
 
 	// The constants of the same names, which tests shorten.
 	sessionEndTimeout, finishedTimeout time.Duration
+	maxStreams                         int
 }
 
 // readTimer ends a session whose data does not arrive, or whose client is gone
@@ -348,6 +360,7 @@ func newSessionTable(idleTimeout time.Duration) *sessionTable {
 
 		sessionEndTimeout: sessionEndTimeout,
 		finishedTimeout:   finishedTimeout,
+		maxStreams:        maxStreams,
 	}
 }
 

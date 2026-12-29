@@ -2,11 +2,13 @@ package main
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"syscall"
@@ -324,5 +326,65 @@ func TestMismatchWithNewFile(t *testing.T) {
 	err = mismatch(errors.New("no"), &keyFile{name: "server.key", changed: true}, &keyFile{name: "server.pub"})
 	if got := err.Error(); !strings.Contains(got, "server.key and server.pub no longer match: only server.key has its new key") {
 		t.Errorf("got %q", got)
+	}
+}
+
+// A key file that others can read stays so, and -gen-key says it.
+func TestGenerateKeypairReadableHint(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("the mode says nothing about who can read a file")
+	}
+	dir := t.TempDir()
+	for _, test := range []struct {
+		name  string
+		mode  os.FileMode // of the file that is there, or 0
+		force bool
+		hint  bool
+	}{
+		{"new", 0, false, false},
+		{"empty, for all", 0644, false, true},
+		{"empty, for the group", 0640, false, true},
+		{"empty, for the owner", 0600, false, false},
+		{"replaced, for all", 0644, true, true},
+		{"replaced, for the owner", 0400, true, false},
+	} {
+		privkey := filepath.Join(dir, test.name+".key")
+		pubkey := filepath.Join(dir, test.name+".pub")
+		if test.mode != 0 {
+			content := ""
+			if test.force {
+				content = "old key\n"
+			}
+			writeTestFile(t, privkey, content)
+			if err := os.Chmod(privkey, test.mode); err != nil {
+				t.Fatal(err)
+			}
+		}
+		stderr := os.Stderr
+		f, err := os.Create(filepath.Join(dir, test.name+".stderr"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		os.Stderr = f
+		err = generateKeypair(privkey, pubkey, test.force)
+		os.Stderr = stderr
+		f.Close()
+		if err != nil {
+			t.Fatal(err)
+		}
+		said, err := os.ReadFile(f.Name())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if hint := strings.Contains(string(said), "chmod go-r"); hint != test.hint {
+			t.Errorf("%s: said %q", test.name, said)
+		}
+		info, err := os.Stat(privkey)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if want := cmp.Or(test.mode, 0400); info.Mode().Perm() != want {
+			t.Errorf("%s: mode %04o, expected %04o", test.name, info.Mode().Perm(), want)
+		}
 	}
 }
