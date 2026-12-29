@@ -122,8 +122,9 @@ are the UDP address of the DNS resolver.
 is normally 53.
 .
 .Pp
-By default, each DNS query is sent from a fresh UDP socket with a
-randomized source port, making the tunnel harder to fingerprint.
+By default, DNS queries are sent from many UDP sockets with
+randomized source ports, which change every few queries,
+making the tunnel harder to fingerprint.
 Use
 .Fl udp-shared-socket
 to revert to a single shared socket.
@@ -297,11 +298,28 @@ Default:
 Number of queries that a UDP worker sends from one socket,
 and so from one source port,
 before it opens a new one.
-A small number such as
-.Cm 10
-helps home routers and old devices with a small connection table.
-Keep it that small:
-on some networks a UDP flow to a resolver goes silent after about 15 queries,
+With a number up to
+.Cm 10 ,
+a worker also opens a new one after 1.5 seconds,
+because Linux remembers a UDP flow that is used for 2 seconds
+for 2 minutes instead of 30 seconds.
+Each port is an entry in the connection table of a router,
+and of this computer if it has a firewall.
+When a table is full, queries are lost;
+if it is that of this computer, the log may say
+.Dq operation not permitted
+.Pq a firewall rule gives the same message ,
+and that of the kernel
+.Dq nf_conntrack: table full .
+The README says how to get a larger table on Linux.
+With
+.Cm 1
+each query has a port of its own,
+which makes forged answers a little harder.
+For a home router with a small table, a larger number than the default can help,
+but not above
+.Cm 10 :
+on some networks a UDP flow to a resolver goes silent after 11 to 31 queries,
 while a new source port is answered at once.
 .Cm -1
 keeps one socket per worker,
@@ -316,7 +334,7 @@ For a single socket for everything, see
 The fewer source ports are used,
 the easier it is to forge answers to the client,
 and the easier its traffic is to recognise and to block.
-With a number above 1, a worker takes a new socket early
+With a number above 10, a worker takes a new socket early
 if 6 queries in a row get no answer.
 It also takes a new one after a socket error,
 with
@@ -327,8 +345,7 @@ Only applies when using
 without
 .Fl udp-shared-socket .
 Default:
-.Cm 1 ,
-a new socket for each query.
+.Cm 5 .
 .
 .It Fl udp-timeout Ar DURATION
 Per-query UDP response timeout.
@@ -344,7 +361,7 @@ Default:
 .Cm 500ms .
 .
 .It Fl udp-shared-socket
-Use a single shared UDP socket instead of per-query sockets.
+Use a single shared UDP socket instead of many.
 Disables the randomized source port behavior.
 When set,
 .Fl udp-workers ,

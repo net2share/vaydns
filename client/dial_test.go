@@ -149,13 +149,22 @@ func (c *plainConn) Close() error {
 	return c.conn.Close()
 }
 
+// keepByNumberOnly is for tests that count sockets: on a slow computer, a socket could
+// be left because of the time. It must be called before the first WriteTo.
+func keepByNumberOnly(conn net.PacketConn) {
+	if c, ok := conn.(*UDPPacketConn); ok {
+		c.keptTime = time.Hour
+	}
+}
+
 // udpWays are the ways to use sockets for UDP queries.
 var udpWays = []struct {
 	name    string
 	set     func(r *Resolver)
 	sockets int32 // for three queries one after another
 }{
-	{"one query", func(r *Resolver) {}, 3},
+	{"default", func(r *Resolver) {}, 1},
+	{"one query", func(r *Resolver) { r.UDPQueriesPerSocket = 1 }, 3},
 	{"two queries", func(r *Resolver) { r.UDPQueriesPerSocket = 2 }, 2},
 	{"all queries of a worker", func(r *Resolver) { r.UDPQueriesPerSocket = -1 }, 1},
 	{"shared", func(r *Resolver) { r.UDPSharedSocket = true }, 1},
@@ -187,6 +196,7 @@ func TestDialContextUDP(t *testing.T) {
 				return newPlainConn(conn, &open), nil
 			}
 			conn := mustConnect(t, r)
+			keepByNumberOnly(conn)
 			var first []byte // the answer to the first query, which is late
 			var firstAddr net.Addr
 			for id := uint16(1); id <= 3; id++ {
@@ -509,6 +519,7 @@ func TestDialerControl(t *testing.T) {
 			r := Resolver{ResolverType: ResolverTypeUDP, ResolverAddr: resolver.LocalAddr().String(), UDPWorkers: 1, DialerControl: c.control}
 			way.set(&r)
 			conn := mustConnect(t, r)
+			keepByNumberOnly(conn)
 			for id := range uint16(3) {
 				mustWriteTo(t, conn, testQuery(t, id, dns.RRTypeTXT))
 				readID(t, conn)

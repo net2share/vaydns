@@ -57,6 +57,7 @@ const (
 	DefaultSessionCheckInterval = 500 * time.Millisecond
 	DefaultUDPResponseTimeout   = 500 * time.Millisecond
 	DefaultUDPWorkers           = 100
+	DefaultUDPQueriesPerSocket  = 5
 	DefaultMaxStreams           = 0 // unlimited
 	DefaultHandshakeTimeout     = 15 * time.Second
 )
@@ -149,10 +150,11 @@ type Resolver struct {
 	UDPAcceptErrors bool          // accept the first response, also an error or an empty one (default: filter)
 
 	// UDPQueriesPerSocket is how many queries a worker sends from one socket,
-	// and so from one source port, before it opens a new one (0 = 1). With -1
-	// a worker keeps its socket until the socket fails, and does not pause after
-	// a query without answer: only for a resolver on the same computer. It has
-	// no effect with UDPSharedSocket.
+	// and so from one source port, before it opens a new one (0 =
+	// DefaultUDPQueriesPerSocket). With a number up to 10, it also opens a new
+	// one after 1.5 seconds. With -1 a worker keeps its socket until the socket
+	// fails, and does not pause after a query without answer: only for a
+	// resolver on the same computer. It has no effect with UDPSharedSocket.
 	UDPQueriesPerSocket int
 }
 

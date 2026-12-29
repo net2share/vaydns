@@ -540,7 +540,10 @@ func TestSettingsWarnings(t *testing.T) {
 		{map[string]any{"KCPWindowSize": 513, "QueueOverflowMode": "block"}, nil}, // the packets wait
 		{map[string]any{"KCPWindowSize": 513}, []string{"KCPWindowSize (513) is more than PacketQueueSize (512)"}},
 		{map[string]any{"ReconnectMinDelay": 3 * time.Second, "ReconnectMaxDelay": time.Second}, nil}, // no effect on the steps
+		{map[string]any{"UDPSharedSocket": true}, nil},
 		{map[string]any{"UDPSharedSocket": true, "UDPQueriesPerSocket": 1}, nil},
+		{map[string]any{"UDPSharedSocket": true, "UDPQueriesPerSocket": DefaultUDPQueriesPerSocket}, nil}, // as the flag passes it
+		{map[string]any{"UDPSharedSocket": true, "UDPQueriesPerSocket": 10}, []string{"UDPQueriesPerSocket has no effect"}},
 		{map[string]any{"UDPSharedSocket": true, "UDPQueriesPerSocket": -1}, []string{"UDPQueriesPerSocket has no effect"}},
 		{map[string]any{"UDPSharedSocket": true, "UDPAcceptErrors": true}, []string{"UDPAcceptErrors has no effect"}},
 		{map[string]any{"UDPAcceptErrors": true}, []string{"UDPAcceptErrors turns the filter"}},

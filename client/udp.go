@@ -15,15 +15,15 @@ import (
 	"github.com/net2share/vaydns/turbotunnel"
 )
 
-// UDPPacketConn implements net.PacketConn using per-query UDP sockets. Each
-// outgoing DNS query is sent from a fresh socket with a random source port,
-// making the tunnel harder to fingerprint and more resilient to censorship
-// injection attacks that target a single source port. With
-// Resolver.UDPQueriesPerSocket, a worker sends several queries from one socket
-// instead, see udp_kept.go.
+// UDPPacketConn implements net.PacketConn using many UDP sockets with random
+// source ports, which change often. That makes the tunnel harder to fingerprint
+// and more resilient to censorship injection attacks that target a single source
+// port. A Tunnel has a worker send Resolver.UDPQueriesPerSocket queries from one
+// socket, see udp_kept.go. Without that, as with NewUDPPacketConn, each query has
+// a socket of its own.
 //
 // A pool of worker goroutines dequeues packets from the embedded
-// QueuePacketConn, sends each as a DNS query on a new socket, and reads the
+// QueuePacketConn, sends each as a DNS query, and reads the
 // response back into the incoming queue. When ignoreErrors is true (default),
 // workers skip non-NOERROR responses, and those that are not from the tunnel
 // server, and keep reading until a valid response arrives or the per-query
@@ -45,6 +45,7 @@ type UDPPacketConn struct {
 	numWorkers      int
 	isAnswer        *answerFilter
 	perSocket       int                  // queries from one socket, set before the first WriteTo
+	keptTime        time.Duration        // see the constant; the tests change it
 	sockets         atomic.Int32         // that the workers have open
 	late            chan net.PacketConn  // left to recvLate, the oldest first
 	credit          atomic.Int32         // see mayGoOn
@@ -98,6 +99,7 @@ func newUDPPacketConn(ctx context.Context, remoteAddr net.Addr, open func(contex
 		isAnswer:        o.isAnswer,
 		numWorkers:      numWorkers,
 		idle:            make(map[*keptSocket]bool),
+		keptTime:        keptTime,
 		late:            make(chan net.PacketConn, 3*max(numWorkers, 0)),
 		QueuePacketConn: turbotunnel.NewQueuePacketConn(remoteAddr, 0, o.queueSize, o.overflowMode),
 	}
@@ -109,7 +111,7 @@ func newUDPPacketConn(ctx context.Context, remoteAddr net.Addr, open func(contex
 }
 
 // sendLoop is the per-worker loop. It dequeues one packet at a time from the
-// outgoing queue, sends it on a fresh UDP socket, reads the response, and
+// outgoing queue, sends it, reads the response, and
 // queues valid responses for the upper layer. On consecutive failures, it backs
 // off exponentially to avoid CPU spinning when queries cannot be sent, and to
 // send less when the resolver drops queries because there are too many (not if
@@ -133,9 +135,19 @@ func (c *UDPPacketConn) sendLoop() {
 
 	for {
 		var p []byte
+		var tooOld <-chan time.Time // for the socket that the worker has kept
+		if kept != nil && c.timed() {
+			tooOld = time.After(time.Until(kept.opened.Add(c.keptTime)))
+		}
 		select {
 		case <-closed:
 			return
+		case <-tooOld:
+			if c.takeKept(kept) {
+				c.leave(kept, kept.last.Add(lateAnswerTime))
+			}
+			kept = nil
+			continue
 		case p = <-outgoing:
 		}
 		previous, previousInTime := answered, inTime

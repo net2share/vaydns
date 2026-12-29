@@ -224,7 +224,7 @@ func (t *Tunnel) warnings(serve bool) []string {
 	if r.ResolverType != ResolverTypeUDP {
 		return list
 	}
-	if r.UDPSharedSocket && r.UDPQueriesPerSocket != 0 && r.UDPQueriesPerSocket != 1 {
+	if n := r.UDPQueriesPerSocket; r.UDPSharedSocket && n != 0 && n != 1 && n != DefaultUDPQueriesPerSocket {
 		list = append(list, "UDPQueriesPerSocket has no effect with UDPSharedSocket")
 	}
 	if r.UDPAcceptErrors && r.UDPSharedSocket {
@@ -284,7 +284,7 @@ func (r Resolver) withDefaults() Resolver {
 	r.UDPWorkers = positiveOr(r.UDPWorkers, DefaultUDPWorkers)
 	r.UDPTimeout = positiveOr(r.UDPTimeout, DefaultUDPResponseTimeout)
 	if r.UDPQueriesPerSocket == 0 {
-		r.UDPQueriesPerSocket = 1
+		r.UDPQueriesPerSocket = DefaultUDPQueriesPerSocket
 	}
 	return r
 }
