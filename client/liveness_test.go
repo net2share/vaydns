@@ -229,6 +229,115 @@ func TestLivenessLeft(t *testing.T) {
 	}
 }
 
+// While the server does not answer any query, it may still have the session, so that goes on a
+// bit longer. When it answers again, it has to show soon that it has it.
+func TestOutage(t *testing.T) {
+	const conv, maxSilence, clock = 7, 15 * time.Second, 5000 // the clock of KCP at the start, in ms
+	addr := turbotunnel.DummyAddr{}
+	segment := func(cmd byte, ts, una uint32) []byte {
+		p := kcpPacket(conv, 0)
+		p[4] = cmd
+		binary.LittleEndian.PutUint32(p[8:], ts)
+		binary.LittleEndian.PutUint32(p[16:], una)
+		if cmd == kcp.IKCP_CMD_ACK {
+			p = p[:kcp.IKCP_OVERHEAD]
+			binary.LittleEndian.PutUint32(p[20:], 0)
+		}
+		return p
+	}
+	ack := func(sent time.Duration, una uint32) []byte { // for something sent at that time
+		return segment(kcp.IKCP_CMD_ACK, clock+uint32(sent.Milliseconds()), una)
+	}
+	oldData := segment(kcp.IKCP_CMD_PUSH, 1<<30, 5)
+	for _, test := range []struct {
+		name    string
+		outages []time.Duration // the server answers once a second, except until these times
+		packet  []byte          // what the first answer after them has for the session
+		more    time.Duration   // for how long the ones after that have it, too
+		end     time.Duration   // of the session
+	}{
+		{"it answers all the time", nil, nil, 0, maxSilence},
+		{"it does not answer any more", []time.Duration{time.Hour}, nil, 0, 20 * time.Second},
+		{"short outage", []time.Duration{5 * time.Second}, nil, 0, maxSilence},
+		{"nothing for the session", []time.Duration{13 * time.Second}, nil, 0, 16 * time.Second},
+		{"the same earlier", []time.Duration{8 * time.Second}, nil, 0, maxSilence},
+		{"the same when it is almost too late", []time.Duration{19 * time.Second}, nil, 0, 22 * time.Second},
+		{"one answer, then a pause", []time.Duration{8 * time.Second, 14 * time.Second}, nil, 0, 17 * time.Second},
+		{"the same, but it has the session", []time.Duration{8 * time.Second, 14 * time.Second}, ack(5*time.Second, 5), 0, 29 * time.Second},
+		{"again and again", []time.Duration{6 * time.Second, 13 * time.Second, 20 * time.Second, 27 * time.Second}, nil, 0, 23 * time.Second},
+		{"old data", []time.Duration{13 * time.Second}, oldData, 0, 16 * time.Second},
+		{"old data earlier", []time.Duration{8 * time.Second}, oldData, 0, maxSilence},
+		{"much old data", []time.Duration{13 * time.Second}, oldData, 2 * time.Second, 18 * time.Second},
+		{"data goes on arriving", []time.Duration{8 * time.Second}, oldData, 5 * time.Second, 28 * time.Second},
+		{"old acknowledgement", []time.Duration{13 * time.Second}, ack(500*time.Millisecond, 5), 0, 16 * time.Second},
+		{"the server was started again", []time.Duration{13 * time.Second}, ack(5*time.Second, 0), 0, 16 * time.Second},
+		{"it has the session", []time.Duration{13 * time.Second}, ack(5*time.Second, 5), 0, 28 * time.Second},
+		{"the same with old data", []time.Duration{13 * time.Second}, slices.Concat(ack(5*time.Second, 5), oldData), 0, 28 * time.Second},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				queue := turbotunnel.NewQueuePacketConn(addr, 0, 0, "")
+				defer queue.Close()
+				start, conn := time.Now(), livePacketConn{queue, newLiveness()}
+				conn.conv.Store(conv)
+				conn.quiet = 5 * time.Second
+				conn.wait.Store(conn.now())
+				conn.data.Store(conn.now())
+				conn.answered()
+				outages, more, due := test.outages, time.Duration(0), maxSilence // when watch calls left
+				for {
+					now := time.Since(start)
+					if now%time.Second == 0 {
+						// It begins with an acknowledgement, which has the time of the server.
+						conn.WriteTo(slices.Concat(segment(kcp.IKCP_CMD_ACK, 1<<30, 5), segment(kcp.IKCP_CMD_PUSH, clock+uint32(now.Milliseconds()), 5)), addr)
+						if len(outages) == 0 || now >= outages[0] {
+							conn.answered()
+							if len(outages) == 1 {
+								more = now + test.more
+							}
+							outages = outages[min(1, len(outages)):]
+							if len(outages) == 0 && test.packet != nil && now <= more {
+								queue.QueueIncoming(test.packet, addr)
+								conn.ReadFrom(make([]byte, 100))
+								if test.packet[4] == kcp.IKCP_CMD_PUSH { // smux has got it, and waits for more
+									conn.wait.Store(conn.now())
+								}
+							}
+						}
+					}
+					if now >= due {
+						left, _ := conn.left(maxSilence, 0)
+						if left <= 0 {
+							break
+						}
+						due = now + left
+					}
+					time.Sleep(100 * time.Millisecond)
+				}
+				if d := time.Since(start); d < test.end || d > test.end+100*time.Millisecond {
+					t.Errorf("the session ends after %v, expected %v", d, test.end)
+				}
+			})
+		})
+	}
+}
+
+// The server usually sends something every KeepAlive, so an outage is longer than that.
+func TestOutageDependsOnKeepAlive(t *testing.T) {
+	addr := turbotunnel.DummyAddr{}
+	c := &DNSPacketConn{QueuePacketConn: turbotunnel.NewQueuePacketConn(addr, 0, 0, "")}
+	defer c.Close()
+	tunnel := withSettings(&Tunnel{KeepAlive: 4 * time.Second})
+	conn, live, err := tunnel.openKCP(&transport{remoteAddr: addr, dnsPacketConn: c}, 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	if live.quiet != 7*time.Second || c.live.Load() != live {
+		t.Errorf("an outage begins after %v, expected 7 s", live.quiet)
+	}
+}
+
 func TestDataLength(t *testing.T) {
 	const conv = 0x01020304
 	segment := func(conv uint32, cmd byte, data string) string {
@@ -485,6 +594,30 @@ func TestLivenessInFirstMoment(t *testing.T) {
 			t.Errorf("goes on for %v after a minute without data", left)
 		}
 	})
+}
+
+// After an outage, the client believes a server sooner that does not have the session.
+func TestLostAfterOutage(t *testing.T) {
+	for _, after := range []bool{false, true} {
+		synctest.Test(t, func(t *testing.T) {
+			tunnel := new(Tunnel)
+			newQuietSession(t, tunnel)
+			wait := lostTime
+			if after {
+				tunnel.live.outage.Store(&outage{})
+				wait = lostAfterOutage
+			}
+			tunnel.live.serverLost()
+			time.Sleep(wait - time.Millisecond)
+			if tunnel.smuxSession.IsClosed() {
+				t.Errorf("after an outage: %v: closed too early", after)
+			}
+			time.Sleep(2 * time.Millisecond)
+			if !tunnel.smuxSession.IsClosed() {
+				t.Errorf("after an outage: %v: not closed after %v", after, wait)
+			}
+		})
+	}
 }
 
 // A quiet session may get nothing else until the next keepalive.

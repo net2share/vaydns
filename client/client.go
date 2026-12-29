@@ -951,7 +951,7 @@ func (t *Tunnel) initiateKCPConn(mtu int) (int, error) {
 
 func (t *Tunnel) openKCP(tr *transport, mtu int) (*kcp.UDPSession, *liveness, error) {
 	live := newLiveness()
-	live.log = t.logger()
+	live.log, live.quiet = t.logger(), min(t.effectiveKeepAlive(), 365*24*time.Hour)+outageAfter
 	live.datagrams.Store(overUDP(tr.resolverConn))
 	conn, err := kcp.NewConn2(tr.remoteAddr, nil, 0, 0, livePacketConn{tr.dnsPacketConn, live})
 	if err != nil {
@@ -970,6 +970,7 @@ func (t *Tunnel) openKCP(tr *transport, mtu int) (*kcp.UDPSession, *liveness, er
 	if search := tr.dnsPacketConn.search; search != nil { // last, because an error must not disturb the old session
 		search.start(conn.GetConv())
 	}
+	tr.dnsPacketConn.live.Store(live)
 	return conn, live, nil
 }
 

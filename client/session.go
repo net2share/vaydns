@@ -62,7 +62,7 @@ func (l *link) open(ctx context.Context, s *session, log logger, careful bool) (
 // suspicious returns nil if the server has sent something lately. Otherwise, it may be gone,
 // and the result is closed when the next packet arrives.
 func (l *link) suspicious(s *session) <-chan struct{} {
-	if s.live.silence() <= l.quietTime() {
+	if s.live.silence() <= l.settings.quietTime() {
 		return nil
 	}
 	return s.live.nextPacket()
@@ -87,9 +87,9 @@ func (l *link) waitForLife(ctx context.Context, s *session, heard <-chan struct{
 // quietTime returns after how long without data the server may be gone. Usually, it sends
 // something every KeepAlive. Servers before v0.2.7 are silent for up to 10 seconds, so the
 // silence alone does not mean that it is.
-func (l *link) quietTime() time.Duration {
+func (t *Tunnel) quietTime() time.Duration {
 	const longest = 365 * 24 * time.Hour // so that the result does not overflow
-	return min(l.settings.effectiveKeepAlive(), longest) * 5 / 2
+	return min(t.effectiveKeepAlive(), longest) * 5 / 2
 }
 
 // waitForPlace waits until fewer than MaxStreams streams are open, and takes the place.

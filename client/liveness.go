@@ -43,6 +43,12 @@ const (
 	// queries for a while, and only one of them has the session. If it is quiet, nothing
 	// arrives until the next keepalive, so the wait is at least KeepAlive.
 	lostTime = 3 * time.Second
+	// lostAfterOutage is the same after an outage. Then no other server has answered for a
+	// long time, so there is most likely none.
+	lostAfterOutage = time.Second
+	// outageAfter is for how long after the next keepalive the server may be quiet before that
+	// counts as an outage. See answered.
+	outageAfter = 3 * time.Second
 	// silentTime is after how long without a packet the network may have failed, in
 	// addition to the time that the path needs. See skipLateTime.
 	silentTime = time.Second
@@ -69,6 +75,11 @@ type liveness struct {
 	reached atomic.Bool                   // whether any packet of the conversation has arrived
 	next    atomic.Pointer[chan struct{}] // see nextPacket
 	grace   atomic.Int64                  // see giveTime; since start
+
+	// See answered. The times are since start.
+	quiet  time.Duration // without any answer, after which there is an outage
+	answer atomic.Int64  // when the server has answered a query last, or 0
+	outage atomic.Pointer[outage]
 
 	ended atomic.Pointer[error] // see reason
 
@@ -138,6 +149,72 @@ func (l *liveness) nextPacket() <-chan struct{} {
 // but not again and again.
 func (l *liveness) giveTime(d time.Duration) { l.grace.Store(l.now() + int64(d)) }
 
+// outage is a time without any answer, after which nothing has shown yet that the server still
+// has the session.
+type outage struct {
+	silent int64 // since when there was no data before it
+	begin  int64 // the last answer before it
+	over   int64 // the first answer after it, or after another pause of resumeTime
+}
+
+// answered is called for every answer of the server, also if it has nothing for this session.
+func (l *liveness) answered() {
+	now := l.now()
+	last := l.answer.Swap(now)
+	pause := time.Duration(now - last)
+	if o := l.outage.Load(); o != nil {
+		if pause > resumeTime {
+			l.outage.CompareAndSwap(o, &outage{o.silent, o.begin, now})
+		}
+	} else if last != 0 && pause > l.quiet {
+		silent := now
+		if wait := l.wait.Load(); wait != 0 {
+			silent = max(wait, l.data.Load())
+		}
+		l.outage.Store(&outage{silent, last, now})
+	}
+}
+
+// survived ends the outage if p, a packet of the conversation, shows that the server still has
+// the session: it acknowledges something that KCP has sent during the outage, or data goes on
+// arriving. The first packets can be from before: a server that has given up the session still
+// sends what is in its queue. One that was started again may acknowledge data as well, but it
+// does not have all before it.
+func (l *liveness) survived(p []byte) {
+	o := l.outage.Load()
+	if o == nil {
+		return
+	}
+	now, ack := l.now(), lastSegment(p, kcp.IKCP_CMD_ACK)
+	if ack != nil && binary.LittleEndian.Uint32(ack[16:]) > 0 && int64(l.sentTime(ack).Sub(l.start)) > o.begin+int64(time.Second) ||
+		time.Duration(now-o.over) > resumeTime && lastSegment(p, kcp.IKCP_CMD_PUSH) != nil {
+		l.data.Store(now)
+		l.outage.CompareAndSwap(o, nil)
+	}
+}
+
+// afterOutage returns for how much longer to wait for data because of an outage. As long as
+// the server does not answer any query, nothing says that it has lost the session, and it
+// keeps that for twice the IdleTimeout. When it has answered again for resumeTime without
+// data, it does not have it any more. One answer says little: a resolver may send queries from
+// before on at once, while the client pauses.
+func (l *liveness) afterOutage(maxSilence, silent time.Duration) time.Duration {
+	now, answer, o := l.now(), l.answer.Load(), l.outage.Load()
+	isQuiet := time.Duration(now-answer) > l.quiet
+	left := maxSilence*4/3 - silent
+	switch {
+	case answer == 0 || o == nil && !isQuiet:
+		return 0
+	case o != nil:
+		since := max(o.over, l.data.Load())
+		if !isQuiet && time.Duration(answer-since) >= resumeTime {
+			return 0
+		}
+		left = max(left, time.Duration(since-now)+resumeTime)
+	}
+	return min(left, time.Second) // it may answer again soon
+}
+
 // received is called for every packet of the conversation.
 func (l *liveness) received() {
 	if !l.reached.Load() {
@@ -170,10 +247,16 @@ func (l *liveness) left(maxSilence, late time.Duration) (time.Duration, string) 
 	}
 	now := l.now()
 	silent := time.Duration(now - max(wait, l.data.Load()))
+	if o := l.outage.Load(); o != nil {
+		silent = time.Duration(now - o.silent)
+	}
 	stalled := time.Duration(now - wait)
 	left := min(maxSilence-silent, maxStall*maxSilence-stalled)
 	if silent < 2*maxSilence { // after that, the server has given up as well
 		left = max(left, time.Duration(l.grace.Load()-now))
+	}
+	if left <= 0 && silent >= maxSilence {
+		left = l.afterOutage(maxSilence, silent)
 	}
 	switch {
 	case left > 0:
@@ -263,6 +346,7 @@ func (c livePacketConn) ReadFrom(p []byte) (int, net.Addr, error) {
 		}
 		if n >= kcp.IKCP_OVERHEAD && binary.LittleEndian.Uint32(p) == conv {
 			c.received()
+			c.survived(p[:n])
 			n = c.skipLateTime(p, n, time.Now())
 		}
 	}
@@ -295,13 +379,7 @@ func (l *liveness) skipLateTime(p []byte, n int, now time.Time) int {
 	if ack == nil {
 		return n
 	}
-	l.sentLock.Lock()
-	sent, sentAt := lastSegment(l.sent, kcp.IKCP_CMD_PUSH), l.sentAt
-	if sent != nil { // KCP's clock at sentAt
-		later := int32(binary.LittleEndian.Uint32(sent[8:]) - binary.LittleEndian.Uint32(ack[8:]))
-		sentAt = sentAt.Add(-time.Duration(later) * time.Millisecond)
-	}
-	l.sentLock.Unlock()
+	sentAt := l.sentTime(ack)
 	if sentAt.After(l.resumed) {
 		l.measured = true
 		if l.isUsual(now.Sub(sentAt)) {
@@ -318,6 +396,19 @@ func (l *liveness) skipLateTime(p []byte, n int, now time.Time) int {
 	binary.LittleEndian.PutUint32(last[8:], binary.LittleEndian.Uint32(ack[8:])+1<<30)
 	binary.LittleEndian.PutUint32(last[12:], binary.LittleEndian.Uint32(ack[16:])-1)
 	return n + kcp.IKCP_OVERHEAD
+}
+
+// sentTime returns when KCP has sent what ack, a segment of the server, acknowledges.
+func (l *liveness) sentTime(ack []byte) time.Time {
+	l.sentLock.Lock()
+	defer l.sentLock.Unlock()
+	sent := lastSegment(l.sent, kcp.IKCP_CMD_PUSH)
+	if sent == nil {
+		return l.sentAt
+	}
+	// KCP's clock at sentAt
+	later := int32(binary.LittleEndian.Uint32(sent[8:]) - binary.LittleEndian.Uint32(ack[8:]))
+	return l.sentAt.Add(-time.Duration(later) * time.Millisecond)
 }
 
 // isUsual returns whether an age is not much higher than the last ones, and remembers it.
@@ -389,7 +480,11 @@ func (l *liveness) serverLost() {
 	if sess == nil || !l.lost.CompareAndSwap(0, now) {
 		return
 	}
-	time.AfterFunc(l.lostTime, func() {
+	wait := l.lostTime
+	if l.outage.Load() != nil {
+		wait = lostAfterOutage
+	}
+	time.AfterFunc(wait, func() {
 		if l.lost.Load() != now {
 			return
 		}

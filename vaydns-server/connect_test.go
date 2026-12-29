@@ -309,6 +309,28 @@ func mustDial(t *testing.T, tunnel *client.Tunnel) net.Conn {
 	return conn
 }
 
+// Open connections survive an outage that is a bit longer than the time without data after which
+// a session ends otherwise.
+func TestShortOutage(t *testing.T) {
+	trustTestServers(t)
+	serverAddr, pubkey := newServer(t, echoServer)
+	for _, kind := range []string{"UDP", "DoT"} {
+		t.Run(kind, func(t *testing.T) {
+			t.Parallel()
+			p := newPath(t, kind, serverAddr, pubkey)
+			tunnel := p.newTunnel(t)
+			tunnel.Resolver.UDPSharedSocket = true // no pauses, which could make it too long
+			tunnel.IdleTimeout, tunnel.KeepAlive = 6*time.Second, 500*time.Millisecond
+			conn := mustDial(t, tunnel)
+			echoWorks(t, conn)
+			p.silent.Store(true)
+			time.Sleep(tunnel.IdleTimeout*3/2 + 200*time.Millisecond)
+			p.silent.Store(false)
+			echoWithin(t, conn, 10*time.Second)
+		})
+	}
+}
+
 func echoWorks(t *testing.T, conn net.Conn) {
 	t.Helper()
 	if err := echo(conn); err != nil {
