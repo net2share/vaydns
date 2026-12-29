@@ -54,7 +54,18 @@ func TestFallbackLimit(t *testing.T) {
 		waitFor(t, "the forwarders to end", func() bool { return forwarders() == 0 })
 	})
 	client := func(i int) *net.UDPAddr { return &net.UDPAddr{IP: net.IPv4(127, 0, 0, 2), Port: 1000 + i} }
-	send := func(i int) { manager.HandlePacket([]byte("packet"), client(i)) }
+	// A busy system may have no memory for a socket. Then the client has to send again.
+	send := func(i int) {
+		t.Helper()
+		for range 50 {
+			manager.HandlePacket([]byte("packet"), client(i))
+			if manager.sessions.Has(NewAddrKey(client(i))) { // does not count as use
+				return
+			}
+			time.Sleep(100 * time.Millisecond)
+		}
+		t.Fatalf("no session for client %d", i)
+	}
 	socket := func(i int) net.PacketConn {
 		for key, item := range manager.sessions.Items() { // does not count as use
 			if key == NewAddrKey(client(i)) {
