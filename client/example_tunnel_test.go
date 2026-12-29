@@ -364,7 +364,7 @@ func ExampleTunnel_settings() {
 	r.RoundTripper = customTransport      // custom HTTP transport for DoH (then Fingerprints has no effect)
 	r.DialerControl = socketControl       // called for every socket to the resolver (SO_MARK, SO_BINDTODEVICE, etc.)
 	r.DialContext = dialFunction          // opens every connection to the resolver, instead of DialerControl
-	r.UDPWorkers = 200                    // concurrent UDP workers, see "Speed and traffic"
+	r.UDPWorkers = 50                     // concurrent UDP workers (0 = 100), see "Speed and traffic"
 	r.UDPSharedSocket = true              // single socket mode
 	r.UDPQueriesPerSocket = 10            // queries from one socket and source port (0 = 5, -1 = keep the socket)
 	r.UDPTimeout = 500 * time.Millisecond // per-query timeout
