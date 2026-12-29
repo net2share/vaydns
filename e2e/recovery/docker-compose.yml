@@ -19,7 +19,7 @@ services:
       sh -c "vaydns-server -gen-key -force -privkey-file /keys/server.key -pubkey-file /keys/server.pub"
 
   dns:
-    image: coredns/coredns
+    image: coredns/coredns:1.15.0
     networks:
       dns-net:
         ipv4_address: 172.28.0.10
@@ -28,7 +28,7 @@ services:
     command: ["-conf", "/Corefile"]
 
   socks:
-    image: serjs/go-socks5-proxy
+    image: serjs/go-socks5-proxy:v0.0.4
     environment:
       - PROXY_USER=user
       - PROXY_PASSWORD=pass
@@ -36,7 +36,7 @@ services:
       - backend-net
 
   heavy:
-    image: nginx:alpine
+    image: nginx:1.31.11-alpine
     networks:
       - backend-net
     entrypoint:
