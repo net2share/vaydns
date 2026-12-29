@@ -321,7 +321,7 @@ func (r *resetting) begin() {
 	r.interval = nextInterval(r.interval, time.Since(r.began), longest)
 	r.began, r.due, r.delay = time.Now(), nil, minRedialDelay
 	r.probe = nil // an answer to the last question says nothing about the network of now
-	r.link.settings.forgetTCPLimits()
+	r.link.settings.forgetLimits()
 	r.known, r.settled = &knownSession{conv: r.s.conn.GetConv()}, false
 	r.s.live.giveTime(resetTime + r.wait - answerTime)
 	r.link.settings.logger().Debugf("session %08x: connecting to the resolver again, because the network has changed", r.s.conn.GetConv())

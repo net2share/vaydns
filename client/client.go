@@ -716,18 +716,21 @@ func (t *Tunnel) tcpLimit(r Resolver) *tcpLimit {
 	return limit
 }
 
-// forgetTCPLimits is for Reset: in another network, nothing has to be true that the tunnel has
-// learned about TCP and DoT resolvers. A connection that is still open goes on with what was
-// true for it, and what it learns from now on does not count.
-func (t *Tunnel) forgetTCPLimits() {
+// forgetLimits is for Reset: in another network, nothing has to be true that the tunnel has
+// learned about its resolvers, except for a pause of a DoH resolver. A connection that is still
+// open goes on with what was true for it, and what it learns from now on does not count.
+func (t *Tunnel) forgetLimits() {
 	if t.original != nil {
-		t.original.forgetTCPLimits()
+		t.original.forgetLimits()
 		return
 	}
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	for key, limit := range t.tcpLimits {
 		t.tcpLimits[key] = limit.forget()
+	}
+	for url, limit := range t.dohLimits {
+		t.dohLimits[url] = limit.forget()
 	}
 }
 

@@ -297,7 +297,7 @@ func watchNetwork(ctx context.Context, tunnel *client.Tunnel) {
 - If the server does not know the session any more, for example after a long sleep, the open streams are lost, and there is a new session after about 2.5 seconds.
 - Without a session, for example after an outage, `Reset` ends the pause before the next attempt, or lets one that hangs begin again.
 - If a DoH resolver has asked for a pause, `Reset` does not shorten that. Only another resolver helps.
-- The tunnel forgets how much a TCP or DoT resolver or the last network allowed on each connection, and begins with one connection again.
+- The tunnel forgets how much a TCP or DoT resolver or the last network allowed on each connection, and begins with one connection again. It also forgets that a DoH resolver has refused queries. Without `Reset`, it then sends only 8 at a time for 10 minutes or more.
 - `Reset` cannot replace the connections of a `RoundTripper` of your own. Let its `RoundTrip` use an `atomic.Pointer[http.Transport]`, and store a new `http.Transport` there before you call `Reset`.
 
 ## Logging
