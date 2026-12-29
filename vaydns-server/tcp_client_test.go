@@ -400,7 +400,7 @@ func TestTCPResolverRecovers(t *testing.T) {
 		}, "has ended the connection without an answer"},
 		{"resets", func(r *tcpResolver) {
 			r.setReject(func(conn *net.TCPConn) { readMessage(conn); conn.SetLinger(0) })
-		}, "has ended the connection without an answer: read tcp"},
+		}, "has ended the connection without an answer: "}, // read tcp or write tcp, whatever notices it first
 		{"web page", func(r *tcpResolver) {
 			r.setReject(func(conn *net.TCPConn) {
 				readMessage(conn)
