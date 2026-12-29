@@ -17,13 +17,14 @@ import (
 
 	"github.com/net2share/vaydns/client"
 	"github.com/net2share/vaydns/dns"
+	"github.com/net2share/vaydns/internal/buildinfo"
 	"github.com/net2share/vaydns/internal/process"
 	"github.com/net2share/vaydns/noise"
 	"github.com/net2share/vaydns/turbotunnel"
 	log "github.com/sirupsen/logrus"
 )
 
-var version = "dev"
+var version string // set by the linker in the programs of a release
 
 func readKeyFromFile(filename string) ([]byte, error) {
 	f, err := os.Open(filename)
@@ -194,7 +195,7 @@ Known TLS fingerprints for -utls are:
 	flag.Parse()
 
 	if showVersion {
-		fmt.Println(version)
+		fmt.Println(buildinfo.Version(version))
 		os.Exit(0)
 	}
 
