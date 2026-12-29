@@ -109,9 +109,10 @@ func withSession[T any](ctx context.Context, l *link, now bool, f func(*session)
 //     Without a limit in ctx, Dial can take more than a minute, and with MaxStreams forever.
 //
 // Dial does not wait for the program behind the server, so an error of that comes with the
-// first Read. When a session is lost, the tunnel notices it only after 1.5 times IdleTimeout.
-// A stream from that time fails later. But when nothing has come from the server for 2.5
-// times KeepAlive, Dial waits for a sign of life, or for a new session.
+// first Read. When a session is lost, the tunnel notices it only after 1.5 times IdleTimeout,
+// or up to twice IdleTimeout if the server does not answer anything at all. A stream from that
+// time fails later. But when nothing has come from the server for 2.5 times KeepAlive, Dial
+// waits for a sign of life, or for a new session.
 //
 // Read of the stream returns io.EOF only if the server has closed it. When the session is
 // lost, that is another error, which matches net.ErrClosed. The program has to close the

@@ -264,7 +264,7 @@ using up to 4 connections to the resolver at 1.1.1.1:53, because it answers only
 
 > **Note:** `idle-timeout` and `keepalive` must be set to the same values on both client and server — mismatched values will cause one side to close the session before the other detects it. Keep `keepalive` well below `idle-timeout` (the default 5x ratio allows ~5 ping attempts before timeout).
 >
-> **How they relate:** `keepalive` controls how often smux sends ping frames to prove the session is alive. `idle-timeout` is for how long no data (pings included) may arrive before the session counts as dead: the client reconnects after 1.5 times this, and the server ends the session after twice this. While the streams of a session do not take their data, the server ends it after 5 minutes without any packet, or after twice the idle timeout if that is longer.
+> **How they relate:** `keepalive` controls how often smux sends ping frames to prove the session is alive. `idle-timeout` is for how long no data (pings included) may arrive before the session counts as dead: the client reconnects after 1.5 times this, or up to twice this if the server does not answer anything at all, because the network may be back soon. The server ends the session after twice this. While the streams of a session do not take their data, the server ends it after 5 minutes without any packet, or after twice the idle timeout if that is longer.
 >
 > **Less traffic:** `-keepalive 5s` on both sides halves the traffic of an idle tunnel, from about 95 to 45 MB a day over UDP. In return, the first request after a pause takes 0.2 to 0.4 s longer, and messages from the server arrive later.
 
