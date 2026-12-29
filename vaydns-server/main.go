@@ -1954,7 +1954,7 @@ Example:
 		case "":
 			dnsListener, err = net.Listen("tcp", udpAddr)
 			if err != nil {
-				log.Warnf("no DNS over TCP, which some resolvers need: %v", err)
+				log.Warnf("no DNS over TCP, which some resolvers need: %v; free this port, or set -tcp none if another program needs it", err)
 			}
 		default:
 			dnsListener, err = net.Listen("tcp", tcpAddr)
