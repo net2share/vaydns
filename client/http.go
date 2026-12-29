@@ -33,7 +33,7 @@ import (
 // resolver has refused a request, because it may have a limit: for afterRefusal,
 // or only for afterFailure after many requests failed in a way that may have other
 // reasons. If that happens again soon after this time, the next one is twice as
-// long.
+// long, up to longestBackOff.
 const (
 	numDoHConns     = 4
 	requestsPerConn = 8
@@ -134,6 +134,15 @@ type dohLimit struct {
 	tried    time.Time // when mayTry last returned true
 }
 
+// forget returns a new dohLimit to use instead of l, for another network. It takes over only
+// the pauses.
+func (l *dohLimit) forget() *dohLimit {
+	l.lock.Lock()
+	defer l.lock.Unlock()
+	return &dohLimit{urlString: l.urlString, notBefore: l.notBefore, asked: l.asked, retryAfter: l.retryAfter,
+		maxPause: l.maxPause, cut: l.cut, answers: l.answers, refusing: l.refusing, tried: l.tried}
+}
+
 // manyFailures is the value of dohLimit.failed that means that the resolver has a
 // limit. It takes a tenth of all requests to get there.
 const manyFailures = 100
@@ -152,13 +161,17 @@ const (
 	goodAnswer dohResult = iota
 	failure              // maybe the resolver has refused the request
 	refusal              // the resolver has refused this query, maybe because of a limit
+	noResult             // this says nothing about a limit
 )
 
 // answered notes that a request ended with result at the time now.
 func (l *dohLimit) answered(now time.Time, result dohResult) {
 	l.lock.Lock()
 	defer l.lock.Unlock()
-	if result == goodAnswer {
+	switch result {
+	case noResult:
+		return
+	case goodAnswer:
 		l.failed = max(l.failed-1, 0)
 		return
 	}
@@ -238,13 +251,16 @@ type backOff struct {
 	duration time.Duration
 }
 
+// longestBackOff limits the time of a backOff. The reason may be gone long before its end.
+const longestBackOff = 1 * time.Hour
+
 // start starts the time, which is at least shortest, or starts it again.
 func (b *backOff) start(now time.Time, shortest time.Duration) {
 	// For how long have more requests been allowed again?
 	switch more := now.Sub(b.until); {
 	case more < 0:
 	case more < b.duration:
-		b.duration *= 2
+		b.duration = min(2*b.duration, longestBackOff)
 	default:
 		b.duration = shortest
 	}
@@ -574,6 +590,8 @@ func (c *HTTPPacketConn) send(conn *dohConn, p []byte) (int, error) {
 				now, result := time.Now(), goodAnswer
 				switch rcode := body[3] & 0xf; rcode {
 				case dns.RcodeNoError:
+				case dns.RcodeNameError: // probably forged on the way to the server, see isForged
+					result = noResult
 				case dns.RcodeServerFailure:
 					if now.Sub(start) < quickAnswer {
 						result = failure

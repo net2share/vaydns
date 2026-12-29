@@ -840,7 +840,7 @@ func (l *link) tryConnect(a *attempt) (s *session, what string, delay time.Durat
 	connecting, abort := context.WithCancel(l.ctx)
 	defer abort()
 	if l.setAbort(abort) {
-		t.forgetTCPLimits()
+		t.forgetLimits()
 	}
 	// A transport may be dead without any error, so build a new one after two failed
 	// attempts. One attempt is not enough for a slow DoH resolver: the connection to it is

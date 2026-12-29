@@ -633,7 +633,7 @@ func TestForgetTCPLimits(t *testing.T) {
 		opened++
 	}
 
-	tunnel.forgetTCPLimits()
+	tunnel.forgetLimits()
 	next := &limitTest{tunnel.tcpLimit(r), t, l.now}
 	if next.tcpLimit == l.tcpLimit || next.tcpLimit != original.tcpLimit(r) {
 		t.Fatal("not a new limit for all copies of the tunnel")

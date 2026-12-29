@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"os"
+	"reflect"
 	"runtime/debug"
 	"slices"
 	"strings"
@@ -1656,11 +1657,66 @@ func TestDoHLimit(t *testing.T) {
 	if limit.failures.until.IsZero() {
 		t.Error("many requests although all fail now")
 	}
+
+	// Answers that say nothing do not make up for refusals.
+	limit = dohLimit{}
+	for range manyFailures / 10 {
+		limit.answered(start, refusal)
+		for range manyFailures {
+			limit.answered(start, noResult)
+		}
+	}
+	if limit.refusals.until.IsZero() {
+		t.Error("many requests although the resolver refuses all")
+	}
+
+	// Refusals that come again and again have an effect for an hour at most.
+	limit = dohLimit{}
+	for now, minutes := start, []int{10, 20, 40, 60, 60}; len(minutes) > 0; now, minutes = limit.refusals.until, minutes[1:] {
+		limit.refused(now)
+		if rest := limit.refusals.until.Sub(now); rest != time.Duration(minutes[0])*time.Minute {
+			t.Errorf("few requests for %v, expected %d minutes", rest, minutes[0])
+		}
+	}
+}
+
+// Reset makes a tunnel forget that a DoH resolver has refused requests, but not a pause. What
+// happens on an old connection after that does not count.
+func TestForgetDoHLimits(t *testing.T) {
+	original := new(Tunnel)
+	tunnel := &Tunnel{original: original}
+	limit, now := tunnel.dohLimit("url"), time.Now()
+	limit.notBefore, limit.asked, limit.retryAfter = now.Add(time.Minute), true, 4*time.Second
+	limit.maxPause, limit.cut, limit.answers = 2*time.Minute, true, 3
+	limit.refusing, limit.tried = true, now
+	refuse := func() {
+		limit.refused(now)
+		for range manyFailures/10 - 1 {
+			limit.answered(now, failure)
+		}
+		limit.failures.start(now, afterFailure)
+	}
+	refuse()
+
+	tunnel.forgetLimits()
+	next := tunnel.dohLimit("url")
+	if next == limit || next != original.dohLimit("url") {
+		t.Fatal("not a new limit for all copies of the tunnel")
+	}
+	refuse() // over the old connection
+	if rest := next.rest(); rest > 0 || next.failed != 0 || next.refusals.duration+next.failures.duration != 0 {
+		t.Errorf("few requests for %v: %+v", rest, next)
+	}
+	// All other fields are about the pause.
+	limit.refusals, limit.failures, limit.failed = backOff{}, backOff{}, 0
+	if !reflect.DeepEqual(next, limit) {
+		t.Errorf("got %+v, expected %+v", next, limit)
+	}
 }
 
 // Every unexpected answer means that the resolver refuses requests, except when it
-// had to wait for an answer to our query in vain. Resolvers that refuse many requests
-// in another way get fewer requests for a short time only.
+// had to wait for an answer to our query in vain, or when the answer is probably forged.
+// Resolvers that refuse many requests in another way get fewer requests for a short time only.
 func TestDoHRefusals(t *testing.T) {
 	const closed = 0       // close the connection without an answer
 	const noMessage = 0xff // the body is too short
@@ -1673,7 +1729,8 @@ func TestDoHRefusals(t *testing.T) {
 		rest       time.Duration
 	}{
 		{http.StatusOK, dns.RcodeNoError, false, "", 0},
-		{http.StatusOK, dns.RcodeNameError, false, "", afterRefusal},
+		{http.StatusOK, dns.RcodeNameError, false, "", 0},
+		{http.StatusOK, dns.RcodeNameError, true, "", 0},
 		{http.StatusOK, dns.RcodeNotImplemented, false, "", afterRefusal},
 		{http.StatusOK, dns.RcodeRefused, false, "", long},
 		{http.StatusOK, dns.RcodeRefused, true, "", long},
@@ -1746,6 +1803,37 @@ func TestDoHRefusals(t *testing.T) {
 				t.Errorf("pause after this answer: %v", pause)
 			}
 		})
+	}
+}
+
+// Forged answers between them do not hide that the resolver refuses requests.
+func TestDoHRefusalsBesideForged(t *testing.T) {
+	t.Parallel()
+	const share = 20 // of the answers is refused, less than what good ones make up for
+	var n atomic.Int32
+	srv := newDoHServer(t, "http", func(w http.ResponseWriter, _ *http.Request) {
+		rcode := byte(dns.RcodeNameError)
+		if n.Add(1)%share == 0 {
+			rcode = dns.RcodeRefused
+		}
+		w.Header().Set("Content-Type", "application/dns-message")
+		w.Write([]byte{0, 0, 0x81, 0x80 | rcode, 0, 0, 0, 0, 0, 0, 0, 0})
+	})
+	conn, err := NewHTTPPacketConn(&http.Transport{}, srv.URL, 1, 100, turbotunnel.QueueOverflowDrop)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	for range share * manyFailures / 10 {
+		if rest := conn.limit.rest(); rest > 0 {
+			t.Fatalf("fewer requests for %v after %d", rest, n.Load())
+		}
+		if _, err := conn.send(conn.conns[0], []byte("query")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if conn.limit.rest() <= 0 {
+		t.Error("the refusals do not count")
 	}
 }
 
