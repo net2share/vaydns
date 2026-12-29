@@ -52,8 +52,9 @@ import (
 //
 // When a trial fails, the number goes back. If there is no window and no rate, the next trial may
 // begin after some seconds, but later each time, because a single second says little. If there is
-// one, or the resolver refuses a connection, there are no more connections for some minutes. But
-// with a window, there are at least 4.
+// one, or three connections in a row end as if the resolver allows no more, there are no more for some
+// minutes. But with a window, there are at least 4. OpenDNS also ends new connections by chance, so
+// fewer than three say nothing.
 //
 // When nothing has shown for 10 minutes that a limit is still there, it is forgotten.
 type tcpLimit struct {
@@ -101,6 +102,9 @@ type tcpLimit struct {
 	perSecond, perMinute, replaced bucket  // for new connections beside others
 	noNext                         backOff // no replacements before that time
 
+	refusals int       // how many connections in a row have ended as if there may not be more
+	refused  time.Time // when the last one of them did
+
 	fastest time.Duration // the shortest time to an answer on the current connections, or 0
 	dialed  time.Duration // how long it took to connect
 }
@@ -144,6 +148,7 @@ const (
 
 	maxWindow   = 16 // for a connection that has not shown yet that it works
 	fewMessages = 2
+	enoughEnds  = 3 // see byChance
 	windowRetry = 5 * time.Second
 	noWindow    = 64  // If so many work, there is no limit.
 	steadyPart  = 0.7 // Two seconds had about as many answers if this is the lower part.
@@ -468,6 +473,28 @@ func (l *tcpLimit) more(now time.Time, n int) (conns int, reason string) {
 	return n, reason
 }
 
+// byChance notes that a connection has ended or stopped as if there may not be so many, and returns
+// whether that may be by chance. OpenDNS ends connections after any number of answers, one of 13 before
+// the first one, however many there are. So only a few in a row say something. After that, each one
+// does, until accepted is called. The caller holds mu.
+func (l *tcpLimit) byChance(now time.Time) bool {
+	l.refusals++
+	l.refused = now
+	return l.refusals < enoughEnds
+}
+
+// accepted notes that a connection beside others has given provenAnswers answers. After the first one,
+// it would be too early: a resolver may allow only one connection and end the older one. begun is when
+// the attempt to open it began. If that was before the last refusal, the resolver may have made room
+// for it.
+func (l *tcpLimit) accepted(begun time.Time) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if begun.After(l.refused) {
+		l.refusals = 0
+	}
+}
+
 // connRefused notes that a connection beside others could not be opened, or has ended or stopped
 // without any answer. begun is when the attempt to open it began, and working how many others
 // have given answers.
@@ -477,6 +504,7 @@ func (l *tcpLimit) connRefused(now, begun time.Time, working int) {
 	switch {
 	case !l.changed.IsZero() && !begun.After(l.changed):
 		// It does not say more than the last one.
+	case l.byChance(now):
 	case l.window > 0 && l.window <= fewMessages:
 		// With one or two messages on a single connection, a tunnel is hardly of use.
 		l.conns, l.before, l.changed = max(min(working, l.conns), someConns), 0, now
@@ -496,10 +524,12 @@ func (l *tcpLimit) ended(now, begun time.Time, answers int, tried bool) {
 	last := l.lastEnd
 	switch {
 	case l.before == 1:
-		// It has worked with many messages until the trial began, so the resolver does not
+		// It has worked with many messages until the trial began, so the resolver may not
 		// allow a second connection.
 		l.lastEnd = 0
-		l.back(now, trialPause)
+		if !l.byChance(now) {
+			l.back(now, trialPause)
+		}
 	case tried:
 		l.tryFailed(now)
 	case answers < minLife || now.Sub(begun) > lifeTime:
@@ -515,12 +545,10 @@ func (l *tcpLimit) ended(now, begun time.Time, answers int, tried bool) {
 	}
 }
 
-// replace allows one more connection in this minute if one has gone that has given many answers.
-// The caller holds mu.
+// replace allows one more connection in this minute if one has gone that has given many answers, or a
+// part of one after fewer. The caller holds mu.
 func (l *tcpLimit) replace(answers int) {
-	if answers >= minLife {
-		l.perMinute.tokens++
-	}
+	l.perMinute.tokens += min(float64(answers)/minLife, 1)
 }
 
 // suspected notes that a connection gives no answers for some time. If it has tried more
@@ -549,7 +577,9 @@ func (l *tcpLimit) stopped(now time.Time, answers, underWay int, tried bool) (co
 	l.replace(answers)
 	switch {
 	case l.before == 1: // as in ended
-		l.back(now, trialPause)
+		if !l.byChance(now) {
+			l.back(now, trialPause)
+		}
 	case tried:
 		l.tryFailed(now)
 	case l.window > 0 && underWay > l.window: // It got them before there was a window.
