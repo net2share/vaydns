@@ -35,7 +35,7 @@ A connection through the tunnel can only be closed as a whole. If a program clos
 
 ### 1. Get the programs
 
-Download `vaydns-server` for the server and `vaydns-client` for your computer from the [releases page](https://github.com/net2share/vaydns/releases). `amd64` is for most PCs and servers, `386` for 32-bit ones, `arm64` for 64-bit ARM, such as Macs with Apple silicon, and `armv7` for 32-bit ARM from version 7 on, with a floating point unit. For routers, see [below](#files-for-openwrt). Rename the files to `vaydns-server` and `vaydns-client`, and make them executable (`chmod +x`).
+Download `vaydns-server` for the server and `vaydns-client` for your computer from the [releases page](https://github.com/net2share/vaydns/releases). `amd64` is for most PCs and servers, `386` for 32-bit ones, `arm64` for 64-bit ARM, such as Macs with Apple silicon, and `armv7` for 32-bit ARM from version 7 on, with a floating point unit. For routers, see [below](#files-for-openwrt). Beside each file, there is one with its checksum. With both in one directory, `sha256sum -c vaydns-client-linux-amd64.sha256` checks the download. On macOS, use `shasum -a 256 -c` instead. On Windows, `certutil -hashfile vaydns-client-windows-amd64.exe SHA256` shows the checksum to compare. Then rename the files to `vaydns-server` and `vaydns-client`, and make them executable (`chmod +x`).
 
 Or get the source, and build it in that directory with Go 1.27 or later:
 
@@ -263,7 +263,7 @@ using up to 4 connections to the resolver at 1.1.1.1:53, because it answers only
 | Flag                | Description                                                     |
 | ------------------- | --------------------------------------------------------------- |
 | `-domain NAME`      | Tunnel domain                                                   |
-| `-listen ADDR`      | Local TCP listen address                                        |
+| `-listen ADDR`      | Local TCP listen address. With `127.0.0.1:7000`, only programs on this computer can use the tunnel. With `:7000` or `0.0.0.0:7000`, every computer that can reach this one can use it too |
 | `-pubkey-file PATH` | Server public key file                                          |
 | `-pubkey HEX`       | Server public key as hex string (alternative to `-pubkey-file`) |
 
