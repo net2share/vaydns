@@ -28,6 +28,14 @@ const (
 	// How many responses can wait on a TCP connection. More of them are lost.
 	maxTCPResponses = 128
 
+	// How many bytes of responses can wait on all TCP connections together. By
+	// the numbers above alone, it could be more than 100 MB. 16 MiB are more
+	// than 13,000 responses of the usual size, far more than resolvers that
+	// read theirs leave waiting. Above it, only tcpFewResponses can wait on each
+	// connection, so that those still get theirs.
+	maxTCPWaiting   = 16 << 20
+	tcpFewResponses = 8
+
 	// How much the kernel may keep of the responses on a TCP connection. By
 	// default, that can be several megabytes. Linux doubles this number.
 	tcpWriteBuffer = 128 << 10
@@ -37,6 +45,9 @@ const (
 	tcpWorksTime = 10 * time.Minute
 	tcpTryTime   = time.Minute
 )
+
+// tcpWaiting is how many bytes of responses wait on all TCP connections.
+var tcpWaiting atomic.Int64
 
 // tcpQueries receives DNS queries over TCP (RFC 7766). Resolvers use TCP after a
 // truncated response, and some of them after timeouts.
@@ -168,7 +179,7 @@ func (t *tcpQueries) accept() {
 		if c, ok := c.(*net.TCPConn); ok { // the kernel may take several megabytes
 			c.SetWriteBuffer(tcpWriteBuffer)
 		}
-		conn := &tcpConn{c, t.timeout, make(chan []byte, maxTCPResponses)}
+		conn := &tcpConn{Conn: c, timeout: t.timeout, responses: make(chan []byte, maxTCPResponses)}
 		t.add(conn)
 		go t.receive(conn)
 	}
@@ -239,6 +250,9 @@ type tcpConn struct {
 	net.Conn
 	timeout   time.Duration
 	responses chan []byte
+
+	mu    sync.Mutex
+	ended bool // no more responses are sent
 }
 
 func (c *tcpConn) Network() string { return "tcp" }
@@ -247,16 +261,25 @@ func (c *tcpConn) String() string  { return c.RemoteAddr().String() }
 // respond sends a DNS message. It does not wait for a resolver that is slow.
 func (c *tcpConn) respond(message []byte) {
 	b := binary.BigEndian.AppendUint16(make([]byte, 0, 2+len(message)), uint16(len(message)))
+	b = append(b, message...)
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.ended || tcpWaiting.Load() >= maxTCPWaiting && len(c.responses) >= tcpFewResponses {
+		return // lost, like a UDP packet
+	}
 	select {
-	case c.responses <- append(b, message...):
-	default: // lost, like a UDP packet
+	case c.responses <- b:
+		tcpWaiting.Add(int64(len(b)))
+	default: // lost too
 	}
 }
 
 func (c *tcpConn) send(done <-chan struct{}) {
+	defer c.end()
 	for {
 		select {
 		case b := <-c.responses:
+			tcpWaiting.Add(-int64(len(b)))
 			c.SetWriteDeadline(time.Now().Add(c.timeout))
 			if _, err := c.Write(b); err != nil {
 				c.Close()
@@ -265,5 +288,15 @@ func (c *tcpConn) send(done <-chan struct{}) {
 		case <-done:
 			return
 		}
+	}
+}
+
+// end drops the responses that still wait.
+func (c *tcpConn) end() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.ended = true
+	for len(c.responses) > 0 {
+		tcpWaiting.Add(-int64(len(<-c.responses)))
 	}
 }

@@ -181,6 +181,7 @@ func TestTCPQueriesPerNetwork(t *testing.T) {
 // A resolver that sends queries, but does not read, must not stop the server.
 func TestTCPQueriesStalled(t *testing.T) {
 	const timeout = time.Second
+	before := tcpWaiting.Load()
 	queries, dial := newTestTCPQueries(t, 10, timeout)
 	conn := dial()
 	conn.Write([]byte("\x00\x01q"))
@@ -217,6 +218,46 @@ func TestTCPQueriesStalled(t *testing.T) {
 	}
 	if took := time.Since(start); took < timeout || took > 15*time.Second {
 		t.Errorf("the connection was closed after %v", took)
+	}
+	for tcpWaiting.Load() > before { // until send has ended
+		if time.Since(start) > 20*time.Second {
+			t.Fatalf("%d bytes are still counted", tcpWaiting.Load()-before)
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
+// The responses that wait on all connections together are limited, but every
+// connection can still get a few.
+func TestTCPWaitingResponses(t *testing.T) {
+	before := tcpWaiting.Load()
+	response := make([]byte, 4000)
+	var conns []*tcpConn
+	total := 0
+	for range 2 * maxTCPWaiting / (maxTCPResponses * len(response)) {
+		client, server := net.Pipe()
+		client.Close() // so that writing fails
+		conn := &tcpConn{Conn: server, responses: make(chan []byte, maxTCPResponses)}
+		for range maxTCPResponses {
+			conn.respond(response)
+		}
+		if n := len(conn.responses); n < tcpFewResponses {
+			t.Fatalf("connection %d got %d responses", len(conns), n)
+		} else if len(conns) == 0 && n != maxTCPResponses { // below the limit
+			t.Fatalf("the first connection got %d responses", n)
+		}
+		total += len(conn.responses) * (2 + len(response))
+		conns = append(conns, conn)
+	}
+	if limit := maxTCPWaiting + len(conns)*tcpFewResponses*(2+len(response)); total > limit {
+		t.Errorf("%d bytes wait, more than %d", total, limit)
+	}
+	for _, conn := range conns {
+		conn.send(make(chan struct{}))
+		conn.respond(response) // too late
+	}
+	if n := tcpWaiting.Load() - before; n != 0 {
+		t.Errorf("%d bytes are still counted after the connections have ended", n)
 	}
 }
 
