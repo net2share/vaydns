@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"log/slog"
 	"runtime"
+	"slices"
 	"sync"
 	"time"
 
@@ -94,6 +95,28 @@ func (t *Tunnel) listenLogger() logger {
 		return logrusLogger
 	}
 	return t.slogLogger()
+}
+
+// kindLimit is like rarely, for lines of several kinds: a new kind is logged soon, but
+// the number of lines does not grow with the number of kinds. See maxWarnKinds.
+type kindLimit struct {
+	mu    sync.Mutex
+	since time.Time
+	kinds []int // logged since then
+}
+
+// ok returns whether to log a line of this kind at the time now.
+func (l *kindLimit) ok(kind int, now time.Time) bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if now.Sub(l.since) >= errorLogInterval {
+		l.since, l.kinds = now, l.kinds[:0]
+	}
+	if len(l.kinds) >= maxWarnKinds || slices.Contains(l.kinds, kind) {
+		return false
+	}
+	l.kinds = append(l.kinds, kind)
+	return true
 }
 
 // rarely is for what would be logged again and again.

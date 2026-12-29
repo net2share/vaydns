@@ -240,6 +240,7 @@ func ExampleResolver_roundTripper() {
 	transport := http.DefaultTransport.(*http.Transport).Clone()
 	transport.ForceAttemptHTTP2 = true
 	transport.HTTP2 = &http.HTTP2Config{SendPingTimeout: 5 * time.Second, PingTimeout: 5 * time.Second}
+	transport.MaxResponseHeaderBytes = 256 << 10 // as the client's own, to limit what it keeps in memory
 	resolver.RoundTripper = transport
 }
 

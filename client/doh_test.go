@@ -78,6 +78,9 @@ func newDoHServer(t *testing.T, proto string, handler http.HandlerFunc) *dohServ
 		s.Start()
 	} else {
 		s.EnableHTTP2 = proto != "HTTP/1.1"
+		// A randomized hello can end up with a suite that HTTP/2 forbids. The
+		// server of Go would end such a connection, and the test would fail by chance.
+		s.Config.HTTP2 = &http.HTTP2Config{PermitProhibitedCipherSuites: true}
 		s.StartTLS()
 	}
 	t.Cleanup(s.Close)

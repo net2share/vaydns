@@ -628,6 +628,11 @@ func (c *DNSPacketConn) recvLoop(transport survive.Reader, tr *dnsTransport, add
 // messages that do not parse. While the network is down, every query fails.
 const networkErrorWarnInterval = 10 * time.Second
 
+// maxAnswerSize limits an answer over TCP, DoT and DoH. Our queries allow 4096 bytes, and
+// some resolvers fill an answer up a little beyond that to hide its size. If the queries
+// allow more one day, this must grow as well.
+const maxAnswerSize = 16 * 1024
+
 // isNetworkError reports whether err comes from the network, such as a missing
 // route, and not from the transport itself. Then the message is lost, but the
 // next ones may get through.
