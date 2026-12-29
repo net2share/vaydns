@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/binary"
 	"encoding/hex"
@@ -432,6 +433,10 @@ func newRelayBothWays(t *testing.T, server func() string, changeQuery, change fu
 			if err != nil {
 				return
 			}
+			// A late answer to a socket that is closed can come to this port: it is no query.
+			if n > 2 && query[2]&0x80 != 0 {
+				continue
+			}
 			wg.Go(func() {
 				conn, err := net.Dial("udp", server())
 				if err != nil {
@@ -439,12 +444,22 @@ func newRelayBothWays(t *testing.T, server func() string, changeQuery, change fu
 				}
 				defer conn.Close()
 				defer context.AfterFunc(t.Context(), func() { conn.Close() })()
-				conn.Write(changeQuery(query[:n]))
+				sent := changeQuery(query[:n])
+				conn.Write(sent)
 				conn.SetReadDeadline(time.Now().Add(5 * time.Second))
 				answer := make([]byte, 4096)
-				if n, err := conn.Read(answer); err == nil {
-					if answer = change(answer[:n]); answer != nil {
-						relay.WriteTo(answer, addr)
+				for {
+					n, err := conn.Read(answer)
+					if err != nil {
+						return
+					}
+					// The socket may have the port of an earlier query, also of another test,
+					// whose answer comes only now.
+					if isAnswerTo(answer[:n], sent) {
+						if answer = change(answer[:n]); answer != nil {
+							relay.WriteTo(answer, addr)
+						}
+						return
 					}
 				}
 			})
@@ -698,5 +713,71 @@ func TestQuietSessionAndAnotherServer(t *testing.T) {
 	time.Sleep(strays + 500*time.Millisecond)
 	if err := echo(conn); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// isAnswerTo reports whether response has the ID and the question of query. If one of
+// them cannot be parsed, as a test may want, it counts as an answer.
+func isAnswerTo(response, query []byte) bool {
+	r, err := dns.MessageFromWireFormat(response)
+	q, errQuery := dns.MessageFromWireFormat(query)
+	return err != nil || errQuery != nil || r.ID == q.ID && slices.EqualFunc(r.Question, q.Question,
+		func(a, b dns.Question) bool { return a.Name.String() == b.Name.String() })
+}
+
+// The answer to another query does not go through a relay, and an answer that comes to
+// it is no query, so that no test takes the message of another one for its own.
+func TestRelayLeavesOtherAnswers(t *testing.T) {
+	server, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { server.Close() })
+	message := func(id uint16, name string) []byte {
+		n, err := dns.ParseName(name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		m := dns.Message{ID: id, Question: []dns.Question{{Name: n, Type: dns.RRTypeTXT, Class: dns.ClassIN}}}
+		p, err := m.WireFormat()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	go func() {
+		p := make([]byte, 4096)
+		n, addr, err := server.ReadFrom(p)
+		if err != nil {
+			return
+		}
+		server.WriteTo(message(2, "a.t.example.com"), addr) // another ID
+		server.WriteTo(message(1, "b.t.example.com"), addr) // another name
+		server.WriteTo(p[:n], addr)
+	}()
+	queries := make(chan []byte, 2)
+	conn, err := net.Dial("udp", newRelayBothWays(t, func() string { return server.LocalAddr().String() },
+		func(p []byte) []byte { queries <- bytes.Clone(p); return p }, func(p []byte) []byte { return p }))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	query := message(1, "a.t.example.com")
+	conn.SetDeadline(time.Now().Add(time.Minute))
+	response := message(3, "c.t.example.com")
+	response[2] |= 0x80
+	if _, err := conn.Write(response); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := conn.Write(query); err != nil {
+		t.Fatal(err)
+	}
+	got := make([]byte, 4096)
+	n, err := conn.Read(got)
+	if err != nil || !bytes.Equal(got[:n], query) {
+		t.Errorf("got %x, %v; expected %x", got[:n], err, query)
+	}
+	if first := <-queries; !bytes.Equal(first, query) || len(queries) > 0 {
+		t.Error("the relay has taken an answer for a query")
 	}
 }
