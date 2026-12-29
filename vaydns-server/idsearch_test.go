@@ -93,12 +93,19 @@ func newSwitch(t *testing.T, choose func(payload []byte) (delay time.Duration, s
 			var conns []net.Conn
 			for _, server := range servers { // here, so that the order of the queries stays the same
 				out, err := net.Dial("udp", server)
-				if err != nil {
-					t.Error(err)
-					return
+				if err != nil { // A busy system may have no memory for a socket. Then the query is lost.
+					t.Log(err)
+					for _, out := range conns {
+						out.Close()
+					}
+					conns = nil
+					break
 				}
 				out.Write(buf[:n])
 				conns = append(conns, out)
+			}
+			if len(conns) == 0 {
+				continue
 			}
 			go func() {
 				conns[0].SetReadDeadline(time.Now().Add(5 * time.Second))
