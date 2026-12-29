@@ -418,20 +418,27 @@ func newRelayBothWays(t *testing.T, server func() string, changeQuery, change fu
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { relay.Close() })
-	go func() {
+	// Nothing goes on after the test: when the server has stopped, a new socket may get its port, and
+	// would take its own query for the answer.
+	var wg sync.WaitGroup
+	t.Cleanup(func() {
+		relay.Close()
+		wg.Wait()
+	})
+	wg.Go(func() {
 		for {
 			query := make([]byte, 4096)
 			n, addr, err := relay.ReadFrom(query)
 			if err != nil {
 				return
 			}
-			go func() {
+			wg.Go(func() {
 				conn, err := net.Dial("udp", server())
 				if err != nil {
 					return
 				}
 				defer conn.Close()
+				defer context.AfterFunc(t.Context(), func() { conn.Close() })()
 				conn.Write(changeQuery(query[:n]))
 				conn.SetReadDeadline(time.Now().Add(5 * time.Second))
 				answer := make([]byte, 4096)
@@ -440,9 +447,9 @@ func newRelayBothWays(t *testing.T, server func() string, changeQuery, change fu
 						relay.WriteTo(answer, addr)
 					}
 				}
-			}()
+			})
 		}
-	}()
+	})
 	return relay.LocalAddr().String()
 }
 
