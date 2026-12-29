@@ -200,7 +200,9 @@ func forgedInfoMilestone(total uint64) bool {
 // receiving a response, we ignore the ID.
 type DNSPacketConn struct {
 	clientID   turbotunnel.ClientID // of the next query; only sendLoop uses it
-	search     *idSearch            // for the size of the ClientID, or nil
+	filler     bool                 // whether the packet in it gets one; the same
+	fillers    fillers
+	search     *idSearch // for the size of the ClientID, or nil
 	wireConfig turbotunnel.WireConfig
 	domain     dns.Name
 	// rrType is the DNS record type used for downstream data (TXT, NULL, CNAME,
@@ -474,6 +476,27 @@ func tunnelPayload(resp *dns.Message, domain dns.Name, rrType uint16) ([]byte, e
 	return payload, nil
 }
 
+// answered tells fillers which query the server has answered with resp.
+func (c *DNSPacketConn) answered(resp *dns.Message) {
+	name := resp.Answer[0].Name
+	if len(resp.Question) > 0 {
+		name = resp.Question[0].Name
+	}
+	sizes := []int{c.wireConfig.ClientIDSize}
+	if c.search != nil {
+		sizes = []int{DefaultClientIDSize, oldClientIDSize}
+	}
+	labels, ok := name.TrimSuffix(c.domain)
+	if !ok {
+		return
+	}
+	query, err := base32Encoding.DecodeString(string(bytes.ToUpper(bytes.Join(labels, nil))))
+	if err != nil {
+		return
+	}
+	c.fillers.answered(query, DNSNameCapacity(c.domain, c.maxQnameLen, c.maxNumLabels), c.wireConfig.IsDnstt(), sizes...)
+}
+
 // nextPacket reads the next length-prefixed packet from r. It returns a nil
 // error only when a complete packet was read. It returns io.EOF only when there
 // were 0 bytes remaining to read from r. It returns io.ErrUnexpectedEOF when
@@ -556,6 +579,7 @@ func (c *DNSPacketConn) recvLoop(transport survive.Reader, tr *dnsTransport, add
 			if live := c.live.Load(); live != nil {
 				live.answered()
 			}
+			c.answered(&resp)
 		} else {
 			path.unusable(dns.RcodeNoError)
 		}
@@ -639,11 +663,13 @@ func chunks(p []byte, n int) [][]byte {
 // transport.WriteTo(query, addr).
 //
 // VayDNS encoding format:
-//   - Data query:  [ClientID:N][DataLen:1][Data]
+//   - Data query:  [ClientID:N][Filler][DataLen:1][Data]
 //   - Poll query:  [ClientID:N][Nonce:4]  (4 random bytes for cache busting)
 //
+// The filler is a zero byte, or missing, see fillers.
+//
 // dnstt compatibility encoding format (with -dnstt-compat):
-//   - Data query:  [ClientID:8][PaddingPrefix:224+3][Padding:3][DataLen:1][Data]
+//   - Data query:  [ClientID:8][PaddingPrefix:224+n][Padding:n][DataLen:1][Data], n is 3, or 2 instead of a filler
 //   - Poll query:  [ClientID:8][PaddingPrefix:224+8][Padding:8]
 //
 // The encoded bytes are base32-encoded, split into 63-byte labels, and
@@ -688,17 +714,19 @@ func (c *DNSPacketConn) send(transport net.PacketConn, p []byte, addr net.Addr) 
 		var buf bytes.Buffer
 		buf.Write(c.clientID.Bytes())
 		if len(p) > 0 {
+			if len(p) > c.wireConfig.MaxDataLen() {
+				return fmt.Errorf("too long")
+			}
 			if c.wireConfig.IsDnstt() {
-				// dnstt data: [ClientID][PaddingPrefix:224+3][Padding:3][DataLen:1][Data]
-				if len(p) > c.wireConfig.MaxDataLen() {
-					return fmt.Errorf("too long")
+				// dnstt data: [ClientID][PaddingPrefix:224+n][Padding:n][DataLen:1][Data]
+				n := 3
+				if c.filler {
+					n--
 				}
-				buf.WriteByte(224 + 3)
-				io.CopyN(&buf, rand.Reader, 3)
-			} else {
-				if len(p) > c.wireConfig.MaxDataLen() {
-					return fmt.Errorf("too long")
-				}
+				buf.WriteByte(224 + byte(n))
+				io.CopyN(&buf, rand.Reader, int64(n))
+			} else if room := encodedCapacity*5/8 - buf.Len() - 1 - len(p); c.filler && room > 0 {
+				buf.WriteByte(0)
 			}
 			buf.WriteByte(byte(len(p)))
 			buf.Write(p)
@@ -880,6 +908,7 @@ func (c *DNSPacketConn) sendLoop() {
 		}
 		pollTimer.Reset(pollDelay)
 
+		c.filler = c.fillers.use(p)
 		if c.search != nil {
 			id, other := c.search.next(p)
 			c.clientID = id

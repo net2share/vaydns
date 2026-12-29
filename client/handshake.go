@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -276,7 +277,7 @@ func (timeoutError) Is(target error) bool { return target == os.ErrDeadlineExcee
 // It sets a deadline before the handshake and clears it after, so the
 // deadline does not affect subsequent reads/writes on the connection. The error
 // wraps errPaused while the client waits for a DoH resolver, that of resolverConn.
-func noiseHandshake(conn *kcp.UDPSession, resolverConn net.PacketConn, pubkey []byte, timeout time.Duration) (io.ReadWriteCloser, error) {
+func noiseHandshake(conn kcpConn, resolverConn net.PacketConn, pubkey []byte, timeout time.Duration) (io.ReadWriteCloser, error) {
 	conn.SetDeadline(time.Now().Add(timeout))
 	rw, err := noise.NewClient(conn, pubkey)
 	conn.SetDeadline(time.Time{}) // clear deadline
@@ -309,6 +310,17 @@ func untilDone(ctx context.Context, conn io.Closer, f func() error) error {
 	return err
 }
 
+// kcpConn is the connection of KCP for the Noise channel, with at most maxData bytes of data in a
+// packet.
+type kcpConn struct {
+	*kcp.UDPSession
+	maxData int
+}
+
+func (c kcpConn) Write(p []byte) (int, error) {
+	return c.WriteBuffers(slices.Collect(slices.Chunk(p, c.maxData)))
+}
+
 // createSession creates a session over tr. It gives up when ctx is done. started is called
 // when the handshake begins.
 func (t *Tunnel) createSession(ctx context.Context, tr *transport, mtu int, started func(*pathStats, *liveness)) (*session, error) {
@@ -324,7 +336,7 @@ func (t *Tunnel) createSession(ctx context.Context, tr *transport, mtu int, star
 	started(path, live)
 	var rw io.ReadWriteCloser
 	err = untilDone(ctx, conn, func() (err error) {
-		rw, err = noiseHandshake(conn, tr.resolverConn, t.TunnelServer.decodedPubKey(), t.HandshakeTimeout)
+		rw, err = noiseHandshake(kcpConn{conn, t.maxData(tr.dnsPacketConn.domain, mtu)}, tr.resolverConn, t.TunnelServer.decodedPubKey(), t.HandshakeTimeout)
 		return err
 	})
 	if err != nil {

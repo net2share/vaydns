@@ -19,6 +19,7 @@ import (
 
 	"github.com/net2share/vaydns/client"
 	"github.com/net2share/vaydns/dns"
+	"github.com/net2share/vaydns/internal/kcpcheck"
 	"github.com/net2share/vaydns/noise"
 	"github.com/net2share/vaydns/turbotunnel"
 )
@@ -117,10 +118,22 @@ func newSwitch(t *testing.T, choose func(payload []byte) (delay time.Duration, s
 // uses2 is what the client logs when it finds an old server.
 const uses2 = "using client IDs of 2 bytes, because the server does not answer to those of 4 bytes"
 
-// worksWithBoth returns whether a query with 4 bytes also works with a server for 2: that
-// takes the third byte for the length of a packet, and skips the fourth.
+// worksWithBoth returns whether a query with 4 bytes also works with a server for 2. That takes the
+// third byte for the length of a packet, so it finds the real one if this is 1, or 2 before a
+// filler.
 func worksWithBoth(payload []byte) bool {
-	return idSizeOf(payload) == 4 && len(payload) > 4 && payload[2] == 1
+	if idSizeOf(payload) != 4 || len(payload) < 4 {
+		return false
+	}
+	for r := bytes.NewReader(payload[2:]); ; {
+		p, err := nextPacket(r)
+		if err != nil {
+			return false
+		}
+		if kcpcheck.Valid(p) {
+			return true
+		}
+	}
 }
 
 // The client finds the size that the server understands, over every kind of UDP connection.

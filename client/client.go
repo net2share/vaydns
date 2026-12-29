@@ -964,7 +964,8 @@ func (t *Tunnel) openKCP(tr *transport, mtu int) (*kcp.UDPSession, *liveness, er
 	live.setInterval(kcpInterval)
 	live.timeout = func() time.Duration { return time.Duration(conn.GetRTO()) * time.Millisecond }
 	live.conv.Store(conn.GetConv())
-	conn.SetStreamMode(true)
+	// Otherwise, KCP would fill up the packets that Write leaves shorter.
+	conn.SetStreamMode(false)
 	conn.SetWindowSize(t.effectiveKCPWindowSize(), t.effectiveKCPWindowSize())
 	if rc := conn.SetMtu(mtu); !rc {
 		conn.Close()
@@ -988,6 +989,10 @@ func (t *Tunnel) InitiateNoiseChannel() error {
 	t.applyDefaults()
 	err := t.checkNoise()
 	conn, resolverConn, used := t.kcpConn, t.resolverConn, t.noiseChannel != nil
+	maxData := 0
+	if conn != nil {
+		maxData = t.maxData(t.dnsPacketConn.domain, t.usedMTU)
+	}
 	t.mu.Unlock()
 	if err != nil {
 		return err
@@ -998,7 +1003,7 @@ func (t *Tunnel) InitiateNoiseChannel() error {
 	if used { // another handshake would break the session
 		return errors.New("KCP connection already has a noise channel")
 	}
-	rw, err := noiseHandshake(conn, resolverConn, t.TunnelServer.decodedPubKey(), t.HandshakeTimeout)
+	rw, err := noiseHandshake(kcpConn{conn, maxData}, resolverConn, t.TunnelServer.decodedPubKey(), t.HandshakeTimeout)
 	t.mu.Lock()
 	replaced := t.kcpConn != conn
 	if err == nil && !replaced {

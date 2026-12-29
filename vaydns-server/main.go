@@ -1098,6 +1098,18 @@ func recvLoop(domain dns.Name, dnsConn survive.Reader, ttConn *turbotunnel.Queue
 	}
 }
 
+// fillerLen is how many bytes an empty packet has in an answer.
+const fillerLen = 2
+
+// roomForFiller returns how many bytes shorter the packets of KCP must be, so that there is room
+// for a filler if answers of the record type can get one.
+func roomForFiller() int {
+	if nameBased(recordType) {
+		return fillerLen
+	}
+	return 0
+}
+
 // encodeResponsePayload encodes the downstream payload into the DNS response
 // Answer section using the record type from the query's Question.
 func encodeResponsePayload(rec *record, data []byte, domain dns.Name) error {
@@ -1361,7 +1373,15 @@ func sendLoop(dnsConn net.PacketConn, paths *clientPaths, ttConn *turbotunnel.Qu
 			timer.Stop()
 			rec.Answer.payload = bytes.Clone(payload.Bytes()) // without spare capacity
 			rec.Answer.ready = !tooSmall
-			paths.sent(rec.ClientID, rec.Answer.payload, time.Now())
+			before := paths.sent(rec.ClientID, rec.Answer.payload, time.Now())
+			if before%2 != 0 && nameBased(rec.Resp.Question[0].Type) {
+				// See fillers in the client: some networks drop messages with certain
+				// words, and the same data always gives the same letters. An empty packet,
+				// which is only its length, makes all letters after it other ones.
+				if p := append(make([]byte, fillerLen), rec.Answer.payload...); len(p) <= room && fits(p, room, recs, domain) {
+					rec.Answer.payload = p
+				}
+			}
 		}
 
 		for _, rec := range recs {
@@ -1663,9 +1683,10 @@ func run(privkey []byte, domain dns.Name, upstream string, dnsConn net.PacketCon
 		tcp = newTCPQueries(dnsListener, maxTCPConns, tcpTimeout)
 	}
 	answers, paths, names := newRecentAnswers(), newClientPaths(tcp), newShortNames()
-	sessions.mtu = func(id turbotunnel.ClientID) int { return sizes.mtu(paths.longestName(id)) }
+	filler := roomForFiller()
+	sessions.mtu = func(id turbotunnel.ClientID) int { return sizes.mtu(paths.longestName(id)) - filler }
 	go func() {
-		err := acceptSessions(ln, sessions, privkey, mtu, upstream, keepAlive, kcpWindowSize)
+		err := acceptSessions(ln, sessions, privkey, mtu-filler, upstream, keepAlive, kcpWindowSize)
 		if err != nil {
 			log.Warnf("accept sessions: %v", err)
 		}

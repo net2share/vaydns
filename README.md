@@ -164,6 +164,7 @@ The server acts as an authoritative nameserver, so you need a domain with an NS 
 - `tns` is the glue record pointing to your server's IP
 - `t` is the tunnel subdomain (keep it short to maximize payload space)
 - `tns` must **not** be a subdomain of `t`
+- Some networks silently drop DNS messages that contain certain words, for example names of well-known programs. With such a word in the domain, the tunnel does not work there. Choose a neutral one.
 
 Queries for `*.t.example.com` will now be forwarded to your tunnel server.
 
@@ -612,9 +613,11 @@ If the server uses any other size, set `-clientid-size` to the same. The log of 
 | Aspect | VayDNS (default) | dnstt / `-dnstt-compat` |
 | ------ | ---------------- | ----------------------- |
 | ClientID | 4 bytes | 8 bytes |
-| Data packet | `[ClientID][DataLen:1][Data]` | `[ClientID][224+3][Padding:3][DataLen:1][Data]` |
+| Data packet | `[ClientID][DataLen:1][Data]`, or `[ClientID][0][DataLen:1][Data]` | `[ClientID][224+3][Padding:3][DataLen:1][Data]`, or 2 instead of 3 |
 | Poll packet | `[ClientID][Nonce:4]` | `[ClientID][224+8][Padding:8]` |
 | Max data/query | 255 bytes | 223 bytes |
+
+**Repeated data.** The same data always gives the same name, and some networks silently drop queries with certain words in the name. So since v0.3.0, the client puts an empty packet (`[0]`) before every second packet (with `-dnstt-compat`, one byte less of padding instead). It does so in turns, also when the same data is sent again. All letters behind the client ID are other ones then. Servers skip empty packets. When a query has room for at most 8 bytes of data, full packets have no room for that, and repeated data looks the same.
 
 **Lost sessions.** Since v0.3.0, a server tells a client when it does not have its session, for example because the server was started again or has ended the session. This is the same in both modes:
 

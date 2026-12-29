@@ -74,8 +74,10 @@ func TestIDSizeOf(t *testing.T) {
 		for _, p := range kcpPackets(rng, mtu) {
 			for _, size := range []int{2, 4} {
 				rng.Read(id)
-				if got := idSizeOf(dataPayload(string(id[:size]), p)); got != size {
-					t.Fatalf("%d instead of %d bytes, ID %x, packet %x", got, size, id[:size], p)
+				for _, filler := range []string{"", "\x00"} {
+					if got := idSizeOf(dataPayload(string(id[:size])+filler, p)); got != size {
+						t.Fatalf("%d instead of %d bytes, ID %x, filler %x, packet %x", got, size, id[:size], filler, p)
+					}
 				}
 				poll := make([]byte, size+4)
 				rng.Read(poll)
@@ -326,6 +328,7 @@ func TestIDSizeWarning(t *testing.T) {
 		{4, dataPayload("abc", packet), "client IDs of 3 bytes cannot connect: the server accepts 4 bytes"},
 		{3, dataPayload("abcd", packet), "client IDs of 4 bytes cannot connect: the server accepts 3 bytes"},
 		{0, dataPayload("abcdefgh\xe3xyz", packet), "a dnstt client cannot connect: the server needs -dnstt-compat"},
+		{0, dataPayload("abcdefgh\xe2xy", packet), "a dnstt client cannot connect: the server needs -dnstt-compat"},
 	} {
 		expectOne(t, hook, &idSizeWarning, test.text, func() { check(test.idSize, test.payload) })
 		hook.Reset()
@@ -333,6 +336,7 @@ func TestIDSizeWarning(t *testing.T) {
 	// None for clients that can connect, and for queries that say nothing about the size.
 	for _, payload := range [][]byte{
 		dataPayload("ab", packet), dataPayload("abcd", packet), []byte("abcdef"), []byte("abcdefgh"),
+		dataPayload("ab\x00", packet), dataPayload("abcd\x00", packet), // with a filler
 		[]byte("abc1234"), dataPayload("abcd", packet)[:20], bytes.Repeat([]byte{0xff}, 151), bytes.Repeat([]byte{0}, 151),
 	} {
 		check(0, payload)
