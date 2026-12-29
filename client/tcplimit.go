@@ -163,7 +163,8 @@ const (
 )
 
 // How many new connections there may be beside others: at once, and then per second. So there
-// are at most about 30 in a minute, and 5 in a second.
+// are at most about 30 in a minute, and 5 in a second. When one that is to compare hangs, the other
+// attempts beside it do not count, see dialFunc.to.
 const (
 	minuteBurst, minuteRate = 20.0, 12.0 / 60
 	secondBurst, secondRate = 3.0, 2.0 // see nextRefused
@@ -178,6 +179,9 @@ const (
 
 	// After a refused one, there are none for so long, and then for twice the time.
 	nextRetry = 10 * time.Second
+
+	// See dialPause.
+	minDialPause = 2 * time.Second
 )
 
 // purpose is why there should be a new connection beside others.
@@ -223,6 +227,14 @@ func (l *tcpLimit) newPath(took time.Duration) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	l.fastest, l.dialed = 0, took
+}
+
+// dialPause returns after which time another attempt to connect may be better than the last one. A
+// single packet that gets lost takes a second.
+func (l *tcpLimit) dialPause() time.Duration {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return max(3*l.dialed, minDialPause)
 }
 
 // silence returns after which time without an answer a connection with so many messages under

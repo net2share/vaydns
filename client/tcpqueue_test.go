@@ -112,10 +112,10 @@ func TestForeignCodeWithoutLock(t *testing.T) {
 // could be opened in its place, and there would be more than the maximum.
 func TestEachConnectionCounts(t *testing.T) {
 	t.Parallel()
-	dial := func(context.Context) (net.Conn, error) {
+	dial := func(context.Context, bool) (net.Conn, time.Duration, error) {
 		conn, other := net.Pipe()
 		t.Cleanup(func() { other.Close() })
-		return conn, nil
+		return conn, 0, nil
 	}
 	limit := newTCPLimit(maxTCPConns, true)
 	limit.conns, limit.until = 1000, time.Now().Add(time.Hour) // So watch closes none of them.

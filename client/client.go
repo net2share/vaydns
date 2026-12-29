@@ -119,9 +119,9 @@ type Resolver struct {
 	// environment is not used.
 	//
 	// ctx is only for opening the connection. It ends after 30 seconds, or 10 for
-	// "udp", or when the tunnel is closed, and also as soon as DialContext has
-	// returned. Calls can overlap. DialContext cannot be combined with DialerControl
-	// or, for DoH, with RoundTripper.
+	// "udp", when another call was faster, or when the tunnel is closed, and also as
+	// soon as DialContext has returned. Calls can overlap. DialContext cannot be
+	// combined with DialerControl or, for DoH, with RoundTripper.
 	DialContext func(ctx context.Context, network, address string) (net.Conn, error)
 
 	// Open, if set, opens a transport of the program that is used instead of ours. It

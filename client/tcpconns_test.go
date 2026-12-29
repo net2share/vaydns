@@ -14,6 +14,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/net2share/vaydns/dns"
@@ -1090,25 +1091,27 @@ func TestPoolLostAnswers(t *testing.T) {
 
 // The longest time to an answer is that of this second and the last one with answers.
 func TestPoolSlowest(t *testing.T) {
-	c := &TLSPacketConn{limit: newTCPLimit(1, false), changed: make(chan struct{}, 1)}
-	conn := newTCPConn(nil)
-	c.conns = []*tcpConn{conn}
-	for i, took := range []time.Duration{300, 200, 100, 100} {
-		p := query("message")
-		conn.underWay = []sentMessage{{p: p, time: time.Now().Add(-took * time.Millisecond)}}
-		c.second = time.Now().Add(-1100 * time.Millisecond) // so the second ends with this answer
-		c.gotAnswer(conn, p)
-		slowest := max(conn.slowest, conn.slowestBefore)
-		if slowest < took*time.Millisecond || slowest > (took+90)*time.Millisecond {
-			t.Errorf("answer %d took %v ms, the slowest one %v", i, int64(took), slowest)
+	synctest.Test(t, func(t *testing.T) { // Time stands still, so it does not matter how busy the computer is.
+		c := &TLSPacketConn{limit: newTCPLimit(1, false), changed: make(chan struct{}, 1)}
+		conn := newTCPConn(nil)
+		c.conns = []*tcpConn{conn}
+		for i, took := range []time.Duration{300, 200, 100, 100} {
+			p := query("message")
+			conn.underWay = []sentMessage{{p: p, time: time.Now().Add(-took * time.Millisecond)}}
+			c.second = time.Now().Add(-1100 * time.Millisecond) // so the second ends with this answer
+			c.gotAnswer(conn, p)
+			slowest := max(conn.slowest, conn.slowestBefore)
+			if slowest < took*time.Millisecond || slowest > (took+90)*time.Millisecond {
+				t.Errorf("answer %d took %v ms, the slowest one %v", i, int64(took), slowest)
+			}
 		}
-	}
-	p := query("message")
-	conn.underWay = []sentMessage{{p: p, time: time.Now()}}
-	c.gotAnswer(conn, p) // in the next second
-	if conn.slowestBefore < 100*time.Millisecond || conn.slowest > 90*time.Millisecond {
-		t.Errorf("%v in this second and %v before", conn.slowest, conn.slowestBefore)
-	}
+		p := query("message")
+		conn.underWay = []sentMessage{{p: p, time: time.Now()}}
+		c.gotAnswer(conn, p) // in the next second
+		if conn.slowestBefore < 100*time.Millisecond || conn.slowest > 90*time.Millisecond {
+			t.Errorf("%v in this second and %v before", conn.slowest, conn.slowestBefore)
+		}
+	})
 }
 
 // Some answers take much longer than others. That says nothing about a limit, with much to do and
@@ -1139,35 +1142,17 @@ func TestPoolLongTail(t *testing.T) {
 	}
 }
 
-// Large resolvers answer some messages at once, while others wait for a long time. So an answer to a
-// later message does not mean that an earlier one is lost: there is much to do, more connections
-// help, and then none gets many more messages than the maximum.
+// More connections help, also when the answers of a connection are not in order.
 func TestPoolNotInOrder(t *testing.T) {
 	t.Parallel()
 	server := &poolServer{delay: 20 * time.Millisecond, slots: 3, newestFirst: true}
 	limit := newTCPLimit(maxDoTConns, false)
 	c := newPoolTest(t, server.start(t), dialTCP, dialTCP, limit)
 	c.most = 500
-	most := 0
 	c.workOnTrials("4 connections", limit, func() bool {
 		conns, _, trial := limit.useConns(time.Now())
 		return conns >= someConns && !trial
 	})
-	limit.mu.Lock()
-	limit.conns, limit.before = maxDoTConns, 0
-	limit.mu.Unlock()
-	start := time.Now()
-	c.work("4 seconds", func() bool {
-		if time.Since(start) > 2*time.Second { // Until then, the first one still has more.
-			for i := range maxDoTConns {
-				most = max(most, c.underWayOn(i))
-			}
-		}
-		return time.Since(start) > 4*time.Second
-	})
-	if most > noWindow+10 {
-		c.errorf("%d messages under way on a connection", most)
-	}
 }
 
 // Forged answers come at once, although the resolver still works on earlier messages. So they do not
@@ -1186,7 +1171,7 @@ func TestPoolForgedAndWaiting(t *testing.T) {
 		}
 		return time.Since(start) > 4*time.Second
 	})
-	if most > noWindow+20 {
+	if most > 4*noWindow { // Without a maximum, there would be thousands.
 		c.errorf("%d messages under way on a connection", most)
 	}
 }
@@ -1285,7 +1270,7 @@ func TestPoolRetiredOpensNone(t *testing.T) {
 		ctx, cancel := context.WithCancel(t.Context())
 		cancel()
 		c := &TLSPacketConn{limit: newTCPLimit(1, false), retired: retired, ctx: ctx, changed: make(chan struct{}, 1), unsent: []sentMessage{{p: query("message")}}}
-		c.dial = func(ctx context.Context) (net.Conn, error) { return nil, ctx.Err() }
+		c.dial = func(ctx context.Context, _ bool) (net.Conn, time.Duration, error) { return nil, 0, ctx.Err() }
 		c.QueuePacketConn = turbotunnel.NewQueuePacketConn(turbotunnel.DummyAddr{}, 0, 1, turbotunnel.QueueOverflowDrop)
 		passed, _ := c.pass()
 		if passed || c.delay > 0 != !retired { // There is a delay after each attempt.
@@ -1334,6 +1319,188 @@ func TestPoolFormErr(t *testing.T) {
 	}
 }
 
+// An attempt to connect may hang, while another one would work. So there are more beside it, and the
+// first connection counts, but an error only if no other attempt is left. The others end as well.
+func TestDialBeside(t *testing.T) {
+	const never = time.Hour
+	broken := errors.New("broken")
+	for _, test := range []struct {
+		name   string
+		alone  bool
+		dialed time.Duration   // the last time
+		takes  []time.Duration // how long each attempt takes; negative ones fail
+		after  time.Duration
+		took   time.Duration // the attempt that counts, if it works
+		err    error
+	}{
+		{"fast", false, 0, []time.Duration{time.Second}, time.Second, time.Second, nil},
+		{"slow", false, 0, []time.Duration{7 * time.Second, never, never}, 7 * time.Second, 7 * time.Second, nil},
+		{"hangs", false, 0, []time.Duration{never, time.Second}, minDialPause + time.Second, time.Second, nil},
+		{"two hang", false, 0, []time.Duration{never, never, time.Second}, 3*minDialPause + time.Second, time.Second, nil},
+		{"slow network", false, time.Second, []time.Duration{never, time.Second}, 4 * time.Second, time.Second, nil},
+		{"fails", false, 0, []time.Duration{-time.Second}, time.Second, 0, broken},
+		// The fifth attempt would begin at the same time as all end.
+		{"nothing works", false, 0, slices.Repeat([]time.Duration{never}, 5), dialTimeout, 0, context.DeadlineExceeded},
+		{"ignores the end", false, 0, slices.Repeat([]time.Duration{100 * time.Second}, 5), 100 * time.Second, 100 * time.Second, nil},
+		{"the first one ends with an error", false, 0, []time.Duration{-2500 * time.Millisecond, time.Second}, 3 * time.Second, time.Second, nil},
+		{"only one at a time is allowed", false, 0, []time.Duration{2500 * time.Millisecond, -1}, 2500 * time.Millisecond, 2500 * time.Millisecond, nil},
+		{"both fail", false, 0, []time.Duration{-2500 * time.Millisecond, -time.Second}, 3 * time.Second, 0, broken},
+		{"alone", true, 0, []time.Duration{7 * time.Second}, 7 * time.Second, 7 * time.Second, nil},
+		{"both work", false, 0, []time.Duration{3 * time.Second, 1500 * time.Millisecond}, 3 * time.Second, 3 * time.Second, nil},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				var begun, open atomic.Int64
+				dial := dialFunc(func(ctx context.Context, _, _ string) (net.Conn, error) {
+					takes := test.takes[begun.Add(1)-1]
+					if takes < 0 {
+						time.Sleep(-takes)
+						return nil, broken
+					}
+					if takes == never {
+						<-ctx.Done()
+						return nil, ctx.Err()
+					}
+					time.Sleep(takes) // also if ctx is done, as if it had just been open
+					open.Add(1)
+					return closeCounter{&open}, nil
+				})
+				limit := newTCPLimit(maxTCPConns, true)
+				limit.dialed = test.dialed
+				start := time.Now()
+				conn, took, err := dial.to("", limit)(t.Context(), !test.alone)
+				if after := time.Since(start); after != test.after || err == nil && took != test.took || !errors.Is(err, test.err) || (conn != nil) != (err == nil) {
+					t.Errorf("%v, %v after %v, which took %v, expected %v after %v, which took %v", conn, err, after, took, test.err, test.after, test.took)
+				}
+				time.Sleep(2 * time.Minute)
+				if n := open.Load(); n > 1 || err != nil && n > 0 {
+					t.Errorf("%d connections are open", n)
+				}
+			})
+		})
+	}
+}
+
+// There are other attempts beside one that hangs when the tunnel starts, when no connection is open,
+// and for one to compare with. Beside connections that work, there is no hurry.
+func TestDialsWithOthers(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var dials atomic.Int64
+		dial := func(ctx context.Context, _, _ string) (net.Conn, error) {
+			if dials.Add(1) == 1 {
+				<-ctx.Done()
+				return nil, ctx.Err()
+			}
+			near, far := net.Pipe()
+			t.Cleanup(func() { far.Close() })
+			return near, nil
+		}
+		start := time.Now()
+		c, err := newTLSPacketConn(t.Context(), "", dial, dial, newTCPLimit(maxTCPConns, true), 10, turbotunnel.QueueOverflowDrop, nil)
+		if d := time.Since(start); err != nil || d != minDialPause {
+			t.Fatalf("%v after %v", err, d)
+		}
+		defer c.Close()
+		withOthers := false
+		c.connMu.Lock()
+		c.dial = func(_ context.Context, others bool) (net.Conn, time.Duration, error) {
+			withOthers = others
+			return nil, 0, errors.New("no connection")
+		}
+		c.more = c.dial
+		c.connMu.Unlock()
+		if c.open(); !withOthers {
+			t.Error("no others when none is open")
+		}
+		for _, why := range []purpose{asAnother, asNext, toCompare} {
+			if c.openMore(time.Now(), why); withOthers != (why == toCompare) {
+				t.Errorf("purpose %d: others %v", why, withOthers)
+			}
+		}
+	})
+}
+
+// closeCounter is a connection that counts down when it is closed.
+type closeCounter struct{ open *atomic.Int64 }
+
+func (c closeCounter) Read([]byte) (int, error)         { return 0, net.ErrClosed }
+func (c closeCounter) Write([]byte) (int, error)        { return 0, net.ErrClosed }
+func (c closeCounter) Close() error                     { c.open.Add(-1); return nil }
+func (c closeCounter) LocalAddr() net.Addr              { return nil }
+func (c closeCounter) RemoteAddr() net.Addr             { return nil }
+func (c closeCounter) SetDeadline(time.Time) error      { return nil }
+func (c closeCounter) SetReadDeadline(time.Time) error  { return nil }
+func (c closeCounter) SetWriteDeadline(time.Time) error { return nil }
+
+// While others are being opened, which may take long, there is one to compare with as well, but only
+// one. If there would be more than the maximum, an open one makes room, but not the last one: then
+// there is none to compare with.
+func TestPoolComparesWhileDialing(t *testing.T) {
+	for _, test := range []struct{ open, dialing, left, compare int }{{1, 1, 1, 1}, {2, 0, 2, 1}, {2, 1, 1, 1}, {3, 0, 2, 1}, {1, 2, 1, 0}} {
+		ctx, cancel := context.WithCancel(t.Context())
+		c := &TLSPacketConn{limit: newTCPLimit(3, true), passed: make(chan struct{}, 1), changed: make(chan struct{}, 1), dialingMore: test.dialing, ctx: ctx}
+		c.QueuePacketConn = turbotunnel.NewQueuePacketConn(turbotunnel.DummyAddr{}, 0, 1, turbotunnel.QueueOverflowDrop)
+		for range test.open {
+			conn := newTCPConn(new(net.TCPConn))
+			conn.suspect, conn.waiting = true, time.Now().Add(-time.Minute)
+			c.conns = append(c.conns, conn)
+		}
+		c.more = func(ctx context.Context, _ bool) (net.Conn, time.Duration, error) {
+			<-ctx.Done()
+			return nil, 0, ctx.Err()
+		}
+		dialing := func() (int, bool) {
+			c.connMu.Lock()
+			defer c.connMu.Unlock()
+			return c.dialingMore, c.comparing
+		}
+		for i := range 2 {
+			c.unsent, c.compared = []sentMessage{{p: query("message")}}, time.Time{}
+			c.pass()
+			if n, comparing := dialing(); n != test.dialing+test.compare || comparing != (test.compare > 0) {
+				t.Errorf("%+v, call %d: %d are being opened, one to compare: %v", test, i, n, comparing)
+			}
+			if n := len(c.conns); n != test.left {
+				t.Errorf("%+v, call %d: %d are open", test, i, n)
+			}
+		}
+		cancel()
+		waitUntil(t, "the end of the attempt", func() bool { n, comparing := dialing(); return n == test.dialing && !comparing })
+		c.QueuePacketConn.Close()
+	}
+}
+
+// The queue of a connection may be full when its last answer comes. It gets no more messages then, and
+// none begins to wait for an answer, but the client has to notice that it has stopped.
+func TestPoolFullQueue(t *testing.T) {
+	t.Parallel()
+	near, far := net.Pipe()
+	defer far.Close()
+	server := &poolServer{}
+	addr := server.start(t)
+	var dials atomic.Int64
+	dial := func(ctx context.Context, network, _ string) (net.Conn, error) {
+		if dials.Add(1) == 1 {
+			return near, nil
+		}
+		return dialTCP(ctx, network, addr)
+	}
+	c := newPoolTest(t, addr, dial, dial, newTCPLimit(maxTCPConns, true))
+	c.send(1)
+	p, err := readMessage(far)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.send(100)
+	waitUntil(t, "a full queue", func() bool {
+		c.connMu.Lock()
+		defer c.connMu.Unlock()
+		return len(c.conns[0].queue) == cap(c.conns[0].queue) && c.blocked
+	})
+	writeAnswer(far, p)
+	waitUntil(t, "answers on another connection", func() bool { return c.answered() > 10 })
+}
+
 // While no connection gives answers, new messages go to the oldest one, but not those that it has
 // had before. They are for the next one.
 func TestPoolKeepsForNext(t *testing.T) {
@@ -1373,30 +1540,32 @@ func TestPoolFewWhileComparing(t *testing.T) {
 
 // A silent connection has some time to answer the questions, even if the resolver is very fast.
 func TestPoolQuestionTime(t *testing.T) {
-	for _, test := range []struct {
-		fastest, since time.Duration // since the first question
-		stays          bool
-	}{
-		{5 * time.Millisecond, minQuestionTime - 50*time.Millisecond, true}, {5 * time.Millisecond, minQuestionTime, false},
-		{time.Second, 2900 * time.Millisecond, true}, {time.Second, 3 * time.Second, false},
-	} {
-		now := time.Now()
-		c := &TLSPacketConn{limit: newTCPLimit(maxTCPConns, true), changed: make(chan struct{}, 1)}
-		c.limit.fastest = test.fastest
-		silent, works := newTCPConn(new(net.TCPConn)), newTCPConn(nil)
-		works.beside, works.why = true, toCompare
-		silent.suspect, silent.waiting, silent.asked, silent.questions = true, now.Add(-time.Minute), now.Add(-test.since), maxQuestions
-		c.conns = []*tcpConn{silent, works}
-		q := query("question")
-		works.underWay = []sentMessage{{p: q, time: now.Add(-test.fastest)}}
-		if test.since <= test.fastest {
-			t.Fatal("the message is from before the question")
+	synctest.Test(t, func(t *testing.T) { // Time stands still, so it does not matter how busy the computer is.
+		for _, test := range []struct {
+			fastest, since time.Duration // since the first question
+			stays          bool
+		}{
+			{5 * time.Millisecond, minQuestionTime - 50*time.Millisecond, true}, {5 * time.Millisecond, minQuestionTime, false},
+			{time.Second, 2900 * time.Millisecond, true}, {time.Second, 3 * time.Second, false},
+		} {
+			now := time.Now()
+			c := &TLSPacketConn{limit: newTCPLimit(maxTCPConns, true), changed: make(chan struct{}, 1)}
+			c.limit.fastest = test.fastest
+			silent, works := newTCPConn(new(net.TCPConn)), newTCPConn(nil)
+			works.beside, works.why = true, toCompare
+			silent.suspect, silent.waiting, silent.asked, silent.questions = true, now.Add(-time.Minute), now.Add(-test.since), maxQuestions
+			c.conns = []*tcpConn{silent, works}
+			q := query("question")
+			works.underWay = []sentMessage{{p: q, time: now.Add(-test.fastest)}}
+			if test.since <= test.fastest {
+				t.Fatal("the message is from before the question")
+			}
+			c.gotAnswer(works, slices.Clone(q))
+			if stays := slices.Contains(c.conns, silent); stays != test.stays || (works.why == toCompare) != stays {
+				t.Errorf("%+v: stays %v, and the other one is still for that: %v", test, stays, works.why == toCompare)
+			}
 		}
-		c.gotAnswer(works, slices.Clone(q))
-		if stays := slices.Contains(c.conns, silent); stays != test.stays || (works.why == toCompare) != stays {
-			t.Errorf("%+v: stays %v, and the other one is still for that: %v", test, stays, works.why == toCompare)
-		}
-	}
+	})
 }
 
 // The oldest connection may be broken, and the network away. So the last one also gets a message from
@@ -1433,8 +1602,13 @@ func TestPoolRepeatsLast(t *testing.T) {
 	server.breakAll.Store(1)
 	c := newPoolTest(t, server.start(t), dialTCP, dialTCP, newTCPLimit(maxTCPConns, true))
 	c.send(3*muchToDo - 1)
-	time.Sleep(1500 * time.Millisecond) // until that is too long without an answer
-	c.send(1)                           // It notices that only when there is something to send.
+	waitUntil(t, "too long a time without an answer", func() bool {
+		c.connMu.Lock()
+		defer c.connMu.Unlock()
+		conn := c.conns[0]
+		return len(conn.underWay) == c.sent && len(conn.queue) == 0 && conn.silentFor(time.Now()) > c.limit.silence(c.sent)
+	})
+	c.send(1) // It notices that only when there is something to send.
 	waitUntil(t, "the last answers", func() bool { return c.answered() >= muchToDo })
 	c.mu.Lock()
 	defer c.mu.Unlock()

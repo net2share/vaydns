@@ -101,18 +101,19 @@ type TLSPacketConn struct {
 	// sendLoop and recvLoop take the messages out of the outgoing queue and
 	// put answers into the incoming one.
 	*turbotunnel.QueuePacketConn
-	addr   string                                      // of the resolver, for the log
-	dial   func(ctx context.Context) (net.Conn, error) // for a connection when there is none
-	more   func(ctx context.Context) (net.Conn, error) // for one beside others
-	limit  *tcpLimit                                   // how many, and how much on each
-	stats  *ForgedStats                                // has the logger, and counts errors; may be nil
-	ctx    context.Context                             // ends with Close
+	addr   string          // of the resolver, for the log
+	dial   openFunc        // for a connection when there is none
+	more   openFunc        // for one beside others
+	limit  *tcpLimit       // how many, and how much on each
+	stats  *ForgedStats    // has the logger, and counts errors; may be nil
+	ctx    context.Context // ends with Close
 	cancel context.CancelFunc
 
 	connMu      sync.Mutex
 	conns       []*tcpConn    // the open ones, the oldest first
 	dialing     bool          // whether dial is running
 	dialingMore int           // how many calls of more are running
+	comparing   bool          // whether one of them is toCompare
 	compared    time.Time     // when one was last opened because no other gave answers
 	compares    int           // how many since such a one has shown which are broken
 	delay       time.Duration // before the next call of dial
@@ -306,7 +307,7 @@ func newTLSPacketConn(connecting context.Context, addr string, dial, more dialFu
 	ctx, cancel := context.WithCancel(context.WithoutCancel(connecting)) // until Close
 	c := &TLSPacketConn{
 		addr:    addr,
-		dial:    dial.to(addr),
+		dial:    dial.to(addr, limit),
 		limit:   limit,
 		stats:   stats,
 		ctx:     ctx,
@@ -315,30 +316,78 @@ func newTLSPacketConn(connecting context.Context, addr string, dial, more dialFu
 		passed:  make(chan struct{}, 1),
 	}
 	if more != nil {
-		c.more = more.to(addr)
+		c.more = more.to(addr, limit)
 	}
 	// We do the first dial here, outside the goroutine, so that any
 	// immediate and permanent connection errors are reported directly to the
 	// caller of NewTLSPacketConn.
 	start := time.Now()
-	conn, err := c.dial(connecting)
+	conn, took, err := c.dial(connecting, true)
 	if err != nil {
 		cancel()
 		return nil, err
 	}
-	limit.newPath(time.Since(start))
+	limit.newPath(took)
 	c.QueuePacketConn = turbotunnel.NewQueuePacketConn(turbotunnel.DummyAddr{}, 0, queueSize, overflowMode)
 	c.add(conn, start, asAnother)
 	go c.sendLoop()
 	return c, nil
 }
 
-// to returns a function that dials addr, for at most dialTimeout.
-func (dial dialFunc) to(addr string) func(ctx context.Context) (net.Conn, error) {
-	return func(ctx context.Context) (net.Conn, error) {
+// openFunc opens a connection to the resolver, and returns how long that took. With others, there may be
+// other attempts beside one that hangs.
+type openFunc func(ctx context.Context, others bool) (net.Conn, time.Duration, error)
+
+// to returns a function that dials addr, for at most dialTimeout. An attempt can hang although another
+// one would work at once: the network has changed since it began, or a filter drops the packets of this
+// one connection. So there are others beside it after some time, and the first connection counts. An
+// error counts only when no other attempt is left: a resolver may refuse the second one, while the first
+// one only takes long.
+func (dial dialFunc) to(addr string, limit *tcpLimit) openFunc {
+	return func(ctx context.Context, others bool) (net.Conn, time.Duration, error) {
 		ctx, cancel := context.WithTimeout(ctx, dialTimeout)
 		defer cancel()
-		return dial(ctx, "tcp", addr)
+		type result struct {
+			conn net.Conn
+			took time.Duration
+			err  error
+		}
+		results := make(chan result)
+		try := func() {
+			start := time.Now()
+			conn, err := dial(ctx, "tcp", addr)
+			results <- result{conn, time.Since(start), err}
+		}
+		go try()
+		left, pause := 0, limit.dialPause() // left is how many there are beside the one waited for.
+		var next <-chan time.Time
+		if others {
+			next = time.After(pause)
+		}
+		for {
+			select {
+			case r := <-results:
+				if r.err != nil && left > 0 {
+					left--
+					continue
+				}
+				go func() {
+					for range left {
+						if late := <-results; late.err == nil {
+							late.conn.Close()
+						}
+					}
+				}()
+				return r.conn, r.took, r.err
+			case <-next:
+				pause *= 2
+				next = time.After(pause)
+				if ctx.Err() == nil { // The program may not look at ctx.
+					left++
+					go try()
+				}
+			}
+		}
 	}
 }
 
@@ -451,14 +500,15 @@ func (c *TLSPacketConn) pass() (passed bool, wait time.Duration) {
 	if working == 0 && slices.ContainsFunc(c.conns, isSuspect) {
 		// Another connection shows if they are broken or if there is no answer at all.
 		pause := min(minComparePause<<min(c.compares, 5), maxComparePause)
-		if c.dialingMore == 0 && !c.retired && now.Sub(c.compared) >= pause {
-			if len(c.conns) >= c.limit.maxConns {
+		if !c.comparing && !c.retired && now.Sub(c.compared) >= pause {
+			if len(c.conns) > 1 && len(c.conns)+c.dialingMore >= c.limit.maxConns {
 				c.drop(c.conns[0]) // to make room
 			}
 			if c.mayOpen(now, toCompare) {
 				c.compared = now
 				c.compares++
 				c.dialingMore++
+				c.comparing = true
 				go c.openMore(now, toCompare)
 			}
 		}
@@ -544,7 +594,15 @@ func (c *TLSPacketConn) choose(now time.Time, conns, use, life int, trial bool) 
 		if window == 0 || most > 0 && window > most {
 			window = most
 		}
-		if window > 0 && underWay >= window || len(conn.queue) == cap(conn.queue) {
+		if len(conn.queue) == cap(conn.queue) {
+			if conn.waiting.IsZero() {
+				// The last answer has come since it was full. As it gets no more messages, nothing else
+				// would notice that it has stopped.
+				conn.waiting = now
+			}
+			continue
+		}
+		if window > 0 && underWay >= window {
 			continue
 		}
 		if rate > 0 {
@@ -627,14 +685,14 @@ func (c *TLSPacketConn) sendAgain(conn *tcpConn) {
 // open opens a connection when there is none.
 func (c *TLSPacketConn) open() {
 	start := time.Now()
-	conn, err := c.dial(c.ctx)
+	conn, took, err := c.dial(c.ctx, true)
 	now := time.Now()
 	c.connMu.Lock()
 	c.dialing = false
 	delay, used := c.delay, false
 	if err == nil {
 		c.delay = min(delay, maxReconnectDelay)
-		c.limit.newPath(now.Sub(start))
+		c.limit.newPath(took)
 		used = c.use(conn, start, asNext) // There was none, so it is not one more, even if there is one now.
 	} else {
 		c.notBefore = now.Add(delay)
@@ -651,9 +709,10 @@ func (c *TLSPacketConn) open() {
 
 // openMore opens a connection beside others. begun is when that was decided.
 func (c *TLSPacketConn) openMore(begun time.Time, why purpose) {
-	conn, err := c.more(c.ctx)
+	conn, _, err := c.more(c.ctx, why == toCompare) // Else the others usually still work.
 	c.connMu.Lock()
 	c.dialingMore--
+	c.comparing = c.comparing && why != toCompare
 	used := err == nil && c.use(conn, begun, why)
 	others := slices.ContainsFunc(c.conns, func(conn *tcpConn) bool { return !conn.suspect })
 	working := c.working()
