@@ -444,7 +444,8 @@ func (rt *utlsRoundTripper) makeRoundTripper(req *http.Request) (http.RoundTripp
 				return dialTLSContext(ctx, network, addr)
 			},
 			// Like http.DefaultTransport.
-			IdleConnTimeout: 90 * time.Second,
+			IdleConnTimeout:   90 * time.Second,
+			MaxHeaderListSize: maxHeaderBytes,
 		}, nil
 	default:
 		// With http.Transport, copy important default fields from
@@ -455,7 +456,8 @@ func (rt *utlsRoundTripper) makeRoundTripper(req *http.Request) (http.RoundTripp
 			// The program has replaced http.DefaultTransport by something
 			// that cannot use our connections. These are the limits that
 			// newDoHTransport sets.
-			tr = &http.Transport{MaxConnsPerHost: 2 * requestsPerConn, IdleConnTimeout: 90 * time.Second}
+			tr = &http.Transport{MaxConnsPerHost: 2 * requestsPerConn, IdleConnTimeout: 90 * time.Second,
+				MaxResponseHeaderBytes: maxHeaderBytes}
 		}
 		tr.DialTLSContext = dialTLSContext
 		// Through a proxy, http.Transport does not call DialTLSContext for the

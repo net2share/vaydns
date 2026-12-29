@@ -109,6 +109,8 @@ type TLSPacketConn struct {
 	ctx    context.Context // ends with Close
 	cancel context.CancelFunc
 
+	sizeWarning rarely // about answers above maxAnswerSize
+
 	connMu      sync.Mutex
 	conns       []*tcpConn    // the open ones, the oldest first
 	dialing     bool          // whether dial is running
@@ -981,6 +983,13 @@ func (c *TLSPacketConn) recvLoop(conn *tcpConn) error {
 			return err
 		}
 		c.gotAnswer(conn, p)
+		if len(p) > maxAnswerSize {
+			c.stats.pathStats().failed(errAnswerTooLong) // for Connect
+			if c.sizeWarning.ok() {
+				c.stats.logger().Warnf("dropped an answer of %d bytes from the resolver at %s, more than %d", len(p), c.addr, maxAnswerSize)
+			}
+			continue
+		}
 		c.QueuePacketConn.QueueIncoming(p, turbotunnel.DummyAddr{})
 	}
 }

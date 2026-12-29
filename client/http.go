@@ -17,6 +17,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/net2share/vaydns/dns"
 	"github.com/net2share/vaydns/turbotunnel"
@@ -102,10 +104,28 @@ var errPaused = errors.New("the client waits for the DoH resolver, which has ref
 // requests get the same error at the same time.
 const errorLogInterval = 10 * time.Second
 
+// maxHeaderBytes limits the header of an HTTP response. It is what Chrome accepts, and far
+// more than a resolver sends.
+const maxHeaderBytes = 256 * 1024
+
+// In each errorLogInterval, there is at most one warning for each kind of response without a
+// DNS message, such as a status code, and at most maxWarnKinds of them, because every
+// request may get one. maxLogText limits what such a line repeats of a status or a header
+// of the response, and maxErrorText the text of an error, whose end often says what is wrong.
+const (
+	maxWarnKinds = 4
+	maxLogText   = 200
+	maxErrorText = 500
+)
+
+var errAnswerTooLong = fmt.Errorf("got an answer of more than %d bytes from the resolver", maxAnswerSize)
+
 // dohLimit remembers that a DoH resolver has refused a request. A Tunnel keeps it
 // when it connects to the resolver again.
 type dohLimit struct {
 	urlString string // the resolver
+
+	warnings kindLimit // about its responses
 
 	lock     sync.Mutex
 	refusals backOff
@@ -321,6 +341,9 @@ func newLoggingDoHTransport(dial dialFunc, log logger) http.RoundTripper {
 	if tr.IdleConnTimeout == 0 {
 		tr.IdleConnTimeout = 90 * time.Second // as in Go's default
 	}
+	if tr.MaxResponseHeaderBytes == 0 {
+		tr.MaxResponseHeaderBytes = maxHeaderBytes
+	}
 	return tr
 }
 
@@ -346,6 +369,43 @@ func hideURL(err error) error {
 		host = u.Scheme + "://" + u.Host
 	}
 	return fmt.Errorf("%s %s: %w", urlErr.Op, host, urlErr.Err)
+}
+
+// cutText cuts a text from a response, which can be very long, after n bytes.
+func cutText(s string, n int) string {
+	if len(s) > n {
+		return s[:n] + "..."
+	}
+	return s
+}
+
+// readableText is cutText for a text that is logged without quotes. A resolver, or somebody on
+// the way, can put control characters into it.
+func readableText(s string, n int) string {
+	s = cutText(s, n)
+	if !utf8.ValidString(s) || strings.ContainsFunc(s, func(r rune) bool { return !unicode.IsPrint(r) }) {
+		quoted := strconv.Quote(s) // keeps letters of other languages
+		return quoted[1 : len(quoted)-1]
+	}
+	return s
+}
+
+// readableError is an error with a text that readableText has changed.
+type readableError struct {
+	err  error
+	text string
+}
+
+func (e *readableError) Error() string { return e.text }
+
+func (e *readableError) Unwrap() error { return e.err }
+
+// readable returns err with a text as readableText returns it.
+func readable(err error) error {
+	if text := readableText(err.Error(), maxErrorText); text != err.Error() {
+		return &readableError{err, text}
+	}
+	return err
 }
 
 // checkRedirect follows redirects like http.Client does by default, but not one from
@@ -558,9 +618,9 @@ func (c *HTTPPacketConn) send(conn *dohConn, p []byte) (int, error) {
 			c.limit.answered(now, failure)
 		}
 		if errors.Is(err, errPlainRedirect) {
-			c.stats.pathStats().httpError(err)
+			c.stats.pathStats().httpError(readable(hideURL(err)))
 		}
-		return 0, hideURL(err)
+		return 0, readable(hideURL(err))
 	}
 	defer resp.Body.Close()
 
@@ -579,11 +639,15 @@ func (c *HTTPPacketConn) send(conn *dohConn, p []byte) (int, error) {
 		c.limit.lock.Unlock()
 		ct := resp.Header.Get("Content-Type")
 		if mt, _, _ := mime.ParseMediaType(ct); mt != "application/dns-message" {
-			err := &httpAnswerError{resp.StatusCode, fmt.Sprintf("unknown HTTP response Content-Type %+q", ct)}
+			err := &httpAnswerError{resp.StatusCode, fmt.Sprintf("unknown HTTP response Content-Type %+q", cutText(ct, maxLogText))}
 			c.stats.pathStats().httpError(err)
 			return resp.ProtoMajor, err
 		}
-		body, err := io.ReadAll(io.LimitReader(resp.Body, 64000))
+		// One byte more shows that it is too long. The limit counts after decompression.
+		body, err := io.ReadAll(io.LimitReader(resp.Body, maxAnswerSize+1))
+		if len(body) > maxAnswerSize {
+			return resp.ProtoMajor, errAnswerTooLong
+		}
 		if err == nil {
 			if len(body) > 3 {
 				// Some resolvers have such an answer for requests above a limit.
@@ -606,7 +670,8 @@ func (c *HTTPPacketConn) send(conn *dohConn, p []byte) (int, error) {
 		// Ignore err != nil; don't report an error if we at least
 		// managed to send.
 	default:
-		c.stats.pathStats().httpError(&httpAnswerError{resp.StatusCode, "HTTP status " + resp.Status})
+		status := cutText(resp.Status, maxLogText)
+		c.stats.pathStats().httpError(&httpAnswerError{resp.StatusCode, "HTTP status " + readableText(resp.Status, maxLogText)})
 		// We primarily are thinking of 429 Too Many Requests here, but
 		// any other unexpected response codes will also cause us to
 		// rate-limit ourselves and emit a log message.
@@ -617,14 +682,18 @@ func (c *HTTPPacketConn) send(conn *dohConn, p []byte) (int, error) {
 			var err error
 			retryAfter, err = parseRetryAfter(value, now)
 			if err != nil {
-				log.Warnf("cannot parse Retry-After value %+q", value)
+				warnf := log.Debugf
+				if c.limit.warnings.ok(0, now) { // no status code is 0
+					warnf = log.Warnf
+				}
+				warnf("cannot parse Retry-After value %+q", cutText(value, maxLogText))
 			}
 		}
 		if code := resp.StatusCode; (code == http.StatusBadGateway || code == http.StatusGatewayTimeout) &&
 			retryAfter.IsZero() && now.Sub(start) >= quickAnswer {
 			// The resolver has got no answer to our query. Any query
 			// can get lost, so that is no reason to slow down.
-			log.Debugf("got %+q", resp.Status)
+			log.Debugf("got %+q", status)
 			return resp.ProtoMajor, nil
 		}
 		c.limit.refused(now)
@@ -653,18 +722,22 @@ func (c *HTTPPacketConn) send(conn *dohConn, p []byte) (int, error) {
 		}
 		// Not while logging: a log hook of the program may connect again.
 		c.limit.lock.Unlock()
+		warnf := log.Debugf
+		if c.limit.warnings.ok(resp.StatusCode, now) {
+			warnf = log.Warnf
+		}
 		switch {
 		case pause < 0:
-			log.Warnf("got %+q, but Retry-After is %v in the past",
-				resp.Status, now.Sub(retryAfter))
+			warnf("got %+q, but Retry-After is %v in the past",
+				status, now.Sub(retryAfter))
 		case pause < running:
-			log.Warnf("got %+q, but Retry-After is %v earlier than already received Retry-After",
-				resp.Status, running-pause)
+			warnf("got %+q, but Retry-After is %v earlier than already received Retry-After",
+				status, running-pause)
 		case pause < wait:
-			log.Warnf("got %+q; ceasing sending for %v (the resolver asked for %v)",
-				resp.Status, pause, wait.Round(time.Second))
+			warnf("got %+q; ceasing sending for %v (the resolver asked for %v)",
+				status, pause, wait.Round(time.Second))
 		default:
-			log.Warnf("got %+q; ceasing sending for %v", resp.Status, pause)
+			warnf("got %+q; ceasing sending for %v", status, pause)
 		}
 	}
 
