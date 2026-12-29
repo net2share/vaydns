@@ -1,5 +1,5 @@
 .\" https://man.openbsd.org/mdoc.7
-.Dd 2026-12-27
+.Dd 2026-12-29
 .Dt VAYDNS-CLIENT 1
 .Os
 .
@@ -41,8 +41,12 @@ The DNS messages may be carried over
 DNS over HTTPS,
 DNS over TLS,
 or plaintext DNS over UDP or TCP.
-The client automatically reconnects with exponential backoff
-when a session fails.
+The client keeps a session in outages of up to about 15 seconds.
+When a session is lost, it reconnects by itself,
+with a pause that doubles after each failure.
+It also begins a new session when one packet never gets through
+although others do.
+Open connections then end with an error.
 .
 .Ss TRANSPORT
 .
@@ -87,6 +91,12 @@ and DNS over HTTPS and DNS over TLS are blocked.
 It is as easy to read and to recognise as
 .Fl udp ,
 and not all resolvers offer it.
+In some networks, a TCP connection to port 53 opens, but no data gets through.
+Then use
+.Fl dot ,
+.Fl doh
+or
+.Fl udp .
 .
 .Pp
 With
@@ -100,6 +110,7 @@ the client uses more, up to 16 with
 and 8 with
 .Fl dot ,
 and says so in the log.
+If an attempt to connect hangs, it makes another one beside it after about 2 seconds.
 .
 .It Fl udp Ar HOST : Ns Ar PORT
 Use plaintext DNS over UDP.
@@ -176,8 +187,7 @@ If no data is received from the server for 1.5 times this period,
 the session is considered dead and the client reconnects.
 If the server does not answer anything at all, that takes up to twice this period,
 because the network may be back soon.
-Must match the server's
-.Fl idle-timeout .
+Should be the same as on the server.
 Default:
 .Cm 10s
 (or
@@ -190,12 +200,10 @@ Keepalive ping interval.
 Must be less than
 .Fl idle-timeout .
 0 means the default.
-Must match the server's
-.Fl keepalive .
+Should be the same as on the server.
 .Cm 5s
 on both sides halves the traffic of an idle tunnel,
-but the first request after a pause takes up to 0.4 seconds longer,
-and messages from the server arrive later.
+but messages that the server sends by itself arrive later.
 Default:
 .Cm 2s
 (or
@@ -204,7 +212,8 @@ with
 .Fl dnstt-compat ) .
 .
 .It Fl max-streams Ar N
-Maximum concurrent streams per session.
+Maximum number of connections at the same time.
+More have to wait until one of them ends.
 0 means unlimited.
 Default:
 .Cm 0 .
@@ -394,15 +403,18 @@ When set, the
 option is ignored.
 .
 .It Fl clientid-size Ar N
-Set the ClientID size in bytes, which must be the same as on the server.
-With
+ClientID size in bytes.
+Normally, leave it out: with
 .Cm 0 ,
-the client finds it: it begins with 4 bytes,
+the client finds the size that the server uses.
+It begins with 4 bytes,
 and also tries 2, the default before v0.3.0,
 if the server answers without data.
-After two connections in a row with 2 bytes, the next one begins with them.
-Until then, connecting to an old server takes about two round trips
+So connecting to an old server takes about two round trips
 and 0.1 seconds longer.
+.Cm 2
+avoids that.
+After two connections in a row with 2 bytes, the next one begins with them.
 If the tunnel domain is too long for 4 bytes, the client uses only 2.
 Default:
 .Cm 0 .
@@ -424,6 +436,11 @@ or
 .Cm caa .
 Must match the server's
 .Fl record-type .
+The types
+.Cm a
+and
+.Cm aaaa
+need v0.3.0 or later on both sides.
 With
 .Fl dnstt-compat ,
 the type is always
@@ -522,12 +539,6 @@ and
 .
 .Sh SECURITY CONSIDERATIONS
 .
-The
-.Fl udp
-and
-.Fl tcp
-options are not covert,
-and are intended for debugging and special configurations.
 Only the
 .Fl doh
 and
@@ -542,6 +553,8 @@ and
 .Fl tcp
 modes send plaintext DNS messages,
 which reveal the use of a DNS tunnel by their special format.
+They are for networks where the other two are blocked,
+or where nobody has to be kept from seeing the tunnel.
 .Pp
 Even with
 .Fl doh
