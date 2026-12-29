@@ -486,7 +486,7 @@ func (s *stream) writeV2(b []byte) (n int, err error) {
 		// basicially, you can take it as a MODULAR ARITHMETIC
 		inflight := int32(atomic.LoadUint32(&s.numWritten) - atomic.LoadUint32(&s.peerConsumed))
 		if inflight < 0 { // security check for malformed data
-			return 0, ErrConsumed
+			return sent, ErrConsumed
 		}
 
 		// make sure you understand 'win' is calculated in modular arithmetic(2^32(4GB))
@@ -511,7 +511,7 @@ func (s *stream) writeV2(b []byte) (n int, err error) {
 
 				// transmit of frame
 				nw, err := s.sess.writeFrameInternal(frame, s.writeDeadline.done(), CLSDATA)
-				atomic.AddUint32(&s.numWritten, uint32(size))
+				atomic.AddUint32(&s.numWritten, uint32(nw)) // VayDNS: only what is sent
 				sent += nw
 				if err != nil {
 					return sent, err
@@ -539,7 +539,7 @@ func (s *stream) writeV2(b []byte) (n int, err error) {
 		select {
 		case <-s.chWriterWakeup: // wakeup
 		case <-s.chFinEvent:
-			return 0, io.EOF
+			return sent, io.EOF
 		case <-s.die:
 			return sent, io.ErrClosedPipe
 		case <-deadline:
