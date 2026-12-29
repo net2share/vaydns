@@ -41,7 +41,9 @@ func TestRecvLoopCountsRecords(t *testing.T) {
 	ch := make(chan *record, 8)
 	fallback := NewFallbackManager(server, fallbackServer.LocalAddr())
 	t.Cleanup(fallback.sessions.DeleteAll) // ends its forwarders
-	go recvLoop(testDomain, server, ttConn, newRecentAnswers(), newClientPaths(nil), newShortNames(), ch, fallback, &ServerStats{}, turbotunnel.WireConfig{ClientIDSize: 2})
+	goRun(t, server, func() {
+		recvLoop(testDomain, server, ttConn, newRecentAnswers(), newClientPaths(nil), newShortNames(), ch, fallback, &ServerStats{}, turbotunnel.WireConfig{ClientIDSize: 2})
+	})
 
 	send := func(buf []byte) {
 		if _, err := client.Write(buf); err != nil {
@@ -80,7 +82,9 @@ func TestRecvLoopDropsManyRecords(t *testing.T) {
 	ttConn := turbotunnel.NewQueuePacketConn(turbotunnel.DummyAddr{}, 0, 8, "")
 	defer ttConn.Close()
 	ch := make(chan *record, 8)
-	go recvLoop(testDomain, server, ttConn, newRecentAnswers(), newClientPaths(nil), newShortNames(), ch, nil, &ServerStats{}, turbotunnel.WireConfig{ClientIDSize: 2})
+	goRun(t, server, func() {
+		recvLoop(testDomain, server, ttConn, newRecentAnswers(), newClientPaths(nil), newShortNames(), ch, nil, &ServerStats{}, turbotunnel.WireConfig{ClientIDSize: 2})
+	})
 
 	// Too short for a header.
 	if _, err := client.Write([]byte("x")); err != nil {
@@ -114,7 +118,9 @@ func TestRecvLoopBadVers(t *testing.T) {
 	ttConn := turbotunnel.NewQueuePacketConn(turbotunnel.DummyAddr{}, 0, 8, "")
 	defer ttConn.Close()
 	ch := make(chan *record, 8)
-	go recvLoop(testDomain, server, ttConn, newRecentAnswers(), newClientPaths(nil), newShortNames(), ch, nil, &ServerStats{}, turbotunnel.WireConfig{})
+	goRun(t, server, func() {
+		recvLoop(testDomain, server, ttConn, newRecentAnswers(), newClientPaths(nil), newShortNames(), ch, nil, &ServerStats{}, turbotunnel.WireConfig{})
+	})
 	question := dns.Question{Type: recordType, Class: dns.ClassIN}
 	for name, questions := range map[string]int{"tunnel": -1, "another name": 1, "no question": 0, "two questions": 2} {
 		query, err := dns.MessageFromWireFormat(queryWith(t, []byte("abcd1234")))

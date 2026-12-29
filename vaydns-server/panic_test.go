@@ -39,8 +39,10 @@ func TestPanicOfQuery(t *testing.T) {
 	privkey, _ := newKey(t)
 	server, client := udpPair(t)
 	fallback, _ := udpPair(t)
-	go run(privkey, testDomain, "127.0.0.1:9", &badAddrs{server, 1000}, nil, fallback.LocalAddr().(*net.UDPAddr),
-		defaultIdleTimeout, defaultKeepAlive, 100, 100, turbotunnel.QueueOverflowDrop, turbotunnel.WireConfig{})
+	goRun(t, server, func() {
+		run(privkey, testDomain, "127.0.0.1:9", &badAddrs{server, 1000}, nil, fallback.LocalAddr().(*net.UDPAddr),
+			defaultIdleTimeout, defaultKeepAlive, 100, 100, turbotunnel.QueueOverflowDrop, turbotunnel.WireConfig{})
+	})
 	if _, err := client.Write(queryWith(t, []byte("abcd1234"))); err != nil {
 		t.Fatal(err)
 	}
@@ -97,8 +99,10 @@ func TestPanicOfQueryOverTCP(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	go run(privkey, testDomain, "127.0.0.1:9", server, badListener{ln}, nil,
-		defaultIdleTimeout, defaultKeepAlive, 100, 100, turbotunnel.QueueOverflowDrop, turbotunnel.WireConfig{})
+	goRun(t, server, func() {
+		run(privkey, testDomain, "127.0.0.1:9", server, badListener{ln}, nil,
+			defaultIdleTimeout, defaultKeepAlive, 100, 100, turbotunnel.QueueOverflowDrop, turbotunnel.WireConfig{})
+	})
 	conn, err := net.Dial("tcp", ln.Addr().String())
 	if err != nil {
 		t.Fatal(err)

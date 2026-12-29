@@ -156,8 +156,10 @@ func newRestartingServer(t *testing.T, serve func(net.Conn)) *restartingServer {
 		t.Cleanup(func() { conn.Close() })
 		addr := conn.LocalAddr().String()
 		target.Store(&addr)
-		go run(privkey, domain, upstream.Addr().String(), conn, nil, nil, defaultIdleTimeout, defaultKeepAlive,
-			100, 100, turbotunnel.QueueOverflowDrop, turbotunnel.WireConfig{ClientIDSize: turbotunnel.DefaultClientIDSize})
+		goRun(t, conn, func() {
+			run(privkey, domain, upstream.Addr().String(), conn, nil, nil, defaultIdleTimeout, defaultKeepAlive,
+				100, 100, turbotunnel.QueueOverflowDrop, turbotunnel.WireConfig{ClientIDSize: turbotunnel.DefaultClientIDSize})
+		})
 	}
 	start()
 	r := &restartingServer{pubkey: hex.EncodeToString(noise.PubkeyFromPrivkey(privkey)), restart: start}

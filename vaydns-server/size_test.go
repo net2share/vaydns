@@ -219,7 +219,9 @@ func TestLongestName(t *testing.T) {
 	defer ttConn.Close()
 	ch := make(chan *record, 1)
 	paths := newClientPaths(nil)
-	go recvLoop(testDomain, server, ttConn, newRecentAnswers(), paths, newShortNames(), ch, nil, &ServerStats{}, turbotunnel.WireConfig{ClientIDSize: 2})
+	goRun(t, server, func() {
+		recvLoop(testDomain, server, ttConn, newRecentAnswers(), paths, newShortNames(), ch, nil, &ServerStats{}, turbotunnel.WireConfig{ClientIDSize: 2})
+	})
 	for i, test := range []struct {
 		id              turbotunnel.ClientID
 		nameLen, size   int
