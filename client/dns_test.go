@@ -98,6 +98,7 @@ func TestRateLimiterClosed(t *testing.T) {
 	addr := turbotunnel.DummyAddr{}
 	c := &DNSPacketConn{
 		addr:            addr,
+		current:         new(dnsTransport),
 		rateLimiter:     NewRateLimiter(0.001),
 		QueuePacketConn: turbotunnel.NewQueuePacketConn(addr, 0, 8, ""),
 	}

@@ -531,16 +531,24 @@ func TestDoTAnswerAfterFailedWrite(t *testing.T) {
 func TestDoTNothingSentAfterEnd(t *testing.T) {
 	c := &TLSPacketConn{QueuePacketConn: turbotunnel.NewQueuePacketConn(turbotunnel.DummyAddr{}, 0, 100, turbotunnel.QueueOverflowDrop)}
 	defer c.QueuePacketConn.Close()
-	conn, _ := net.Pipe()
-	defer conn.Close()
+	pipe, _ := net.Pipe()
+	defer pipe.Close()
 	recvDone := make(chan struct{})
 	close(recvDone)
-	for i := 0; i < 50; i++ {
-		c.WriteTo(query("message"), turbotunnel.DummyAddr{})
-		for _, first := range [][]byte{nil, []byte("first")} {
-			if err := c.sendLoop(failingWriteConn{conn, make(chan struct{})}, first, recvDone); err != nil {
-				t.Fatal("a message was written")
-			}
+	conn := newTCPConn(failingWriteConn{pipe, make(chan struct{})})
+	for range 50 {
+		conn.queue <- query("message")
+		if err := c.write(conn, recvDone); err != nil {
+			t.Fatal("a message was written")
 		}
+	}
+	// They go over the next connection, even if messages that were sent do not go again.
+	c.limit = newTCPLimit(1, false)
+	conn.underWay = make([]sentMessage, 60)
+	for i := range conn.underWay {
+		conn.underWay[i].n = i
+	}
+	if c.sendAgain(conn); len(c.toRepeat) != 50 || c.toRepeat[0].n != 10 {
+		t.Errorf("%d messages go again", len(c.toRepeat))
 	}
 }

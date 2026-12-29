@@ -118,7 +118,7 @@ func (l *link) resetAttempt() {
 // connectNow ends the pause after a failure, or lets the attempt that is under way begin
 // again. The caller holds l.mu.
 func (l *link) connectNow() {
-	l.aborts.later = false
+	l.aborts.later, l.aborts.changed = false, true
 	switch {
 	case !l.running: // until the next call of Dial
 		l.delay = 0
@@ -132,14 +132,17 @@ func (l *link) connectNow() {
 }
 
 // setAbort is for the beginning of an attempt. If Reset was called before, it needs a new
-// connection to the resolver, and is then what the call has asked for.
-func (l *link) setAbort(abort func()) {
+// connection to the resolver, and is then what the call has asked for. changed is whether the
+// network may have changed since the last attempt.
+func (l *link) setAbort(abort func()) (changed bool) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	if l.aborts.later {
 		l.tries = 0
 	}
-	l.abort, l.aborts.pending, l.aborts.later = abort, false, false
+	changed = l.aborts.changed
+	l.abort, l.aborts.pending, l.aborts.later, l.aborts.changed = abort, false, false, false
+	return changed
 }
 
 // aborted is for the end of an attempt that has failed. It returns whether connectNow is the
@@ -160,6 +163,7 @@ func (l *link) aborted() bool {
 type aborts struct {
 	pending  bool // whether run has to begin the next attempt at once
 	later    bool // whether Reset was called too early for that, since the last attempt began
+	changed  bool // whether the next attempt has to forget the limits of the resolver
 	last     time.Time
 	interval time.Duration
 }
@@ -317,6 +321,7 @@ func (r *resetting) begin() {
 	r.interval = nextInterval(r.interval, time.Since(r.began), longest)
 	r.began, r.due, r.delay = time.Now(), nil, minRedialDelay
 	r.probe = nil // an answer to the last question says nothing about the network of now
+	r.link.settings.forgetTCPLimits()
 	r.known, r.settled = &knownSession{conv: r.s.conn.GetConv()}, false
 	r.s.live.giveTime(resetTime + r.wait - answerTime)
 	r.link.settings.logger().Debugf("session %08x: connecting to the resolver again, because the network has changed", r.s.conn.GetConv())

@@ -87,9 +87,19 @@ and DNS over HTTPS and DNS over TLS are blocked.
 It is as easy to read and to recognise as
 .Fl udp ,
 and not all resolvers offer it.
-All queries go over one connection.
-The client opens a new one when the resolver ends it,
-and when there is no answer for 11 seconds.
+.
+.Pp
+With
+.Fl tcp
+and
+.Fl dot ,
+the client normally uses one connection.
+If the resolver or the network allows only a few queries on each,
+the client uses more, up to 16 with
+.Fl tcp
+and 8 with
+.Fl dot ,
+and says so in the log.
 .
 .It Fl udp Ar HOST : Ns Ar PORT
 Use plaintext DNS over UDP.

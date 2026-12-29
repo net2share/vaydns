@@ -257,7 +257,7 @@ fmt.Println(tunnel.ListenAndServe("127.0.0.1:7000"))
 
 ## A changed network
 
-When a phone goes from Wi-Fi to mobile data, a VPN goes on or off, or a computer wakes up, old connections often die without an error. Over TCP and DoT, nothing works for about 12 seconds then, and over DoH for about 5. `Tunnel.Reset` shortens that to about a second: it connects to the resolver again and keeps the session, so the streams go on.
+When a phone goes from Wi-Fi to mobile data, a VPN goes on or off, or a computer wakes up, old connections often die without an error. Over TCP and DoT, nothing works for about 2 seconds then, and over DoH for about 5. `Tunnel.Reset` shortens that to about a second: it connects to the resolver again and keeps the session, so the streams go on.
 
 A phone tells its apps about a change: [When to call NetworkChanged](#when-to-call-networkchanged) has the details. A program on a computer can look at the addresses, and at the clock for a sleep:
 
@@ -286,6 +286,7 @@ func watchNetwork(ctx context.Context, tunnel *client.Tunnel) {
 - If the server does not know the session any more, for example after a long sleep, the open streams are lost, and there is a new session after about 2.5 seconds.
 - Without a session, for example after an outage, `Reset` ends the pause before the next attempt, or lets one that hangs begin again.
 - If a DoH resolver has asked for a pause, `Reset` does not shorten that. Only another resolver helps.
+- The tunnel forgets how much a TCP or DoT resolver or the last network allowed on each connection, and begins with one connection again.
 - `Reset` cannot replace the connections of a `RoundTripper` of your own. Let its `RoundTrip` use an `atomic.Pointer[http.Transport]`, and store a new `http.Transport` there before you call `Reset`.
 
 ## Logging
@@ -391,7 +392,7 @@ For `DialerControl` and `DialContext`, and for `client.Resolver{Open: ...}`, whi
 
 By default each UDP query is sent from a new socket. With `UDPQueriesPerSocket = 10`, a worker keeps its socket for ten queries: fewer connections for home routers and old devices to remember (keep it small: on some networks a flow to a resolver goes silent after about 15 queries). With `-1` each worker keeps its socket until the socket fails, for a resolver on the same computer such as a pool on `127.0.0.1`. Use it only there: a worker then does not pause after a query without answer, so when a public resolver stops answering, the client goes on with about 200 queries per second (100 workers, 500 ms). `UDPSharedSocket` is something else: a single socket for everything. Fewer source ports make forged answers easier and the traffic easier to recognise and to block.
 
-For DoH over HTTP/2, the client opens up to 4 connections when it is busy, because some resolvers limit the rate of each. Each one has an HTTP transport of its own, and a new one after a reconnect or when it gets no answer any more. With `Fingerprints = "none"`, that is a copy of `http.DefaultTransport`, if this is an `*http.Transport`. Protocols that were added with `RegisterProtocol` and settings that were made through `http2.ConfigureTransports` are not copied; use the `HTTP2` field of `http.Transport` for the latter. With `DialContext` or `DialerControl`, the functions of `http.DefaultTransport` that open connections are not used. Set `RoundTripper` to use a single transport of your own.
+For TCP and DoT, the client uses more than one connection only if the resolver or the network allows too little on it, see [the README](../README.md#transport-pick-one). For DoH over HTTP/2, it opens up to 4 connections when it is busy, because some resolvers limit the rate of each. Each one has an HTTP transport of its own, and a new one after a reconnect or when it gets no answer any more. With `Fingerprints = "none"`, that is a copy of `http.DefaultTransport`, if this is an `*http.Transport`. Protocols that were added with `RegisterProtocol` and settings that were made through `http2.ConfigureTransports` are not copied; use the `HTTP2` field of `http.Transport` for the latter. With `DialContext` or `DialerControl`, the functions of `http.DefaultTransport` that open connections are not used. Set `RoundTripper` to use a single transport of your own.
 
 A connection can die without a reset, for example when a phone changes from Wi-Fi to mobile data. When nothing has answered for 4 seconds, or up to 11 if answers take long, the client tries a new one, and the session goes on. It cannot do that for a `RoundTripper` of yours: over HTTP/2, that would use the dead connection again, even after a reconnect. So let it look for dead connections itself:
 
@@ -436,7 +437,7 @@ By default, the library opens its own sockets to the resolver. An app that is a 
 | Field of `Resolver` | For | What stays the same |
 |---|---|---|
 | `DialerControl` | changing a socket before it is used: `VpnService.protect`, `SO_MARK`, `SO_BINDTODEVICE` | everything |
-| `DialContext` | opening the connections yourself: through a proxy, or the network of another core | TLS fingerprints, TCP, DoT and DoH with their pauses and up to 4 connections, UDP workers |
+| `DialContext` | opening the connections yourself: through a proxy, or the network of another core | TLS fingerprints, TCP, DoT and DoH with their pauses and their number of connections, UDP workers |
 | `Open` | a transport of your own, or several resolvers | the session on top of it |
 
 Only one of them can be set, and a field that would then have no effect is an error when the tunnel connects. For example, `Open` replaces the whole resolver, so use `client.Resolver{Open: ...}` and not `NewResolver`. The exception is `DialerControl` with a `RoundTripper` of your own: that opens its own sockets, and `DialerControl` is not called.
@@ -487,7 +488,7 @@ resolver := client.Resolver{
 - `ctx` is only for opening the connection. It ends after 30 seconds, or 10 for `"udp"`, and when the tunnel is closed. `DialContext` must return then. **`ctx` is also cancelled as soon as `DialContext` has returned**, so do not tie the connection to it.
 - The library closes the connection. It can have any type, and need not support deadlines. For `"udp"`, each `Write` has to send one message and each `Read` has to return one. A `Write` must not wait for long: with `UDPSharedSocket`, it holds up the whole tunnel. An error ends the connection, and the client opens another one after a pause. Only an ICMP message does not, if it comes as a `syscall.Errno` such as `ECONNREFUSED`, as from the sockets of Go. If those of your core have errors of their own, ignore them in `Read`.
 - A connected UDP socket only gets answers from the address that it is connected to. A few resolvers answer from another one. The sockets of the library take such answers, too.
-- Calls can overlap. By default, every UDP query needs a new connection. That is up to 100 at the same time (`UDPWorkers`), and up to 300 more that still wait for a late answer. If opening one is slow or expensive, for example with a SOCKS5 proxy, set `UDPQueriesPerSocket` to 10. That is better than `UDPSharedSocket`: when the proxy forgets a connection, only a few queries are lost. A shared connection is replaced when it returns an error, or after 5 seconds without any answer.
+- Calls can overlap. For TCP and DoT, there is normally one connection, but up to 16 for TCP and 8 for DoT if the resolver or the network allows only a few queries on each. If `DialContext` returns an error while other connections work, the client takes that for a limit of the resolver, whatever the reason is, and goes on with fewer for some minutes. All this counts for each `Tunnel`, so a program with many tunnels to the same resolver can open that many times more connections. By default, every UDP query needs a new connection. That is up to 100 at the same time (`UDPWorkers`), and up to 300 more that still wait for a late answer. If opening one is slow or expensive, for example with a SOCKS5 proxy, set `UDPQueriesPerSocket` to 10. That is better than `UDPSharedSocket`: when the proxy forgets a connection, only a few queries are lost. A shared connection is replaced when it returns an error, or after 5 seconds without any answer.
 - The proxy from the environment is not used.
 
 ### Open
@@ -625,7 +626,7 @@ func (c *roundRobin) Close() error {
 
 It opens only the connection to the resolver and does not ask the tunnel server. To find out whether a tunnel works, use [`Tunnel.Connect`](#connect-try-a-resolver).
 
-Give `PacketConn` the context of `Open`, as here, also when you replace a connection later. The context carries `PacketQueueSize` and `QueueOverflowMode` of the tunnel, its domain and record type for the filter against forged answers, and what also counts after a reconnect: the time that a DoH resolver has told the client to wait, and the TLS fingerprint that has worked.
+Give `PacketConn` the context of `Open`, as here, also when you replace a connection later. The context carries `PacketQueueSize` and `QueueOverflowMode` of the tunnel, its domain and record type for the filter against forged answers, and what also counts after a reconnect: the time that a DoH resolver has told the client to wait, how much a TCP or DoT resolver allows on each connection, and the TLS fingerprint that has worked.
 
 It returns an error for a TCP or DoT resolver that cannot be reached, so `openAll` tries again later. UDP and DoH open their connections only when there is something to send. The connection recovers from failures by itself, so a resolver that is gone just does not answer. Only with `UDPSharedSocket` and without `DialContext`, `ReadFrom` and `WriteTo` can return an error of the network. With UDP, it ignores answers that cannot be from the tunnel server, unless `UDPAcceptErrors` is set, so ordinary DNS queries may get no answer. Use a connection for one tunnel at a time: two would take the answers of each other. Close it when you no longer need it.
 

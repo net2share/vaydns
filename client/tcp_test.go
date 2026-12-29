@@ -75,7 +75,7 @@ func waitForEnd(t *testing.T, conn *TLSPacketConn) {
 	eventually(t, "the client does not notice the end of the connection", func() bool {
 		conn.connMu.Lock()
 		defer conn.connMu.Unlock()
-		return conn.conn == nil
+		return len(conn.conns) == 0
 	})
 }
 
@@ -122,13 +122,18 @@ func TestConnectionWithoutAnswers(t *testing.T) {
 
 	setAnswerTimeout(t, 5*time.Second) // enough for an answer on a slow machine
 	mustEcho(t, conn, "message")
-	if conn.waiting.Load() != nil {
+	setWaiting := func(since time.Time) (before time.Time) {
+		conn.connMu.Lock()
+		defer conn.connMu.Unlock()
+		before, conn.conns[0].waiting = conn.conns[0].waiting, since
+		return before
+	}
+	if !setWaiting(time.Time{}).IsZero() {
 		t.Error("the client still waits after the answer")
 	}
 	conn.WriteTo(query("lost"), turbotunnel.DummyAddr{})
 	expect(silent, 2)
-	long := time.Now().Add(-time.Hour)
-	conn.waiting.Store(&long)
+	setWaiting(time.Now().Add(-time.Hour))
 	expect(ended, 2)
 	waitForEnd(t, conn)
 	mustEcho(t, conn, "slow") // The next one begins anew.
@@ -183,7 +188,8 @@ func TestConnectionWarnings(t *testing.T) {
 			conn := newDoTConn(t, addr, dialTCP)
 			keepSending(conn)
 			go io.Copy(io.Discard, connReader{conn})
-			waitUntil(t, "5 connections", func() bool { return connections.Load() >= 5 })
+			// Close may come before the messages about the last two.
+			waitUntil(t, "6 connections", func() bool { return connections.Load() >= 6 })
 			conn.Close()
 			waitUntil(t, "the end of all goroutines", noDoTGoroutines)
 			allowed := 1 + int(time.Since(start)/networkErrorWarnInterval) // on a very slow machine
@@ -224,21 +230,20 @@ func TestAnswerTimeout(t *testing.T) {
 // After the program was stopped for some time, a connection is not silent at once, but soon.
 func TestSilentAfterStop(t *testing.T) {
 	const limit = 11 * time.Second
-	c := new(TLSPacketConn)
-	if c.isSilent(limit, time.Minute) || c.isSilent(limit, 0) {
+	conn := newTCPConn(nil)
+	now := time.Now()
+	if conn.isSilent(now, limit, time.Minute) || conn.isSilent(now, limit, 0) {
 		t.Error("silent without a message under way")
 	}
-	since := time.Now().Add(-time.Minute)
-	c.waiting.Store(&since)
-	if c.isSilent(limit, time.Minute) {
+	conn.waiting = now.Add(-time.Minute)
+	if conn.isSilent(now, limit, time.Minute) {
 		t.Error("silent before the answers could be read")
 	}
-	left := limit - time.Since(*c.waiting.Load())
-	if c.isSilent(limit, 0) || left <= 0 || left > resumeTime {
+	if left := limit - conn.silentFor(now); left != resumeTime || conn.isSilent(now, limit, 0) {
 		t.Errorf("%v left, expected %v", left, resumeTime)
 	}
-	c.waiting.Store(&since)
-	if !c.isSilent(limit, 100*time.Millisecond) {
+	conn.waiting = now.Add(-time.Minute)
+	if !conn.isSilent(now, limit, 100*time.Millisecond) {
 		t.Error("not silent although the program was running")
 	}
 }

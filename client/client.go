@@ -462,8 +462,9 @@ type Tunnel struct {
 	live         *liveness // of kcpConn
 	noiseChannel io.ReadWriteCloser
 	smuxSession  *smux.Session
-	dohLimits    map[string]*dohLimit // by the URL of the resolver
-	ctx          context.Context      // until Close, see untilClosed
+	dohLimits    map[string]*dohLimit    // by the URL of the resolver
+	tcpLimits    map[[2]string]*tcpLimit // by the ResolverType and ResolverAddr
+	ctx          context.Context         // until Close, see untilClosed
 	cancel       context.CancelCauseFunc
 
 	idMemory        idMemory                       // about the tunnel server
@@ -663,6 +664,7 @@ func (t *Tunnel) openResolver(ctx context.Context, tr *transport) error {
 		forgedStats:  stats,
 		isAnswer:     isAnswer,
 		dohLimit:     t.dohLimit,
+		tcpLimit:     t.tcpLimit,
 		fingerprints: t.fingerprintList,
 	})
 	if err != nil {
@@ -691,6 +693,41 @@ func (t *Tunnel) dohLimit(urlString string) *dohLimit {
 		t.dohLimits[urlString] = limit
 	}
 	return limit
+}
+
+// tcpLimit returns what the tunnel remembers about the TCP or DoT resolver r.
+func (t *Tunnel) tcpLimit(r Resolver) *tcpLimit {
+	if t.original != nil {
+		return t.original.tcpLimit(r)
+	}
+	key := [2]string{string(r.ResolverType), r.ResolverAddr}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	limit := t.tcpLimits[key]
+	if limit == nil {
+		limit = r.newTCPLimit()
+		if t.tcpLimits == nil {
+			t.tcpLimits = make(map[[2]string]*tcpLimit)
+		}
+		t.tcpLimits[key] = limit
+	}
+	limit.setNoRepeats(t.TunnelServer.RPS > 0)
+	return limit
+}
+
+// forgetTCPLimits is for Reset: in another network, nothing has to be true that the tunnel has
+// learned about TCP and DoT resolvers. A connection that is still open goes on with what was
+// true for it, and what it learns from now on does not count.
+func (t *Tunnel) forgetTCPLimits() {
+	if t.original != nil {
+		t.original.forgetTCPLimits()
+		return
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	for key, limit := range t.tcpLimits {
+		t.tcpLimits[key] = limit.forget()
+	}
 }
 
 // connect opens the connection to the resolver, and returns it with the address for its
@@ -794,7 +831,7 @@ func (r Resolver) connect(ctx context.Context, o connectOptions) (net.PacketConn
 		return conn, turbotunnel.DummyAddr{}, nil
 
 	case ResolverTypeTCP:
-		conn, err := newTLSPacketConn(ctx, r.ResolverAddr, r.dialer(), o.queueSize, o.overflowMode, o.forgedStats)
+		conn, err := newTLSPacketConn(ctx, r.ResolverAddr, r.dialer(), r.dialer(), o.limitFor(r), o.queueSize, o.overflowMode, o.forgedStats)
 		if err != nil {
 			if refusesTCP(err) {
 				err = fmt.Errorf("%w (does the resolver offer DNS over TCP?)", err)
@@ -805,7 +842,7 @@ func (r Resolver) connect(ctx context.Context, o connectOptions) (net.PacketConn
 
 	case ResolverTypeDOT:
 		dial := r.dialer()
-		var dialTLSContext func(ctx context.Context, network, addr string) (net.Conn, error)
+		var dialTLSContext dialFunc
 		if fingerprints, id, err := r.tlsFingerprint(o); err != nil {
 			return nil, nil, err
 		} else if fingerprints != nil {
@@ -821,7 +858,8 @@ func (r Resolver) connect(ctx context.Context, o connectOptions) (net.PacketConn
 				return dialTLS(ctx, dial, network, addr)
 			}
 		}
-		conn, err := newTLSPacketConn(ctx, r.ResolverAddr, dialTLSContext, o.queueSize, o.overflowMode, o.forgedStats)
+		first, more := sameHello(dialTLSContext, dial)
+		conn, err := newTLSPacketConn(ctx, r.ResolverAddr, first, more, o.limitFor(r), o.queueSize, o.overflowMode, o.forgedStats)
 		if err != nil {
 			return nil, nil, err
 		}

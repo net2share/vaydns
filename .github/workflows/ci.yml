@@ -48,6 +48,12 @@ jobs:
           go version | grep 'windows/${{ matrix.arch }}$'
           go test -timeout 15m -v ./... | tee "$RUNNER_TEMP/test.log"
           grep '^--- PASS: TestPrograms ' "$RUNNER_TEMP/test.log"
+          # As in test.yml: what was skipped because the computer was too busy runs once more.
+          again=$(sed -n 's/.*--- SKIP: \(TestPool[A-Za-z0-9_]*\).*/\1/p' "$RUNNER_TEMP/test.log" | sort -u | tr '\n' '|')
+          if [ -n "$again" ]; then
+            go test -v -count=1 -parallel 1 -run "^(${again%|})\$" ./client | tee "$RUNNER_TEMP/again.log"
+            ! grep 'the computer is too busy' "$RUNNER_TEMP/again.log"
+          fi
 
   build:
     runs-on: ubuntu-latest
