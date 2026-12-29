@@ -56,7 +56,7 @@ On the server:
 ./vaydns-server -gen-key -privkey-file server.key -pubkey-file server.pub
 ```
 
-Copy `server.pub` to the client. Keep `server.key` on the server only.
+Copy `server.pub` to the client. Keep `server.key` on the server only. If `server.key` exists already, for example as an empty file, it keeps its mode. On Linux and macOS, the program then says so if others can read it.
 
 ### 3. Run the server
 
@@ -236,6 +236,8 @@ Update servers first, then clients. Old and new versions work together, except w
 | `-queue-overflow MODE` | Queue overflow behavior: `drop` (silent discard) or `block` (backpressure) | `drop`     |
 | `-log-level LEVEL`   | Log level: debug, info, warning, error                            | `info`     |
 | `-v`                 | Print the version and exit                                        | —          |
+
+A session has at most 2048 connections at a time. One that the client has closed counts until the program behind the server has closed it too, at most about a minute. More are closed at once, the others go on, and the log says so.
 
 ### Client flags
 

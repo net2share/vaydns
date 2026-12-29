@@ -306,8 +306,21 @@ func generateKeypair(privkeyFilename, pubkeyFilename string, force bool) (err er
 	} else {
 		fmt.Printf("pubkey  %x\n", pubkey)
 	}
+	if privkeyFilename != "" {
+		hintReadable(privkeyFilename)
+	}
 
 	return nil
+}
+
+// hintReadable says so if others than its owner can read the private key file. A file
+// that was there keeps its mode. It is not changed, because some setups need it so.
+func hintReadable(filename string) {
+	info, err := os.Stat(filename)
+	if err != nil || !info.Mode().IsRegular() || isStandardStream(info) || !othersCanRead(info) {
+		return
+	}
+	fmt.Fprintf(os.Stderr, "warning: others than its owner can read %s (mode %04o); \"chmod go-r\" prevents that\n", filename, info.Mode().Perm())
 }
 
 // checkNotOverwritten returns an error if writing a key to filename would
@@ -500,6 +513,8 @@ func acceptStreams(conn *kcp.UDPSession, sessions *sessionTable, privkey []byte,
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
+	var handled atomic.Int64 // streams, with their connections to the upstream
+	closing := make(chan struct{}, maxClosing)
 	for {
 		stream, err := sess.AcceptStream()
 		if err != nil {
@@ -508,9 +523,22 @@ func acceptStreams(conn *kcp.UDPSession, sessions *sessionTable, privkey []byte,
 			}
 			return err
 		}
+		// Closing it tells the client, and the connection of its program ends. Close can
+		// wait long for the path, and the next streams must not wait for that.
+		if handled.Load() >= int64(sessions.maxStreams) {
+			sessions.streamsWarning.log(log.Warnf, "session %08x has %d streams open, which is the limit; closing new ones", conn.GetConv(), sessions.maxStreams)
+			closing <- struct{}{}
+			go func() {
+				stream.Close()
+				<-closing
+			}()
+			continue
+		}
+		handled.Add(1)
 		log.Debugf("stream %08x:%d ready", conn.GetConv(), stream.ID())
 		go func() {
 			defer func() {
+				handled.Add(-1) // before Close, which can wait for the path
 				log.Debugf("stream %08x:%d closed", conn.GetConv(), stream.ID())
 				stream.Close()
 			}()

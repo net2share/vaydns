@@ -91,8 +91,19 @@ On the server, you only need to store the private key, because
 can derive the public key from the private key.
 The client only needs to have the server's public key
 and should not know the server's private key.
+A new private key file is readable only by its owner,
+except on file systems without such rights, such as FAT.
+A file that exists keeps its mode,
+and
+.Nm
+prints a warning if others can read it.
 .
 .Ss RUNNING THE SERVER
+.
+A session has at most 2048 streams at a time.
+One that the client has closed counts until the program behind the server
+has closed it too, at most about a minute.
+More are closed at once, and the others go on.
 .
 .Bl -tag
 .
