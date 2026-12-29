@@ -127,7 +127,7 @@ func (e *ConnectError) dnsReason() string {
 		{e.SERVFAIL, "SERVFAIL", "the resolver gets no answer from the tunnel server, which may be down or blocked, or the domain is wrong"},
 		{e.NXDOMAIN, "NXDOMAIN", "the domain or the record type is wrong, or the answers are forged"},
 		{e.REFUSED, "REFUSED", "the resolver refuses to work for this client or for this domain"},
-		{e.Other, "other", "the answers do not come from the tunnel server; they may be forged, or the resolver does not support the record type"},
+		{e.Other, "other", "the answers do not come from the tunnel server: they may be forged, the resolver does not support the record type, or the server is older than v0.3.0, which does not work with the record types a and aaaa"},
 	} {
 		if kind.n > 0 {
 			counts = append(counts, fmt.Sprintf("%s=%d", kind.name, kind.n))

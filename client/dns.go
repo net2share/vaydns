@@ -531,8 +531,10 @@ func nextPacket(r *bytes.Reader) ([]byte, error) {
 // The answers count for tr. After Reset, there is another recvLoop for some seconds.
 func (c *DNSPacketConn) recvLoop(transport survive.Reader, tr *dnsTransport, addr net.Addr) error {
 	log, path := c.forgedStats.logger(), c.forgedStats.pathStats()
+	// Over UDP, an answer has at most 4096 bytes, because the queries say so. Over all others it can be
+	// larger: some resolvers fill it up to hide its size.
+	var buf [65535]byte
 	for {
-		var buf [4096]byte
 		n, _, err := datagram.ReadFrom(transport, buf[:])
 		if err != nil {
 			if !isNetworkError(err) {
@@ -557,7 +559,7 @@ func (c *DNSPacketConn) recvLoop(transport survive.Reader, tr *dnsTransport, add
 		}
 
 		// Got a response. Try to parse it as a DNS message.
-		resp, err := dns.MessageFromWireFormat(buf[:n])
+		resp, err := dns.MessageFromWireFormat(bytes.Clone(buf[:n]))
 		if err != nil {
 			if c.parseWarning.ok() {
 				log.Warnf("MessageFromWireFormat: %v", err)
