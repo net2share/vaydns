@@ -219,3 +219,25 @@ func TestUnexpectedPayload(t *testing.T) {
 		}
 	}()
 }
+
+// writes records what is written, each call for itself.
+type writes [][]byte
+
+func (w *writes) Write(p []byte) (int, error) {
+	*w = append(*w, bytes.Clone(p))
+	return len(p), nil
+}
+
+// The length of a keepalive is written together with it, and that of a message with data alone.
+func TestWritesOfMessage(t *testing.T) {
+	for n, expected := range map[int]int{16: 1, keepaliveLen: 1, keepaliveLen + 1: 2, 4096: 2} {
+		var w writes
+		msg := bytes.Repeat([]byte{1}, n)
+		if err := writeMessage(&w, msg); err != nil || len(w) != expected {
+			t.Errorf("%d writes for a message of %d bytes, expected %d; %v", len(w), n, expected, err)
+		}
+		if got := bytes.Join(w, nil); !bytes.Equal(got, append([]byte{byte(n >> 8), byte(n)}, msg...)) {
+			t.Errorf("a message of %d bytes is written as %x", n, got)
+		}
+	}
+}

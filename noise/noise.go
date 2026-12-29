@@ -45,14 +45,28 @@ func readMessage(r io.Reader) ([]byte, error) {
 	return msg, err
 }
 
+// keepaliveLen is the size of the message for a frame of smux without data, such as a
+// keepalive: the header of the frame and the tag.
+const keepaliveLen = 8 + 16
+
 // writeMessage writes msg as a length-prefixed message to w. It panics if the
 // length of msg cannot be represented in 16 bits.
+//
+// KCP makes at least one packet of each Write, and a packet costs the client a query.
+// An idle tunnel sends almost only keepalives, so they get only one Write. For all other
+// messages, a packet for the length alone is no waste: it makes the client send one more
+// query, with the packet or with its acknowledgement, and that brings data from the server.
 func writeMessage(w io.Writer, msg []byte) error {
 	length := uint16(len(msg))
 	if int(length) != len(msg) {
 		panic(len(msg))
 	}
-	err := binary.Write(w, binary.BigEndian, length)
+	buf := binary.BigEndian.AppendUint16(make([]byte, 0, 2+keepaliveLen), length)
+	if len(msg) <= keepaliveLen {
+		_, err := w.Write(append(buf, msg...))
+		return err
+	}
+	_, err := w.Write(buf)
 	if err != nil {
 		return err
 	}
