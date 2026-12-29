@@ -330,7 +330,7 @@ Known TLS fingerprints for -utls are:
 			keepAlive = client.DnsttKeepAlive
 		}
 	} else if given["clientid-size"] {
-		log.Infof("-clientid-size is deprecated, but works as before in v0.4, so keep it if you need it; v0.5 will ignore it")
+		log.Warnf("-clientid-size is deprecated, but works as before in v0.4, so keep it if you need it; v0.5 will ignore it")
 	}
 
 	// The library checks the settings. It goes on with some values that this program has

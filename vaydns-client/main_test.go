@@ -177,10 +177,10 @@ func TestStart(t *testing.T) {
 	}
 }
 
-// The log names a flag that goes away once, and only if it is used. -clientid-size is no reason
-// for a warning: it still has a use, and with -dnstt-compat, it has no effect.
+// The log warns once of a flag that goes away, and only if it is used. With -dnstt-compat,
+// -clientid-size has no effect, so the log says nothing about it.
 func TestDeprecatedFlags(t *testing.T) {
-	const dnstt, idSize = `level=warning msg="-dnstt-compat is deprecated`, `level=info msg="-clientid-size is deprecated`
+	const dnstt, idSize = `level=warning msg="-dnstt-compat is deprecated`, `level=warning msg="-clientid-size is deprecated`
 	for args, expected := range map[string]string{"": "", "-dnstt-compat=false": "", "-dnstt-compat": dnstt,
 		"-clientid-size 4": idSize, "-clientid-size 2 -dnstt-compat": dnstt} {
 		output, _ := runUntil(t, listening, strings.Fields(args)...)
