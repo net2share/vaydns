@@ -510,23 +510,24 @@ func TestResetAnytime(t *testing.T) {
 func TestResetEndsReconnectPause(t *testing.T) {
 	t.Parallel()
 	serverAddr, pubkey := newServer(t, echoServer)
-	for _, way := range []string{"Serve", "Dial", "Serve with a dead connection"} {
+	for _, way := range []string{"Serve", "Dial", "Serve with dead connections"} {
 		t.Run(way, func(t *testing.T) {
 			t.Parallel()
 			tunnel, network := newPath(t, "TCP", serverAddr, pubkey).newTunnel(t), newNetwork()
-			dead := way == "Serve with a dead connection"
+			dead := way == "Serve with dead connections"
 			if dead {
 				tunnel.HandshakeTimeout = 3 * time.Second // enough for the next one on a busy machine
 			}
 			tunnel.ReconnectMinDelay = time.Hour
 			var dials atomic.Int32
+			var reset atomic.Bool
 			tunnel.Resolver.DialContext = func(ctx context.Context, n, address string) (net.Conn, error) {
 				first := dials.Add(1) == 1
 				if first && !dead {
 					return nil, errors.New("no network")
 				}
 				conn, err := network.dial(ctx, n, address)
-				if first {
+				if dead && !reset.Load() { // The client also opens a second one to compare.
 					network.change()
 				}
 				return conn, err
@@ -539,6 +540,7 @@ func TestResetEndsReconnectPause(t *testing.T) {
 			}
 			waitFor(t, "the first failure", func() bool { return states.count(client.StateDisconnected) == 1 })
 			time.Sleep(20 * time.Millisecond) // the pause begins
+			reset.Store(true)
 			tunnel.Reset()
 			if way == "Dial" {
 				echoWithin(t, mustDial(t, tunnel), 20*time.Second)

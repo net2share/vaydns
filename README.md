@@ -234,7 +234,13 @@ Which one to choose:
 | `-udp` | no | DoH and DoT are blocked, or nobody has to be kept from seeing the tunnel. Nearly every resolver offers it. |
 | `-tcp` | no | DoH and DoT are blocked, and UDP to port 53 is blocked, forged or throttled. |
 
-`-tcp` is no protection from a censor: the queries can be read and recognised as easily as with `-udp`. It only helps where a network treats TCP differently. All queries go over one connection, so if that is cut, the client has to open another one. Not all resolvers offer DNS over TCP; the log says if there is no answer.
+`-tcp` is no protection from a censor: the queries can be read and recognised as easily as with `-udp`. It only helps where a network treats TCP differently. Not all resolvers offer DNS over TCP; the log says if there is no answer.
+
+With `-tcp` and `-dot`, the client normally uses one connection. Some resolvers and networks allow only a few queries on each: Cloudflare may answer only about 20 per second, and some home routers break a connection to port 53 when there is more than one query at a time. When the client notices that, it uses more connections, up to 16 with `-tcp` and 8 with `-dot`. It also does so if a second connection, which it tries when a transfer takes more than a few seconds, makes that clearly faster. Some resolvers end each connection after a number of queries, Google with `-tcp` after 64; then the client opens the next one in time. Anyone on the way can see the connections. When the client begins to use more, the log has a line like this, which is no error. Short trials and replaced connections are not in the log.
+
+```
+using up to 4 connections to the resolver at 1.1.1.1:53, because it answers only about 20 queries per second on each
+```
 
 #### Required
 
@@ -358,9 +364,9 @@ The fingerprints `iOS`, `iOS_13`, `iOS_14`, `Safari`, and `Safari_16` do not wor
 
 ### Resolver notes
 
-- With `-dot` and `-tcp`, use a resolver that can answer queries out of order ([RFC 7766, section 7](https://www.rfc-editor.org/rfc/rfc7766#section-7)). CoreDNS, dnsmasq (in many home routers), and dnsdist without `maxInFlight` answer the queries of a connection one after another: downloads are slow and uploads time out.
-- With `-dot` and `-tcp`, BIND works on at most 23 queries of a connection at the same time, and PowerDNS Recursor by default on 10. When the tunnel server is far away from such a resolver, uploads are much slower than with `-udp`.
-- Do not use `-tcp` with BIND 9.11. It mixes up the queries of a connection when it gets more than 23 at a time, so the client has to open a new one again and again.
+- With `-dot` and `-tcp`, use a resolver that can answer queries out of order ([RFC 7766, section 7](https://www.rfc-editor.org/rfc/rfc7766#section-7)). CoreDNS, dnsmasq (in many home routers), and dnsdist without `maxInFlight` answer the queries of a connection one after another. With `-tcp`, the client then uses more connections, which can be enough if such a resolver is very close to the tunnel server. Otherwise, and with `-dot`, most transfers time out.
+- With `-dot` and `-tcp`, BIND works on at most 23 queries of a connection at the same time, and PowerDNS Recursor by default on 10. When the tunnel server is far away from such a resolver, uploads are much slower than with `-udp`, although the client uses more connections for longer ones.
+- BIND 9.11 mixes up the queries of a connection when it gets more than 23 at a time. With `-tcp`, this disturbs a transfer for some seconds, until the client sends fewer.
 - With `-tcp`, Unbound (1.26) holds back an answer until the one before has arrived, so small requests take one more round trip to the resolver.
 - BIND 9.11 accepts only 512 bytes over UDP at first and after lost packets. Open TCP port 53 of the server for it: without TCP, small requests can then take more than a second.
 - `-record-type ns` behind BIND 9.18 or 9.20 needs `-max-num-labels 1` on the client, which more than halves the upload speed.

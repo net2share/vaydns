@@ -219,7 +219,24 @@ type connectOptions struct {
 	isAnswer     *answerFilter
 	dohLimit     func(urlString string) *dohLimit
 	fingerprints func(addr, spec string, log logger) (*fingerprintList, error)
+	tcpLimit     func(r Resolver) *tcpLimit
 	opened       *openedResolvers // by the Open that has this in its context
+}
+
+// limitFor returns the tcpLimit for r, a new one outside of a tunnel.
+func (o connectOptions) limitFor(r Resolver) *tcpLimit {
+	if o.tcpLimit == nil {
+		return r.newTCPLimit()
+	}
+	return o.tcpLimit(r)
+}
+
+// newTCPLimit returns a new tcpLimit for r.
+func (r Resolver) newTCPLimit() *tcpLimit {
+	if r.ResolverType == ResolverTypeTCP {
+		return newTCPLimit(maxTCPConns, true)
+	}
+	return newTCPLimit(maxDoTConns, false)
 }
 
 type connectOptionsKey struct{}

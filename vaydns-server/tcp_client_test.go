@@ -1,12 +1,15 @@
 package main
 
 import (
+	"bytes"
 	"encoding/binary"
 	"encoding/hex"
 	"errors"
 	"io"
 	"math/rand/v2"
 	"net"
+	"os"
+	"os/exec"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -45,6 +48,11 @@ type tcpResolver struct {
 	idle    time.Duration       // after this time without a query, it ends a connection
 	delay   time.Duration       // it holds back each answer for up to this time
 	inject  atomic.Bool         // whether a forged answer is to take the place of the first bytes of a real one, once
+	window  atomic.Int32        // with more queries under way, a connection stops for good
+	stopped atomic.Int32        // how many connections have stopped
+	open    atomic.Int32        // how many connections are open
+	refused atomic.Int32        // how many queries it has refused
+	passed  atomic.Int32        // and passed on
 	most    int32               // with more queries under way, it answers with FORMERR and wrong IDs from then on
 	forge   func([]byte) []byte // what it sends before each answer
 
@@ -107,10 +115,13 @@ func (r *tcpResolver) serve(conn *net.TCPConn) {
 		return
 	}
 	r.opened.Add(1)
+	r.open.Add(1)
+	defer r.open.Add(-1)
 	var writing sync.Mutex
 	var underWay atomic.Int32
 	broken := false
 	answers := 0
+	tokens, last := 13.0, time.Now()
 	for {
 		if r.idle > 0 {
 			conn.SetReadDeadline(time.Now().Add(r.idle))
@@ -119,6 +130,26 @@ func (r *tcpResolver) serve(conn *net.TCPConn) {
 		if err != nil {
 			return
 		}
+		if r.rate > 0 {
+			tokens = min(13, tokens+time.Since(last).Seconds()*r.rate)
+			last = time.Now()
+			if tokens < 1 {
+				r.refused.Add(1)
+				query[2], query[3] = query[2]|0x80, dns.RcodeRefused
+				writing.Lock()
+				writeMessage(conn, query)
+				writing.Unlock()
+				continue
+			}
+			tokens--
+		}
+		if r.window.Load() > 0 && (broken || underWay.Load() >= r.window.Load()) {
+			if !broken {
+				broken = true
+				r.stopped.Add(1)
+			}
+			continue
+		}
 		if n := underWay.Add(1); r.most > 0 && (broken || n > r.most) { // as BIND 9.11
 			broken = true
 			writing.Lock()
@@ -126,6 +157,7 @@ func (r *tcpResolver) serve(conn *net.TCPConn) {
 			writing.Unlock()
 			continue
 		}
+		r.passed.Add(1)
 		go func() {
 			answer := r.exchange(query)
 			underWay.Add(-1)
@@ -224,6 +256,110 @@ func TestTCPResolvers(t *testing.T) {
 			}
 		})
 	}
+}
+
+// A tunnel works well when a connection allows only a few queries: at the same time, because
+// of a device on the way, or per second. CNAME answers carry less, so there are more of them.
+func TestTCPFewQueries(t *testing.T) {
+	const variable = "VAYDNS_TEST_RECORD_TYPE"
+	name := os.Getenv(variable)
+	if name == "" {
+		name = "txt"
+		t.Run("cname", func(t *testing.T) { // in a process of its own, because recordType is for the whole program
+			cmd := exec.Command(os.Args[0], "-test.run=^TestTCPFewQueries$", "-test.v")
+			cmd.Env = append(os.Environ(), variable+"=cname")
+			if output, err := cmd.CombinedOutput(); err != nil || !bytes.Contains(output, []byte("--- PASS: TestTCPFewQueries/cname")) {
+				t.Errorf("%v\n%s", err, output)
+			}
+		})
+	} else {
+		var err error
+		if recordType, err = dns.ParseRecordType(name); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, test := range []struct {
+		name     string
+		window   int32
+		resolver *tcpResolver
+	}{
+		{"one at a time", 1, &tcpResolver{}},
+		{"two at a time", 2, &tcpResolver{}},
+		{"per second", 0, &tcpResolver{resolverServer: &resolverServer{rate: 20}}},
+	} {
+		t.Run(name+" "+test.name, func(t *testing.T) {
+			handlers := countHandlers()
+			serverAddr, pubkey := newEchoServer(t)
+			resolver := test.resolver
+			resolver.window.Store(test.window)
+			if resolver.resolverServer == nil {
+				resolver.resolverServer = new(resolverServer)
+			}
+			resolver.serverAddr = serverAddr
+			resolver.start(t)
+			tunnel := newTCPClient(t, resolver.addr, pubkey)
+			tunnel.TunnelServer.RecordType = name
+			start := time.Now()
+			stream := connectTunnel(t, tunnel)
+			if err := roundTrip(stream, 5000); err != nil {
+				t.Fatal(err)
+			}
+			if d := time.Since(start); d > 25*time.Second {
+				t.Errorf("it took %v", d)
+			}
+			// With one at a time, each of the 4 stops with two, and from time to time one tries more.
+			if n := resolver.stopped.Load(); n > 8 {
+				t.Errorf("%d connections have stopped", n)
+			}
+			// It takes about two seconds until the client knows the rate. KCP repeats all packets in
+			// that time. With a single connection for all of it, there would be more than 5000.
+			if n := resolver.refused.Load(); n > 3500 {
+				t.Errorf("%d queries were refused and %d passed on", n, resolver.passed.Load())
+			}
+			if n := resolver.opened.Load(); n > 16+3 {
+				t.Errorf("%d connections", n)
+			}
+			stream.Close()
+			waitFor(t, "the end of the stream in the server", func() bool { return handlers() == 0 })
+		})
+	}
+}
+
+// Reset makes the client forget the limits of the last network: without them, one connection is
+// enough again.
+func TestTCPResetForgetsLimits(t *testing.T) {
+	handlers := countHandlers()
+	serverAddr, pubkey := newEchoServer(t)
+	resolver := &tcpResolver{resolverServer: &resolverServer{serverAddr: serverAddr}}
+	resolver.window.Store(1)
+	resolver.start(t)
+	tunnel := newTCPClient(t, resolver.addr, pubkey)
+	stream := mustDial(t, tunnel) // Reset is not for connectTunnel
+	for start := time.Now(); resolver.open.Load() < 4 && time.Since(start) < 20*time.Second; {
+		if err := roundTrip(stream, 1000); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if n := resolver.open.Load(); n < 4 {
+		t.Fatalf("%d connections, expected several", n)
+	}
+
+	resolver.window.Store(0)
+	opened := resolver.opened.Load()
+	tunnel.Reset()
+	waitFor(t, "a new connection", func() bool { return resolver.opened.Load() > opened })
+	for range 10 {
+		if err := roundTrip(stream, 2000); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Reset closes the old ones after some seconds. There may be a trial with a second one.
+	waitFor(t, "the end of the old connections", func() bool { return resolver.open.Load() <= 2 })
+	if n := resolver.opened.Load() - opened; n > 2 {
+		t.Errorf("%d new connections", n)
+	}
+	stream.Close()
+	waitFor(t, "the end of the stream in the server", func() bool { return handlers() == 0 })
 }
 
 // A session survives when the client or the resolver has lost its place in a connection.

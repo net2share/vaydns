@@ -774,6 +774,16 @@ func (c *DNSPacketConn) sendAs(id turbotunnel.ClientID, transport net.PacketConn
 	c.clientID = own
 }
 
+// waitForRoom waits until the current transport has room for a message, if it can say that.
+func (c *DNSPacketConn) waitForRoom() {
+	tr, replaced := c.currentTransport()
+	if tr, ok := tr.PacketConn.(interface {
+		waitForRoom(closed, replaced <-chan struct{})
+	}); ok {
+		tr.waitForRoom(c.QueuePacketConn.Closed(), replaced)
+	}
+}
+
 // sendLoop takes packets that have been written using c.WriteTo, and sends them
 // on the network using send. It also does polling with empty packets when
 // requested by pollChan or after a timeout.
@@ -790,6 +800,7 @@ func (c *DNSPacketConn) sendLoop() {
 	}
 	var lastWarning time.Time
 	for {
+		c.waitForRoom()
 		var p []byte
 		pollTimerExpired := false
 		// The search comes first: with a low rate limit, KCP repeats packets

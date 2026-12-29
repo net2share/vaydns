@@ -36,8 +36,17 @@ jobs:
       - name: Allow user namespaces
         run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
 
+      # Some tests of the client skip themselves if the computer is too busy for their
+      # times. They run once more, one after another, and must not be skipped then.
       - name: Test
-        run: go test -race -v ./...
+        shell: bash # with pipefail
+        run: |
+          go test -race -v ./... | tee "$RUNNER_TEMP/race.log"
+          again=$(sed -n 's/.*--- SKIP: \(TestPool[A-Za-z0-9_]*\).*/\1/p' "$RUNNER_TEMP/race.log" | sort -u | tr '\n' '|')
+          if [ -n "$again" ]; then
+            go test -race -v -count=1 -parallel 1 -run "^(${again%|})\$" ./client | tee "$RUNNER_TEMP/again.log"
+            ! grep 'the computer is too busy' "$RUNNER_TEMP/again.log"
+          fi
 
       # Go can change capabilities on all threads only without cgo, which -race
       # needs. One test needs root.

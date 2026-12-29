@@ -838,7 +838,9 @@ func (l *link) tryConnect(a *attempt) (s *session, what string, delay time.Durat
 	minDelay, maxDelay := t.ReconnectMinDelay, t.effectiveReconnectMaxDelay()
 	connecting, abort := context.WithCancel(l.ctx)
 	defer abort()
-	l.setAbort(abort)
+	if l.setAbort(abort) {
+		t.forgetTCPLimits()
+	}
 	// A transport may be dead without any error, so build a new one after two failed
 	// attempts. One attempt is not enough for a slow DoH resolver: the connection to it is
 	// opened during the first. But Open may choose another resolver each time.

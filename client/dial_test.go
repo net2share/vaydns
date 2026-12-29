@@ -839,7 +839,7 @@ func TestConnectContext(t *testing.T) {
 			writeAnswer(conn, p)
 		}
 	})
-	dot, err := newTLSPacketConn(ctx, addr, dial, 0, "", nil)
+	dot, err := newTLSPacketConn(ctx, addr, dial, nil, newTCPLimit(1, false), 0, "", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -854,7 +854,7 @@ func TestConnectContext(t *testing.T) {
 	eventually(t, "the client does not notice the end of the connection", func() bool {
 		dot.connMu.Lock()
 		defer dot.connMu.Unlock()
-		return dot.conn == nil
+		return len(dot.conns) == 0
 	})
 	mustEcho(t, dot, "second")
 	if n := dials.Load(); n != 3 {

@@ -7,6 +7,8 @@ import (
 	"io"
 	"net"
 	"os"
+	"runtime"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -23,6 +25,10 @@ func TestMain(m *testing.M) {
 	flag.Parse()
 	skip := flag.Lookup("test.skip").Value
 	skip.Set(strings.TrimPrefix(skip.String()+"|TestStreamConn/RacyWrite", "|"))
+	// The tests that run at the same time mostly wait, so there can be more than processors.
+	if parallel := flag.Lookup("test.parallel").Value; parallel.String() == strconv.Itoa(runtime.GOMAXPROCS(0)) {
+		parallel.Set(strconv.Itoa(max(runtime.GOMAXPROCS(0), 12)))
+	}
 	// A panic in the receiving loop has to end the test, not only an answer.
 	original := logAnswerPanic
 	logAnswerPanic = func(l logger, v any) {

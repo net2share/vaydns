@@ -25,6 +25,7 @@ import (
 	"time"
 
 	"github.com/net2share/vaydns/client"
+	"github.com/net2share/vaydns/dns"
 )
 
 // These tests run a whole client over connections that a program opens or changes, against
@@ -52,6 +53,10 @@ type resolverServer struct {
 	opened, closed atomic.Int32
 	dead           atomic.Bool  // whether it does not answer
 	patience       atomic.Int64 // how long it waits for the server, or 0 for 5 seconds
+	rate           float64      // over TCP and DoT, it refuses more queries per second on each connection, after 13 at once
+
+	mu     sync.Mutex
+	hellos []string // the TLS fingerprints of the clients, for DoT
 }
 
 func (r *resolverServer) exchange(query []byte) []byte {
@@ -87,6 +92,7 @@ func (r *resolverServer) serveStream(conn net.Conn) {
 	defer r.closed.Add(1)
 	defer conn.Close()
 	var writing sync.Mutex
+	tokens, last := 13.0, time.Now()
 	for {
 		var length uint16
 		if err := binary.Read(conn, binary.BigEndian, &length); err != nil {
@@ -95,6 +101,18 @@ func (r *resolverServer) serveStream(conn net.Conn) {
 		query := make([]byte, length)
 		if _, err := io.ReadFull(conn, query); err != nil {
 			return
+		}
+		if r.rate > 0 {
+			tokens = min(13, tokens+time.Since(last).Seconds()*r.rate)
+			last = time.Now()
+			if tokens < 1 {
+				query[2], query[3] = query[2]|0x80, dns.RcodeRefused
+				writing.Lock()
+				conn.Write(append(binary.BigEndian.AppendUint16(nil, length), query...))
+				writing.Unlock()
+				continue
+			}
+			tokens--
 		}
 		go func() {
 			if answer := r.exchange(query); answer != nil {
@@ -131,7 +149,15 @@ func startResolver(t *testing.T, kind, serverAddr string) *resolverServer {
 		t.Fatal(err)
 	}
 	if kind == "DoT" {
-		ln = tls.NewListener(ln, &tls.Config{Certificates: srv.TLS.Certificates})
+		ln = tls.NewListener(ln, &tls.Config{
+			Certificates: srv.TLS.Certificates,
+			GetConfigForClient: func(hello *tls.ClientHelloInfo) (*tls.Config, error) {
+				r.mu.Lock()
+				defer r.mu.Unlock()
+				r.hellos = append(r.hellos, fmt.Sprint(hello.CipherSuites, hello.Extensions, hello.SupportedCurves, " for ", hello.SupportedProtos))
+				return nil, nil
+			},
+		})
 	}
 	t.Cleanup(func() { ln.Close() })
 	go func() {
@@ -295,6 +321,62 @@ func TestResolverConnections(t *testing.T) {
 				}
 				if used, opened := used.Load(), resolver.opened.Load(); way != "Connect" && opened > used {
 					t.Errorf("%d connections, but only %d through the program", opened, used)
+				}
+			})
+		}
+	}
+}
+
+// If the resolver answers only a few queries on each connection, the tunnel uses several. The
+// program opens all of them, they have the same TLS fingerprint, and Close ends them.
+func TestSeveralConnections(t *testing.T) {
+	trustTestServers(t)
+	serverAddr, pubkey := newEchoServer(t)
+	for _, test := range []struct {
+		kind         string
+		resolverType client.ResolverType
+		fingerprints string
+	}{{"TCP", client.ResolverTypeTCP, ""}, {"DoT", client.ResolverTypeDOT, "none"}, {"DoT", client.ResolverTypeDOT, "random"}} {
+		for _, control := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s,%s,control=%v", test.kind, test.fingerprints, control), func(t *testing.T) {
+				handlers := countHandlers()
+				resolver := startResolver(t, test.kind, serverAddr)
+				resolver.rate = 20
+				var used atomic.Int32
+				r := client.Resolver{ResolverType: test.resolverType, ResolverAddr: resolver.addr, Fingerprints: test.fingerprints}
+				if control {
+					r.DialerControl = func(_, _ string, _ syscall.RawConn) error {
+						used.Add(1)
+						return nil
+					}
+				} else {
+					r.DialContext = func(ctx context.Context, network, address string) (net.Conn, error) {
+						used.Add(1)
+						return (&net.Dialer{}).DialContext(ctx, network, address)
+					}
+				}
+				tunnel := newClient(t, resolver.addr, pubkey)
+				tunnel.Resolver = r
+				defer tunnel.Close()
+				stream := connectTunnel(t, tunnel)
+				for start := time.Now(); resolver.opened.Load() < 3 && time.Since(start) < 20*time.Second; {
+					if err := roundTrip(stream, 1000); err != nil {
+						t.Fatal(err)
+					}
+				}
+				stream.Close()
+				waitFor(t, "the end of the stream in the server", func() bool { return handlers() == 0 })
+				tunnel.Close()
+				waitFor(t, "the end of all connections", func() bool { return resolver.closed.Load() == resolver.opened.Load() })
+				if n := resolver.opened.Load(); n < 3 || n > used.Load() {
+					t.Errorf("%d connections, %d through the program", n, used.Load())
+				}
+				resolver.mu.Lock()
+				defer resolver.mu.Unlock()
+				for _, hello := range resolver.hellos {
+					if hello != resolver.hellos[0] || !strings.HasSuffix(hello, " for []") { // Knot Resolver refuses HTTP.
+						t.Errorf("another TLS fingerprint, or not for DoT:\n%s\n%s", resolver.hellos[0], hello)
+					}
 				}
 			})
 		}

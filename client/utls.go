@@ -128,6 +128,37 @@ func dialUTLS(ctx context.Context, dial dialFunc, network, addr string, config *
 	return uconn, nil
 }
 
+// sameHello returns dialTLS, and a function like it for connections that are to look like
+// the last one from dialTLS, as those of one program do: with the same fingerprint, also
+// if that is a randomized one. It tries no other fingerprint, because its connections may
+// fail for another reason, when the resolver does not allow several.
+func sameHello(dialTLSContext, dialTCP dialFunc) (first, more dialFunc) {
+	var last atomic.Pointer[utls.ClientHelloID] // nil for the TLS of Go
+	first = func(ctx context.Context, network, addr string) (net.Conn, error) {
+		conn, err := dialTLSContext(ctx, network, addr)
+		if err == nil {
+			last.Store(nil)
+			if conn, ok := conn.(*utls.UConn); ok {
+				id := conn.ClientHelloID // with the seed
+				last.Store(&id)
+			}
+		}
+		return conn, err
+	}
+	more = func(ctx context.Context, network, addr string) (net.Conn, error) {
+		id := last.Load()
+		if id == nil {
+			return dialTLS(ctx, dialTCP, network, addr)
+		}
+		conn, err := dialUTLS(ctx, dialTCP, network, addr, nil, id, true)
+		if err != nil {
+			return nil, err
+		}
+		return conn, nil
+	}
+	return first, more
+}
+
 // fixRandomHello takes out of a randomized hello what would make the handshake
 // fail: X25519MLKEM768 without its key share and a P-256 key share next to an
 // X25519 one, which uTLS cannot handle if the server picks them, and key shares
