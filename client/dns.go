@@ -232,6 +232,7 @@ type DNSPacketConn struct {
 	current     *dnsTransport
 	replaced    chan struct{}
 	live        atomic.Pointer[liveness] // of the latest KCP conversation, or nil
+	queries     queryCount
 	// QueuePacketConn is the direct receiver of ReadFrom and WriteTo calls.
 	// recvLoop and sendLoop take the messages out of the receive and send
 	// queues and actually put them on the network.
@@ -551,6 +552,7 @@ func (c *DNSPacketConn) recvLoop(transport survive.Reader, tr *dnsTransport, add
 		if err == nil {
 			path.answer()
 			tr.answers.Add(1)
+			c.queries.answered.Add(1)
 			if live := c.live.Load(); live != nil {
 				live.answered()
 			}
@@ -758,6 +760,7 @@ func (c *DNSPacketConn) send(transport net.PacketConn, p []byte, addr net.Addr) 
 		return err
 	}
 
+	c.queries.sent.Add(1)
 	_, err = transport.WriteTo(buf, addr)
 	return err
 }

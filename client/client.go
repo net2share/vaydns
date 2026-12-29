@@ -468,6 +468,7 @@ type Tunnel struct {
 	cancel       context.CancelCauseFunc
 
 	idMemory        idMemory                       // about the tunnel server
+	lastStuck       atomic.Pointer[time.Time]      // see stuck
 	warned          []string                       // the warnings about settings that have been logged
 	setMTU, usedMTU int                            // TunnelServer.MTU before and after InitiateKCPConn has replaced it
 	fingerprints    map[[2]string]*fingerprintList // by the ResolverAddr and Fingerprints of the resolver
@@ -953,6 +954,7 @@ func (t *Tunnel) openKCP(tr *transport, mtu int) (*kcp.UDPSession, *liveness, er
 	live := newLiveness()
 	live.log, live.quiet = t.logger(), min(t.effectiveKeepAlive(), 365*24*time.Hour)+outageAfter
 	live.datagrams.Store(overUDP(tr.resolverConn))
+	live.stuck.queries, live.stuck.last = &tr.dnsPacketConn.queries, &cmp.Or(t.original, t).lastStuck
 	conn, err := kcp.NewConn2(tr.remoteAddr, nil, 0, 0, livePacketConn{tr.dnsPacketConn, live})
 	if err != nil {
 		return nil, nil, fmt.Errorf("opening KCP conn: %w", err)
@@ -960,6 +962,7 @@ func (t *Tunnel) openKCP(tr *transport, mtu int) (*kcp.UDPSession, *liveness, er
 	// KCP reads already, so conv is last: before it is known, nothing counts as data.
 	live.setInterval = func(ms int) { conn.SetNoDelay(0, ms, 0, 1) }
 	live.setInterval(kcpInterval)
+	live.timeout = func() time.Duration { return time.Duration(conn.GetRTO()) * time.Millisecond }
 	live.conv.Store(conn.GetConv())
 	conn.SetStreamMode(true)
 	conn.SetWindowSize(t.effectiveKCPWindowSize(), t.effectiveKCPWindowSize())

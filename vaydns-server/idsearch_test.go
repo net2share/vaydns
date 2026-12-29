@@ -26,6 +26,12 @@ import (
 // newSizedServer starts an echo server that accepts only ClientIDs of size bytes.
 func newSizedServer(t *testing.T, privkey []byte, size int) (addr string) {
 	t.Helper()
+	return newFilteredServer(t, privkey, size, new(segmentFilter))
+}
+
+// newFilteredServer is the same with a filter for its answers.
+func newFilteredServer(t *testing.T, privkey []byte, size int, filter *segmentFilter) (addr string) {
+	t.Helper()
 	upstream, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -45,7 +51,7 @@ func newSizedServer(t *testing.T, privkey []byte, size int) (addr string) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { dnsConn.Close() })
-	go run(privkey, dns.Name{[]byte("t"), []byte("example"), []byte("com")}, upstream.Addr().String(), dnsConn, nil, nil,
+	go run(privkey, dns.Name{[]byte("t"), []byte("example"), []byte("com")}, upstream.Addr().String(), filteredConn{dnsConn, filter}, nil, nil,
 		defaultIdleTimeout, defaultKeepAlive, 100, 100, turbotunnel.QueueOverflowDrop, turbotunnel.WireConfig{ClientIDSize: size})
 	return dnsConn.LocalAddr().String()
 }

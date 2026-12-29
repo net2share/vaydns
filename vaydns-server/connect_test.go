@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
@@ -21,6 +22,7 @@ import (
 	"github.com/xtaci/kcp-go/v5"
 
 	"github.com/net2share/vaydns/client"
+	"github.com/net2share/vaydns/dns"
 )
 
 // These tests run Connect, Dial, Serve and Close against the real server, over UDP, DoT and
@@ -327,6 +329,96 @@ func TestShortOutage(t *testing.T) {
 			time.Sleep(tunnel.IdleTimeout*3/2 + 200*time.Millisecond)
 			p.silent.Store(false)
 			echoWithin(t, conn, 10*time.Second)
+		})
+	}
+}
+
+// segmentFilter drops the first segment with data that it sees, and the same one each time that it
+// is sent again.
+type segmentFilter struct {
+	on    atomic.Bool
+	first atomic.Value // the conversation and the number of the segment
+}
+
+// drops returns whether a packet of KCP has the segment.
+func (f *segmentFilter) drops(p []byte) bool {
+	for f.on.Load() && len(p) >= kcp.IKCP_OVERHEAD {
+		if p[4] == kcp.IKCP_CMD_PUSH {
+			segment := string(p[:4]) + string(p[kcp.IKCP_SN_OFFSET:][:4])
+			f.first.CompareAndSwap(nil, segment)
+			if f.first.Load() == segment {
+				return true
+			}
+		}
+		p = p[min(kcp.IKCP_OVERHEAD+int(binary.LittleEndian.Uint32(p[20:])), len(p)):]
+	}
+	return false
+}
+
+// filteredConn does not send the answers that have the segment.
+type filteredConn struct {
+	net.PacketConn
+	filter *segmentFilter
+}
+
+func (c filteredConn) WriteTo(b []byte, addr net.Addr) (int, error) {
+	if resp, err := dns.MessageFromWireFormat(b); err == nil && len(resp.Answer) == 1 {
+		payload, _ := dns.DecodeRDataTXT(resp.Answer[0].Data)
+		for len(payload) >= 2 {
+			end := 2 + int(binary.BigEndian.Uint16(payload))
+			if end > len(payload) {
+				break
+			}
+			if c.filter.drops(payload[2:end]) {
+				return len(b), nil
+			}
+			payload = payload[end:]
+		}
+	}
+	return c.PacketConn.WriteTo(b, addr)
+}
+
+// Something on the way may drop a packet each time that it is sent, for example a filter. Then
+// the client begins a new session.
+func TestPacketThatNeverArrives(t *testing.T) {
+	for _, test := range []struct {
+		from  string
+		after time.Duration // at most
+	}{{"client", 20 * time.Second}, {"server", 35 * time.Second}} {
+		t.Run(test.from, func(t *testing.T) {
+			t.Parallel()
+			var queries, answers segmentFilter
+			filter := &queries
+			if test.from == "server" {
+				filter = &answers
+			}
+			privkey, pubkey := newKey(t)
+			server := newFilteredServer(t, privkey, 0, &answers)
+			nobody, err := net.ListenPacket("udp", "127.0.0.1:0")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer nobody.Close()
+			tunnel := newClient(t, newSwitch(t, func(payload []byte) (time.Duration, []string) {
+				if n := idSizeOf(payload); len(payload) > n+1 && queries.drops(payload[n+1:]) {
+					return 0, []string{nobody.LocalAddr().String()}
+				}
+				return 0, []string{server}
+			}), pubkey)
+			defer tunnel.Close()
+			conn := mustDial(t, tunnel)
+			echoWorks(t, conn)
+			filter.on.Store(true)
+			start := time.Now()
+			conn.SetDeadline(start.Add(60 * time.Second))
+			conn.Write([]byte("x"))
+			if _, err := conn.Read(make([]byte, 1)); !errors.Is(err, net.ErrClosed) {
+				t.Errorf("the connection ends with %v", err)
+			}
+			if d := time.Since(start); d > test.after {
+				t.Errorf("only after %v", d)
+			}
+			echoWorks(t, mustDial(t, tunnel))
 		})
 	}
 }
