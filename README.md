@@ -371,7 +371,9 @@ sudo sysctl --system
 
 Most home routers cannot be changed like that. There, a larger number of queries per port can help, but not above `10`: on some networks, a UDP flow to a resolver goes silent after 11 to 31 queries, while a new source port is answered at once. Use `-1` only for a resolver on this computer: a worker then does not pause after a query without answer, so when a public resolver stops answering, the client goes on with about 200 queries per second.
 
-With a resolver of Google (`8.8.8.8`), `-udp-workers 200` is about 70 % faster than the default. Others limit the number of queries and gain nothing: Quad9 stopped answering for a while.
+**Limits of public resolvers:** A public resolver may stop answering when it gets too many queries. In our tests over UDP, Google (`8.8.8.8`) then gave no answers for a domain for about 15 minutes. That happened several times, after about a minute with around 1,000 queries per second; another time, the same rate went well for 2.5 minutes. All users of the domain count together, but other domains on the same server go on. One busy client on a fast line can be enough.
+
+If this happens, use another resolver for that time. To avoid it, try `-rps 700`: with one client, Google kept answering for the 4 minutes of our test. Uploads took twice as long, and downloads were as fast as before. `-rps` counts for each client, so with several busy users, choose a smaller number or use several resolvers. Quad9 also stopped answering for a while. More `-udp-workers` can make a tunnel faster when the resolver is far away, but it also reaches such a limit sooner.
 
 The fewer source ports the client uses, the easier it is to forge answers to it, and the easier its traffic is to recognise and to block. With a number above 10, a worker takes a new socket early if 6 queries in a row get no answer, because the port may be blocked. It also takes a new one after a socket error.
 
@@ -409,7 +411,7 @@ The client logs how much fits into a query as `effective MTU`. It must be at lea
 
 | Flag               | Description                                                | Default         |
 | ------------------ | ---------------------------------------------------------- | --------------- |
-| `-rps N`           | Rate limit outgoing DNS queries per second (0 = unlimited). After a pause, it can send the queries of one second at once. For resolvers that block clients above a limit. Below 5, even small requests can take many seconds or fail. | `0`             |
+| `-rps N`           | Rate limit outgoing DNS queries per second (0 = unlimited). After a pause, it can send the queries of one second at once. For resolvers that block clients above a limit, or stop answering for a domain, see *Limits of public resolvers* above. Below 5, even small requests can take many seconds or fail. | `0`             |
 | `-dnstt-compat`    | [Deprecated](#moving-to-v05). Use original dnstt wire format (8-byte ClientID, padding prefixes). Also changes some defaults, see [below](#what--dnstt-compat-changes). | `false`         |
 | `-clientid-size N` | [Deprecated](#moving-to-v05), but works as before in v0.4. ClientID size in bytes. Normally, leave it out: `0` means 4, or 2 if the server does not understand 4, as before v0.3.0 (see [Client IDs](#client-ids)). No effect with `-dnstt-compat`. | `0`             |
 | `-record-type TYPE` | DNS record type for downstream data: `txt`, `null`, `cname`, `a`, `aaaa`, `mx`, `ns`, `srv`, `caa`. Must match the server, see [Record types](#record-types). | `txt`           |

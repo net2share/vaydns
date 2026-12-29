@@ -251,6 +251,14 @@ Rate limit outgoing DNS queries to
 per second.
 Uses a token bucket with 1-second burst allowance.
 Useful for resolvers that block clients above a limit.
+In our tests, Google stopped answering for a domain for about 15 minutes
+after about a minute with around 1,000 queries per second,
+from all users of the domain together.
+With
+.Cm 700
+and one client, it kept answering.
+The limit is for each client,
+so several busy clients need a smaller number.
 Below 5, even small requests can take many seconds or fail.
 0 means unlimited.
 Default:
@@ -282,11 +290,10 @@ Default:
 Number of concurrent UDP worker goroutines.
 Each waits for an answer before it sends the next query,
 so this limits the speed.
-.Cm 200
-is about 70 % faster with a resolver of Google.
-Others limit the number of queries,
-gain nothing,
-and may stop answering for a while.
+More of them can make a tunnel faster when the resolver is far away,
+but public resolvers limit the number of queries,
+and may stop answering for a while when there are too many; see
+.Fl rps .
 Only applies when using
 .Fl udp
 without

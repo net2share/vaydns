@@ -362,7 +362,7 @@ r.Fingerprints = "Firefox"            // TLS fingerprints for DoT and DoH, see "
 r.RoundTripper = customTransport      // custom HTTP transport for DoH (then Fingerprints has no effect)
 r.DialerControl = socketControl       // called for every socket to the resolver (SO_MARK, SO_BINDTODEVICE, etc.)
 r.DialContext = dialFunction          // opens every connection to the resolver, instead of DialerControl
-r.UDPWorkers = 200                    // concurrent UDP workers, see "Speed and traffic"
+r.UDPWorkers = 50                     // concurrent UDP workers (0 = 100), see "Speed and traffic"
 r.UDPSharedSocket = true              // single socket mode
 r.UDPQueriesPerSocket = 10            // queries from one socket and source port (0 = 5, -1 = keep the socket)
 r.UDPTimeout = 500 * time.Millisecond // per-query timeout
@@ -768,7 +768,7 @@ The only connections are those to the resolver, and `Protect` keeps them out of 
 
 ## Speed and traffic
 
-**UDP workers.** Over UDP, a worker waits for the answer to its query before it sends the next one, so `UDPWorkers` limits the speed. With a resolver of Google (`8.8.8.8`), `UDPWorkers = 200` is about 70 % faster than the default of 100. Other resolvers limit the number of queries, and gain nothing: Quad9 stopped answering for a while. Try it with your resolver before you change the default.
+**UDP workers.** Over UDP, a worker waits for the answer to its query before it sends the next one, so `UDPWorkers` limits the speed. More of them can make a tunnel faster when the resolver is far away, but public resolvers limit the number of queries, and may then stop answering for a while. In our tests, Google (`8.8.8.8`) went silent for a domain for about 15 minutes after about a minute with around 1,000 queries per second, from all users of the domain together. With `TunnelServer.RPS = 700` and one client, it kept answering in a test of 4 minutes. `RPS` counts for each tunnel, so several busy ones need a smaller number.
 
 **An idle tunnel.** With the defaults, an open tunnel that nobody uses needs about 70 MB a day over UDP. With a `KeepAlive` of 5 s on both sides (`-keepalive 5s` on the server), it is about 30 MB. In return, messages that the server sends by itself arrive later.
 
