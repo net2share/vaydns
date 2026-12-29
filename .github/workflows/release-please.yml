@@ -110,6 +110,8 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: write
+      id-token: write # to sign the record
+      attestations: write # and to store it
     steps:
       - name: Download all artifacts
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
@@ -125,6 +127,13 @@ jobs:
           for f in vaydns-*; do
             sha256sum "$f" > "$f.sha256"
           done
+
+      # A signed record of the workflow run that the files are from, for
+      # "gh attestation verify". Before the upload, so that no file is published without it.
+      - name: Attest the release files
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: release/*
 
       # The release is created as a draft (release-please-config.json), so it is
       # published only once every file is up. Published releases are immutable.
