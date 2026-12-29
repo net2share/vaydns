@@ -177,6 +177,16 @@ func TestStart(t *testing.T) {
 	}
 }
 
+// The log names a flag that goes away once, and only if it is used.
+func TestDeprecatedFlags(t *testing.T) {
+	for args, expected := range map[string]int{"": 0, "-clientid-size 4": 0, "-dnstt-compat=false": 0, "-dnstt-compat": 1} {
+		output, _ := runUntil(t, listening, strings.Fields(args)...)
+		if n := strings.Count(output, "-dnstt-compat is deprecated"); n != expected || strings.Count(output, "deprecated") != n {
+			t.Errorf("%q: %d warnings, expected %d:\n%s", args, n, expected, output)
+		}
+	}
+}
+
 // settingsOf returns the settings from a log of the program, by their flags.
 func settingsOf(t *testing.T, log string) map[string]string {
 	t.Helper()

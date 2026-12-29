@@ -11,10 +11,14 @@ type WireConfig struct {
 	// dnstt compatibility mode sets this to 8.
 	ClientIDSize int
 	// Compat enables the original dnstt wire format with padding prefixes.
+	//
+	// Deprecated: It goes away in v0.5, with dnstt mode.
 	Compat bool
 }
 
 // IsDnstt reports whether dnstt wire compatibility is active.
+//
+// Deprecated: It goes away in v0.5, with dnstt mode.
 func (wc WireConfig) IsDnstt() bool {
 	return wc.Compat
 }

@@ -62,6 +62,8 @@ const (
 )
 
 // Default timeouts for dnstt compatibility mode.
+//
+// Deprecated: Dnstt mode goes away in v0.5, see TunnelServer.DnsttCompat.
 const (
 	DnsttIdleTimeout = 2 * time.Minute
 	DnsttKeepAlive   = 10 * time.Second
@@ -97,7 +99,7 @@ type Resolver struct {
 	// if Fingerprints is set. nil means the default of Fingerprints, and
 	// &utls.HelloGolang the TLS of Go.
 	//
-	// Deprecated: Use Fingerprints. It will go in the version after 0.3.
+	// Deprecated: Use Fingerprints. It goes away in v0.5.
 	UTLSClientHelloID *utls.ClientHelloID
 
 	// RoundTripper overrides the HTTP transport for DoH. If set, Fingerprints and
@@ -249,6 +251,8 @@ type TunnelServer struct {
 
 	// DnsttCompat enables the original dnstt wire format (8-byte ClientID,
 	// padding prefixes). When true, ClientIDSize is forced to 8.
+	//
+	// Deprecated: It goes away in v0.5. For a dnstt server, use a dnstt client.
 	DnsttCompat bool
 
 	// ClientIDSize is the ClientID size in bytes (default: 0 or less = 4, or 2 if the
@@ -582,7 +586,7 @@ func (t *Tunnel) effectiveKCPWindowSize() int {
 // old connection and all layers above it, unless it fails.
 //
 // Deprecated: Use Connect, which does all steps, or Dial or Serve, which connect by
-// themselves. It will go in the version after 0.3.
+// themselves. It goes away in v0.5.
 func (t *Tunnel) InitiateResolverConnection() error {
 	ctx := t.untilClosed()
 	if err := t.begin(); err != nil {
@@ -877,7 +881,7 @@ func (r Resolver) connect(ctx context.Context, o connectOptions) (net.PacketConn
 // InitiateDNSPacketConn wraps the resolver connection with DNS encoding. When it is
 // called again, it closes the old layer and all above it.
 //
-// Deprecated: Use Connect. It will go in the version after 0.3.
+// Deprecated: Use Connect. It goes away in v0.5.
 func (t *Tunnel) InitiateDNSPacketConn(domain dns.Name) error {
 	closeOld := func() {}
 	defer func() { closeOld() }() // after t.mu is unlocked
@@ -919,8 +923,7 @@ func (t *Tunnel) openDNS(tr *transport, domain dns.Name) {
 // mtu is an upper limit like TunnelServer.MTU, or 0 for none. When it is called again,
 // it closes the old connection and all layers above it, unless it fails.
 //
-// Deprecated: Use Connect, and TunnelServer.MTU for the limit. It will go in the version
-// after 0.3.
+// Deprecated: Use Connect, and TunnelServer.MTU for the limit. It goes away in v0.5.
 func (t *Tunnel) InitiateKCPConn(mtu int) error {
 	mtu, err := t.initiateKCPConn(mtu)
 	if err == nil {
@@ -985,7 +988,7 @@ func (t *Tunnel) openKCP(tr *transport, mtu int) (*kcp.UDPSession, *liveness, er
 // The timeout is controlled by HandshakeTimeout (default 15s). A KCP connection
 // can have only one Noise channel.
 //
-// Deprecated: Use Connect. It will go in the version after 0.3.
+// Deprecated: Use Connect. It goes away in v0.5.
 func (t *Tunnel) InitiateNoiseChannel() error {
 	ctx := t.untilClosed()
 	t.mu.Lock()
@@ -1048,7 +1051,7 @@ func (t *Tunnel) smuxConfig() *smux.Config {
 // InitiateSmuxSession establishes a multiplexed session over the Noise channel,
 // which can have only one.
 //
-// Deprecated: Use Connect. It will go in the version after 0.3.
+// Deprecated: Use Connect. It goes away in v0.5.
 func (t *Tunnel) InitiateSmuxSession() error {
 	t.mu.Lock()
 	defer t.mu.Unlock()
@@ -1095,7 +1098,7 @@ func shouldLogCopyError(err error) bool {
 
 // OpenStream opens a stream in the session of the Initiate* steps.
 //
-// Deprecated: Use Dial, which also connects. It will go in the version after 0.3.
+// Deprecated: Use Dial, which also connects. It goes away in v0.5.
 func (t *Tunnel) OpenStream() (net.Conn, error) {
 	stream, conv, err := t.openStream()
 	if err != nil {
@@ -1125,7 +1128,7 @@ func (t *Tunnel) openStream() (stream *smux.Stream, conv uint32, err error) {
 // Handle forwards data between a local TCP connection and a tunnel stream.
 // It does not close lconn.
 //
-// Deprecated: Use Serve, or Dial and io.Copy. It will go in the version after 0.3.
+// Deprecated: Use Serve, or Dial and io.Copy. It goes away in v0.5.
 func (t *Tunnel) Handle(lconn *net.TCPConn) error {
 	stream, _, err := t.openStream()
 	if err != nil {
@@ -1215,8 +1218,7 @@ func DNSNameCapacity(domain dns.Name, maxQnameLen int, maxNumLabels int) int {
 // "3*Chrome,2*Firefox") and randomly selects a ClientHelloID. For "none", that is
 // &utls.HelloGolang, the TLS of Go.
 //
-// Deprecated: Use Resolver.Fingerprints, which takes the same text. It will go in the
-// version after 0.3.
+// Deprecated: Use Resolver.Fingerprints, which takes the same text. It goes away in v0.5.
 func SampleUTLSDistribution(spec string) (*utls.ClientHelloID, error) {
 	weights, labels, err := parseWeightedList(spec)
 	if err != nil {
@@ -1241,7 +1243,7 @@ func SampleUTLSDistribution(spec string) (*utls.ClientHelloID, error) {
 
 // UTLSClientHelloIDMap returns the list of supported uTLS fingerprint labels.
 //
-// Deprecated: Use FingerprintNames. It will go in the version after 0.3.
+// Deprecated: Use FingerprintNames. It goes away in v0.5.
 func UTLSClientHelloIDMap() []struct {
 	Label string
 	ID    *utls.ClientHelloID
@@ -1252,8 +1254,7 @@ func UTLSClientHelloIDMap() []struct {
 // Outbound takes lists of resolvers and tunnel servers, but Start uses only the first of each,
 // and cannot be stopped.
 //
-// Deprecated: Use a Tunnel, and its method Serve or ListenAndServe. It will go in the
-// version after 0.3.
+// Deprecated: Use a Tunnel, and its method Serve or ListenAndServe. It goes away in v0.5.
 type Outbound struct {
 	Resolvers     []Resolver
 	TunnelServers []TunnelServer
@@ -1261,7 +1262,7 @@ type Outbound struct {
 
 // NewOutbound creates an Outbound with the given resolvers and tunnel servers.
 //
-// Deprecated: Use a Tunnel. It will go in the version after 0.3.
+// Deprecated: Use a Tunnel. It goes away in v0.5.
 func NewOutbound(resolvers []Resolver, tunnelServers []TunnelServer) *Outbound {
 	return &Outbound{
 		Resolvers:     resolvers,
@@ -1272,8 +1273,7 @@ func NewOutbound(resolvers []Resolver, tunnelServers []TunnelServer) *Outbound {
 // Start begins accepting connections on bind and forwarding them through the
 // first resolver/server pair.
 //
-// Deprecated: Use Tunnel.ListenAndServe or Tunnel.Serve. It will go in the version after
-// 0.3.
+// Deprecated: Use Tunnel.ListenAndServe or Tunnel.Serve. It goes away in v0.5.
 func (o *Outbound) Start(bind string) error {
 	if len(o.Resolvers) == 0 || len(o.TunnelServers) == 0 {
 		return errors.New("a resolver and a tunnel server are required")

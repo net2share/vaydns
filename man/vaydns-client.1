@@ -396,6 +396,10 @@ Those of iOS 13 and later, and of Safari, do not work with Cloudflare over DoH,
 because of a bug in uTLS.
 .
 .It Fl dnstt-compat
+Deprecated: it goes away in v0.5.
+If the server is VayDNS, leave it out on both sides.
+For a dnstt server, use the original dnstt-client.
+.Pp
 Enable original dnstt wire protocol compatibility.
 Encodes packets in the original dnstt format (8-byte ClientID, padding
 prefixes) for connecting to a dnstt server.

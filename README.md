@@ -2,7 +2,7 @@
 
 Userspace DNS tunnel with support for DoH, DoT, and plaintext DNS over UDP or TCP. It carries TCP connections inside DNS messages, for networks where little else gets through.
 
-> VayDNS is a fork of [dnstt](https://www.bamsoftware.com/software/dnstt/) by David Fifield, with protocol optimizations and additional features. The wire protocol differs from upstream dnstt by default, but the `-dnstt-compat` flag enables interoperability with original dnstt clients and servers.
+> VayDNS is a fork of [dnstt](https://www.bamsoftware.com/software/dnstt/) by David Fifield, with protocol optimizations and additional features. The wire protocol differs from upstream dnstt by default. Up to v0.4, the `-dnstt-compat` flag enables interoperability with original dnstt clients and servers.
 
 ## Features
 
@@ -209,6 +209,34 @@ Update servers first, then clients. Old and new versions work together, except w
 | the Docker image | It does not run as root any more, see [Upgrading](#docker). |
 | a program with the client library | See [what has changed](docs/client-library.md#from-the-old-functions-to-the-new-ones). |
 
+## Moving to v0.5
+
+v0.5 will have one new message format instead of two old ones, ours and that of dnstt. With only one, we can make it harder to filter. The new format does not work with older clients or servers. So update both sides at the same time, or run two servers for a while:
+
+1. Start a server with v0.5 on another machine, with a [domain of its own](#dns-zone-setup). It can use the same key file, so the public key stays the same.
+2. Give your users the new client and the new domain.
+3. Stop the old server when its log has shown no new `session … ready` line for a week or so. Clients that stay connected do not write one.
+
+One machine is enough if it has a second IP address. Let the new server listen on `-udp :5301`, and send it the queries for that address, here `203.0.113.3`:
+
+```sh
+for proto in udp tcp; do
+  sudo iptables -I INPUT -p $proto --dport 5301 -j ACCEPT
+  sudo iptables -t nat -I PREROUTING -d 203.0.113.3 -i eth0 -p $proto --dport 53 -j REDIRECT --to-ports 5301
+done
+```
+
+Add these rules after those for the old server, because they have to stand above them. They are for IPv4 only, so leave out the AAAA record of the new domain.
+
+These still work, but are deprecated and go away in v0.5:
+
+| What | Instead |
+| --- | --- |
+| `-dnstt-compat` | If both sides are VayDNS, leave it out on both sides at the same time. With `-max-qname-len 253` on the client, queries stay as large as before. For dnstt clients, use the original `dnstt-server`, with the same key file. For a dnstt server, use the original `dnstt-client`. |
+| old functions of the client library | [New ones](docs/client-library.md#from-the-old-functions-to-the-new-ones) |
+
+If your program speaks our message format itself: the description of the new one, with examples in bytes, comes with or before v0.5.
+
 ## Configuration reference
 
 ### Server flags
@@ -228,7 +256,7 @@ Update servers first, then clients. Old and new versions work together, except w
 | `-idle-timeout D`    | Session idle timeout, the same as on the clients                  | `10s`      |
 | `-keepalive D`       | Keepalive ping interval, the same as on the clients. Must be less than `-idle-timeout`. | `2s`      |
 | `-fallback ADDR`     | UDP endpoint to forward non-DNS packets to (e.g. `127.0.0.1:8888`), for at most 4096 senders at a time: when one more comes, the one that has been silent the longest is dropped | —          |
-| `-dnstt-compat`      | Use original dnstt wire format (8-byte ClientID, padding prefixes). Also changes some defaults, see [below](#what--dnstt-compat-changes). | `false`    |
+| `-dnstt-compat`      | [Deprecated](#moving-to-v05). Use original dnstt wire format (8-byte ClientID, padding prefixes). Also changes some defaults, see [below](#what--dnstt-compat-changes). | `false`    |
 | `-clientid-size N`   | Accept only clients with this ClientID size in bytes. Normally, leave it out. With many users, set `4`, see [Client IDs](#client-ids). No effect with `-dnstt-compat`. | `4` and `2` |
 | `-record-type TYPE`  | DNS record type for downstream data: `txt`, `null`, `cname`, `a`, `aaaa`, `mx`, `ns`, `srv`, `caa`. Must match the client, see [Record types](#record-types). With `-dnstt-compat`, it is always `txt`. | `txt`      |
 | `-queue-size N`      | Packet queue size for transport and DNS layers, at least 32       | `512`      |
@@ -362,7 +390,7 @@ The client logs how much fits into a query as `effective MTU`. It must be at lea
 | Flag               | Description                                                | Default         |
 | ------------------ | ---------------------------------------------------------- | --------------- |
 | `-rps N`           | Rate limit outgoing DNS queries per second (0 = unlimited). After a pause, it can send the queries of one second at once. For resolvers that block clients above a limit. Below 5, even small requests can take many seconds or fail. | `0`             |
-| `-dnstt-compat`    | Use original dnstt wire format (8-byte ClientID, padding prefixes). Also changes some defaults, see [below](#what--dnstt-compat-changes). | `false`         |
+| `-dnstt-compat`    | [Deprecated](#moving-to-v05). Use original dnstt wire format (8-byte ClientID, padding prefixes). Also changes some defaults, see [below](#what--dnstt-compat-changes). | `false`         |
 | `-clientid-size N` | ClientID size in bytes. Normally, leave it out: `0` means 4, or 2 if the server does not understand 4, as before v0.3.0 (see [Client IDs](#client-ids)). No effect with `-dnstt-compat`. | `0`             |
 | `-record-type TYPE` | DNS record type for downstream data: `txt`, `null`, `cname`, `a`, `aaaa`, `mx`, `ns`, `srv`, `caa`. Must match the server, see [Record types](#record-types). | `txt`           |
 | `-utls SPEC`       | TLS fingerprint distribution (see below)                   | weighted random |
@@ -520,6 +548,8 @@ A resolver that accepts less gets the larger responses over TCP, which is slower
 Every response repeats the name of its query, and the server leaves room for the longest possible name. So with the default settings, responses have at most about 1080 bytes. With `txt`, data that is sent for the third time or more often can take all of `-mtu`, see [Wire protocol differences](#wire-protocol-differences). With a `-mtu` of `512` or less, the server uses the room that shorter names leave: with the default `-max-qname-len`, a packet then has 367 bytes instead of 215. This is not so for `cname`, `ns`, `mx` and `srv`.
 
 ## dnstt compatibility
+
+> **Deprecated:** `-dnstt-compat` goes away in v0.5, see [Moving to v0.5](#moving-to-v05).
 
 By default, VayDNS uses a leaner wire protocol than dnstt (4-byte ClientID, no padding). The `-dnstt-compat` flag restores the original dnstt format on both client and server, enabling interoperability with upstream dnstt binaries.
 

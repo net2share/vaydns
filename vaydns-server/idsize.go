@@ -69,7 +69,7 @@ func checkIDSize(payload []byte, idSize int, wireConfig turbotunnel.WireConfig) 
 			continue
 		}
 		if n == 8+1+3 && payload[8] == 224+3 || n == 8+1+2 && payload[8] == 224+2 { // see nextPacketDnstt
-			idSizeWarning.log(log.Warnf, "a dnstt client cannot connect: the server needs -dnstt-compat for it")
+			idSizeWarning.log(log.Warnf, "a dnstt client cannot connect: use the original dnstt-server for it, or -dnstt-compat (deprecated)")
 		} else if isDefaultIDSize(n) && isDefaultIDSize(idSize) {
 			otherDefaultInfo.log(log.Infof, "a client uses client IDs of %d bytes, but the server accepts only %s (see -clientid-size); clients since v0.3.0 find the right size by themselves, older ones cannot connect", n, idSizes(wireConfig))
 		} else {

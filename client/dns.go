@@ -53,6 +53,8 @@ var base32Encoding = base32.StdEncoding.WithPadding(base32.NoPadding)
 var forgedInfoMilestones = [...]uint64{10, 100, 500, 1000, 2500, 5000}
 
 // RateLimiter implements a token bucket rate limiter for DNS queries.
+//
+// Deprecated: Use TunnelServer.RPS. It goes away in v0.5, with NewDNSPacketConn.
 type RateLimiter struct {
 	mu       sync.Mutex
 	tokens   float64
@@ -64,6 +66,8 @@ type RateLimiter struct {
 // NewRateLimiter creates a new token bucket rate limiter with the given
 // queries-per-second rate. Returns nil for non-positive or invalid values,
 // which means unlimited.
+//
+// Deprecated: Use TunnelServer.RPS. It goes away in v0.5, with NewDNSPacketConn.
 func NewRateLimiter(rps float64) *RateLimiter {
 	if rps <= 0 || math.IsNaN(rps) || math.IsInf(rps, 0) {
 		return nil
@@ -198,6 +202,8 @@ func forgedInfoMilestone(total uint64) bool {
 // responses are vehicles for carrying data and for our purposes don't need to
 // be correlated. When sending a query, we generate a random ID, and when
 // receiving a response, we ignore the ID.
+//
+// Deprecated: Use a Tunnel. It goes away in v0.5, with NewDNSPacketConn.
 type DNSPacketConn struct {
 	clientID   turbotunnel.ClientID // of the next query; only sendLoop uses it
 	filler     bool                 // whether the packet in it gets one; the same
@@ -264,6 +270,9 @@ type knownSession struct {
 // maxNumLabels is the max number of data labels (0 = unlimited).
 // forgedStats is shared with the transport layer (e.g. UDPPacketConn) for
 // consistent forged response tracking; if nil, a new instance is created.
+//
+// Deprecated: Use a Tunnel, with Resolver.Open for a transport of your own. It goes away in
+// v0.5, whose message format also needs the public key of the server.
 func NewDNSPacketConn(transport net.PacketConn, addr net.Addr, domain dns.Name, rateLimiter *RateLimiter, maxQnameLen int, maxNumLabels int, wireConfig turbotunnel.WireConfig, forgedStats *ForgedStats, rrType uint16, queueSize int, overflowMode turbotunnel.QueueOverflowMode) *DNSPacketConn {
 	return newDNSPacketConn(transport, addr, domain, rateLimiter, maxQnameLen, maxNumLabels, wireConfig, forgedStats, rrType, queueSize, overflowMode, nil)
 }

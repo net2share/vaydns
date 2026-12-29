@@ -101,6 +101,16 @@ func TestStart(t *testing.T) {
 	}
 }
 
+// The log names a flag that goes away once, and only if it is used.
+func TestDeprecatedFlags(t *testing.T) {
+	for args, expected := range map[string]int{"": 0, "-clientid-size 4": 0, "-dnstt-compat=false": 0, "-dnstt-compat": 1} {
+		output := runServerProgram(t, "effective MTU", args)
+		if n := strings.Count(output, "-dnstt-compat is deprecated"); n != expected || strings.Count(output, "deprecated") != n {
+			t.Errorf("%q: %d warnings, expected %d:\n%s", args, n, expected, output)
+		}
+	}
+}
+
 // runServerProgram starts a server with args, and stops it when it has logged started.
 // It returns the log.
 func runServerProgram(t *testing.T, started, args string) (output string) {

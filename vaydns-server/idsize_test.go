@@ -327,8 +327,8 @@ func TestIDSizeWarning(t *testing.T) {
 		{0, dataPayload("abcdefgh", packet), "client IDs of 8 bytes cannot connect: the server accepts 4 or 2 bytes"},
 		{4, dataPayload("abc", packet), "client IDs of 3 bytes cannot connect: the server accepts 4 bytes"},
 		{3, dataPayload("abcd", packet), "client IDs of 4 bytes cannot connect: the server accepts 3 bytes"},
-		{0, dataPayload("abcdefgh\xe3xyz", packet), "a dnstt client cannot connect: the server needs -dnstt-compat"},
-		{0, dataPayload("abcdefgh\xe2xy", packet), "a dnstt client cannot connect: the server needs -dnstt-compat"},
+		{0, dataPayload("abcdefgh\xe3xyz", packet), "a dnstt client cannot connect: use the original dnstt-server for it, or -dnstt-compat (deprecated)"},
+		{0, dataPayload("abcdefgh\xe2xy", packet), "a dnstt client cannot connect: use the original dnstt-server for it, or -dnstt-compat (deprecated)"},
 	} {
 		expectOne(t, hook, &idSizeWarning, test.text, func() { check(test.idSize, test.payload) })
 		hook.Reset()

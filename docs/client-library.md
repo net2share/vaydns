@@ -199,7 +199,7 @@ A `ConnectError` counts what came back:
 | `REFUSED` | The resolver does not work for you, or not for this domain. |
 | `Other` | The answers do not come from the tunnel server: they are forged, or the resolver does not support the record type. With `a` and `aaaa`, the server can also be older than v0.3.0. |
 | `HTTPErrors` | The DoH resolver answers, but not with a DNS message: 403 or 429 if it refuses you or so many requests, 502 or 504 if it gets no answer from the server. With 404 or a web page, there is no resolver at this address, or the network wants its users to log in first. `ResolverErr` has the last one. |
-| `Answers`, not `Acknowledged` | The server answers, but does not understand the client: the dnstt mode is different, or the client ID size (with `ClientIDSize` 0, the client understands servers with 4 and with 2 bytes, but only with 2 if the domain is too long for 4). Or many packets are lost, or the resolver drops long names (see `MaxQnameLen`). |
+| `Answers`, not `Acknowledged` | The server answers, but does not understand the client: the dnstt mode is different, or the client ID size (with `ClientIDSize` 0, the client understands servers with 4 and with 2 bytes, but only with 2 if the domain is too long for 4), or the server is v0.5 or later, which needs a newer client. Or many packets are lost, or the resolver drops long names (see `MaxQnameLen`). |
 | `Acknowledged` | The server has received the handshake, but its answer has not arrived: the public key is wrong, or many packets are lost, or the resolver drops long names (see `MaxQnameLen`). |
 
 ```go
@@ -215,7 +215,7 @@ case !errors.As(err, &failed):
 case failed.Acknowledged:
 	fmt.Println("check the public key, or try again on a better network")
 case failed.Answers > 0:
-	fmt.Println("check the client ID size and the dnstt mode of the server")
+	fmt.Println("check the client ID size and the dnstt mode of the server, or the server is v0.5 or later, which needs a newer client")
 case failed.NXDOMAIN > 0:
 	fmt.Println("check the domain and the record type")
 default:
@@ -369,7 +369,7 @@ r.UDPTimeout = 500 * time.Millisecond // per-query timeout
 r.UDPAcceptErrors = true              // accept the first response, also an error or an empty one (disables forged filtering)
 
 // Tunnel server options
-ts.DnsttCompat = true   // original dnstt wire format; the record type is then always txt
+ts.DnsttCompat = true   // deprecated: original dnstt wire format; the record type is then always txt
 ts.ClientIDSize = 3     // must be the same as on the server; leave it 0 (the default) unless the server uses another size than 4, or 2 as before v0.3.0: the client finds out which of these two it is
 ts.MaxQnameLen = 80     // QNAME length constraint, for resolvers that need shorter names than the default
 ts.MaxNumLabels = 2     // label count constraint
@@ -774,7 +774,7 @@ The only connections are those to the resolver, and `Protect` keeps them out of 
 
 ## From the old functions to the new ones
 
-Everything that a program for v0.2.9 uses still works, but these functions are deprecated and will go in the version after 0.3:
+Everything that a program for v0.2.9 uses still works, but these functions and fields are deprecated and go away in v0.5, which has one new message format (see [the README](../README.md#moving-to-v05)):
 
 | Old | New |
 |---|---|
@@ -783,6 +783,9 @@ Everything that a program for v0.2.9 uses still works, but these functions are d
 | `Handle(conn)` | `Serve(ctx, listener)`, or `Dial` and `io.Copy` |
 | `Outbound` | `Tunnel` |
 | `UTLSClientHelloID`, `SampleUTLSDistribution`, `UTLSLookup`, `UTLSClientHelloIDMap`, `UTLSDialContext`, `NewUTLSRoundTripper` | [`Resolver.Fingerprints`](#tls-fingerprint), `FingerprintNames` |
+| `NewDNSPacketConn`, `DNSPacketConn` | `Tunnel`, with [`Resolver.Open`](#vpn-apps-and-other-cores) for a transport of your own |
+| `NewRateLimiter`, `RateLimiter` | `TunnelServer.RPS` |
+| `DnsttCompat`, `DnsttIdleTimeout`, `DnsttKeepAlive`, and `Compat` and `IsDnstt` of `turbotunnel.WireConfig` | nothing; for a dnstt server, use a dnstt client |
 
 `ListenAndServe` stays.
 
