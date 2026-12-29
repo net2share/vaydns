@@ -317,8 +317,7 @@ func (t *Tunnel) mtu(domain dns.Name, most int) (int, error) {
 	wireConfig := ts.wireConfig(domain)
 	mtu := ts.nameMTU(domain, wireConfig)
 	if mtu < minMTU {
-		return 0, fmt.Errorf("MTU %d is too small (minimum %d); try increasing MaxQnameLen (currently %d), increasing MaxNumLabels (currently %d), using a shorter domain, or decreasing ClientIDSize (currently %d)",
-			mtu, minMTU, ts.effectiveMaxQnameLen(), ts.MaxNumLabels, wireConfig.ClientIDSize)
+		return 0, fmt.Errorf("MTU %d is too small (minimum %d); try %s", mtu, minMTU, ts.moreRoom(domain, mtu))
 	}
 	for _, limit := range []int{most, t.mtuLimit()} {
 		if limit <= 0 {
@@ -330,6 +329,29 @@ func (t *Tunnel) mtu(domain dns.Name, most int) (int, error) {
 		mtu = min(mtu, limit)
 	}
 	return mtu, nil
+}
+
+// moreRoom returns which settings can give names below domain enough room, instead of mtu: each of
+// them alone, or if none is enough, those that help together.
+func (ts *TunnelServer) moreRoom(domain dns.Name, mtu int) string {
+	list := func(least int, separator string) string {
+		var changes []string
+		add := func(domain dns.Name, maxQnameLen, maxNumLabels, idSize int, format string, args ...any) {
+			other := *ts
+			other.MaxQnameLen, other.MaxNumLabels, other.ClientIDSize = maxQnameLen, maxNumLabels, idSize
+			if other.nameMTU(domain, other.wireConfig(domain)) >= least {
+				changes = append(changes, fmt.Sprintf(format, args...))
+			}
+		}
+		shortest := dns.Name{[]byte("a"), []byte("bc")}
+		add(shortest, ts.MaxQnameLen, ts.MaxNumLabels, ts.ClientIDSize, "using a shorter domain")
+		add(domain, 253, ts.MaxNumLabels, ts.ClientIDSize, "increasing MaxQnameLen (currently %d)", ts.effectiveMaxQnameLen())
+		add(domain, ts.MaxQnameLen, 0, ts.ClientIDSize, "increasing MaxNumLabels (currently %d)", ts.MaxNumLabels)
+		// Servers do not accept a smaller one by default.
+		add(domain, ts.MaxQnameLen, ts.MaxNumLabels, oldClientIDSize, "decreasing ClientIDSize (currently %d)", ts.ClientIDSize)
+		return strings.Join(changes, separator)
+	}
+	return cmp.Or(list(minMTU, " or "), list(mtu+1, " and "))
 }
 
 // mtuLimit returns TunnelServer.MTU as the program has set it. InitiateKCPConn replaces it

@@ -90,6 +90,7 @@ var Settings = []Setting{
 	{fields{"MaxQnameLen": -1}, args("-max-qname-len -1"), "", Everywhere},
 	{fields{"MaxQnameLen": 50}, args("-max-qname-len 50"), "increasing MaxQnameLen (currently 50)", Everywhere},
 	{fields{"MaxQnameLen": 255}, args("-max-qname-len 255"), "", Everywhere}, // like 253
+	{fields{"Addr": strings.Repeat("a", 43) + ".example.com", "MaxQnameLen": 101}, args("-domain " + strings.Repeat("a", 43) + ".example.com"), "try using a shorter domain or increasing MaxQnameLen (currently 101)", Everywhere},
 	{fields{"MaxNumLabels": -1}, args("-max-num-labels -1"), "", Everywhere},
 	{fields{"MaxNumLabels": 1}, args("-max-num-labels 1"), "", Everywhere},
 	{fields{"MTU": -1}, nil, "", Everywhere},
