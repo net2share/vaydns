@@ -214,6 +214,10 @@ There are at most 4096 senders at a time;
 when one more comes, the one that has been silent the longest is dropped.
 .
 .It Fl dnstt-compat
+Deprecated: it goes away in v0.5.
+If your clients are VayDNS, leave it out on both sides.
+For dnstt clients, use the original dnstt-server with the same key file.
+.Pp
 Enable original dnstt wire protocol compatibility.
 Uses 8-byte ClientIDs and the padding-aware upstream packet format,
 allowing the server to accept connections from original dnstt clients.

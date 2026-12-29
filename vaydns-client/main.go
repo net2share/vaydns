@@ -182,7 +182,7 @@ Known TLS fingerprints for -utls are:
 	flag.StringVar(&udpTimeoutStr, "udp-timeout", client.DefaultUDPResponseTimeout.String(), "per-query UDP response timeout (e.g. 200ms, 1s)")
 	flag.IntVar(&udpQueriesPerSocket, "udp-queries-per-socket", 1, "queries that a UDP worker sends from one socket before it opens a new one (-1 = keep the socket)")
 	flag.BoolVar(&udpAcceptErrors, "udp-accept-errors", false, "accept the first DNS response, also an error or an empty one, instead of filtering them (disables censorship evasion)")
-	flag.BoolVar(&compatDnstt, "dnstt-compat", false, "use original dnstt wire format (8-byte ClientID, padding prefixes)")
+	flag.BoolVar(&compatDnstt, "dnstt-compat", false, "deprecated, goes away in v0.5: use original dnstt wire format (8-byte ClientID, padding prefixes)")
 	flag.IntVar(&clientIDSize, "clientid-size", 0, "client ID size in bytes; 0 means 4, or 2 if the server does not understand 4, as before v0.3.0 (ignored when -dnstt-compat is set)")
 	flag.StringVar(&recordTypeStr, "record-type", "txt", "DNS record type for downstream data (txt, null, cname, a, aaaa, mx, ns, srv, caa)")
 	flag.IntVar(&queueSize, "queue-size", turbotunnel.QueueSize, "packet queue size for transport and DNS layers")
@@ -317,6 +317,7 @@ Known TLS fingerprints for -utls are:
 
 	// Some defaults are different with -dnstt-compat.
 	if compatDnstt {
+		log.Warnf("-dnstt-compat is deprecated and goes away in v0.5. If the server is VayDNS, leave it out on both sides. For a dnstt server, use the original dnstt-client.")
 		given := make(map[string]bool)
 		flag.Visit(func(f *flag.Flag) { given[f.Name] = true })
 		if !given["max-qname-len"] {

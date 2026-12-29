@@ -956,6 +956,8 @@ func EncodeRDataAAAA(p []byte) [][]byte { return encodeRDataMultiRR(p, 16) }
 func DecodeRDataAAAA(chunks [][]byte) ([]byte, error) { return decodeRDataMultiRR(chunks, 16) }
 
 // UnnumberedMultiRR returns whether chunks hold data in the format before v0.3.0.
+//
+// Deprecated: It goes away in v0.5, which does not work with these versions.
 func UnnumberedMultiRR(chunks [][]byte) bool {
 	size := 0
 	for _, chunk := range chunks {

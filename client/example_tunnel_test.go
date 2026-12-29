@@ -146,7 +146,7 @@ func ExampleConnectError() {
 	case failed.Acknowledged:
 		fmt.Println("check the public key, or try again on a better network")
 	case failed.Answers > 0:
-		fmt.Println("check the client ID size and the dnstt mode of the server")
+		fmt.Println("check the client ID size and the dnstt mode of the server, or the server is v0.5 or later, which needs a newer client")
 	case failed.NXDOMAIN > 0:
 		fmt.Println("check the domain and the record type")
 	default:
@@ -371,7 +371,7 @@ func ExampleTunnel_settings() {
 	r.UDPAcceptErrors = true              // accept the first response, also an error or an empty one (disables forged filtering)
 
 	// Tunnel server options
-	ts.DnsttCompat = true   // original dnstt wire format; the record type is then always txt
+	ts.DnsttCompat = true   // deprecated: original dnstt wire format; the record type is then always txt
 	ts.ClientIDSize = 3     // must be the same as on the server; leave it 0 (the default) unless the server uses another size than 4, or 2 as before v0.3.0: the client finds out which of these two it is
 	ts.MaxQnameLen = 80     // QNAME length constraint, for resolvers that need shorter names than the default
 	ts.MaxNumLabels = 2     // label count constraint
