@@ -30,6 +30,13 @@ func learnRate(l *limitTest) {
 
 func (l *limitTest) after(d time.Duration) { l.now = l.now.Add(d) }
 
+// refuse lets enough new connections in a row end without an answer.
+func (l *limitTest) refuse(working int) {
+	for range enoughEnds {
+		l.connRefused(l.now, l.now, working)
+	}
+}
+
 // expectConns checks how many connections there may be, and how many of them are for messages.
 func (l *limitTest) expectConns(conns, use int) {
 	l.t.Helper()
@@ -383,9 +390,11 @@ func TestTCPLimitWindow(t *testing.T) {
 	l := newLimitTest(t, maxTCPConns)
 	l.busy(100)
 	l.busy(100)
-	l.expectConns(2, 2)
-	l.stopped(l.now, 100, 20, false)
-	l.expectWindow(0, 0)
+	for range enoughEnds {
+		l.expectConns(2, 2)
+		l.stopped(l.now, 100, 20, false)
+		l.expectWindow(0, 0)
+	}
 	l.expectConns(1, 1)
 
 	// The oldest one tries many after some time, because the window may be wrong. If that has
@@ -461,7 +470,7 @@ func TestTCPLimitMixedUp(t *testing.T) {
 	l.mixedUp(l.now, false)
 	l.expectWindow(maxWindow, maxWindow)
 	l.expectConns(1, 1)
-	l.connRefused(l.now, l.now, 1)
+	l.refuse(1)
 	l.expectConns(1, 1)
 
 	// The oldest one tries more after some time, and less often when that fails.
@@ -503,14 +512,17 @@ func TestTCPLimitTrialWithWindow(t *testing.T) {
 	l.after(windowRetry)
 	begun := l.now
 	l.after(time.Second)
-	l.connRefused(l.now, begun, 9)
+	for range enoughEnds {
+		l.expectConns(16, 16)
+		l.connRefused(l.now, begun, 9)
+	}
 	l.expectConns(9, 9)
 	l.after(time.Second)
 	for range 10 {
 		l.connRefused(l.now, begun, 1) // begun before that
 	}
 	l.expectConns(9, 9)
-	l.connRefused(l.now, l.now, 1)
+	l.connRefused(l.now, l.now, 1) // As none has worked since then, one is enough.
 	l.expectConns(4, 4)
 	l.expectWindow(noWindow, 2)
 	l.busy(100)
@@ -518,7 +530,7 @@ func TestTCPLimitTrialWithWindow(t *testing.T) {
 
 	// That does not hold up the number of messages.
 	l = newLimitTest(t, maxTCPConns)
-	l.connRefused(l.now, l.now, 1)
+	l.refuse(1)
 	l.stopped(l.now, 0, 3, false)
 	l.expectConns(4, 4)
 	l.expectWindow(2, 2)
@@ -732,8 +744,12 @@ func TestTCPLimitKnownGain(t *testing.T) {
 // only after some minutes, even if the last one was without a result.
 func TestTCPLimitLongPause(t *testing.T) {
 	for name, fail := range map[string]func(l *limitTest){
-		"refused": func(l *limitTest) { l.connRefused(l.now, l.now, 1) },
-		"ended":   func(l *limitTest) { l.ended(l.now, l.now, 100, false) },
+		"refused": func(l *limitTest) { l.refuse(1) },
+		"ended": func(l *limitTest) {
+			for range enoughEnds {
+				l.ended(l.now, l.now, 100, false)
+			}
+		},
 		"rate": func(l *limitTest) {
 			l.before = 0
 			learnRate(l)
@@ -769,8 +785,10 @@ func TestTCPLimitEndInTrial(t *testing.T) {
 	l := newLimitTest(t, maxTCPConns)
 	l.busy(100)
 	l.busy(100)
-	l.expectConns(2, 2)
-	l.ended(l.now, l.now, 100, false)
+	for range enoughEnds {
+		l.expectConns(2, 2)
+		l.ended(l.now, l.now, 100, false)
+	}
 	l.expectConns(1, 1)
 	if !l.now.Before(l.hold.until) {
 		t.Error("no pause")
@@ -781,12 +799,63 @@ func TestTCPLimitEndInTrial(t *testing.T) {
 	}
 }
 
+// OpenDNS ends connections at any time, however many there are. So a few ends say nothing about the
+// number, unless none that was opened since the last one has worked.
+func TestTCPLimitEndsByChance(t *testing.T) {
+	withWindow := func(l *limitTest) {
+		l.stopped(l.now, 0, 3, false)
+		l.busy(40)
+		l.busy(160)
+	}
+	trial := func(l *limitTest) {
+		l.busy(100)
+		l.busy(100)
+	}
+	for _, test := range []struct {
+		name        string
+		begin       func(l *limitTest)
+		end         func(l *limitTest)
+		conns, less int
+	}{
+		{"new ones, with a window", withWindow, func(l *limitTest) { l.connRefused(l.now, l.now, 6) }, 16, 6},
+		{"new ones in a trial", trial, func(l *limitTest) { l.connRefused(l.now, l.now, 1) }, 2, 1},
+		{"old ones in a trial", trial, func(l *limitTest) { l.ended(l.now, l.now, 100, false) }, 2, 1},
+		{"silent ones in a trial", trial, func(l *limitTest) { l.stopped(l.now, 100, 1, false) }, 2, 1},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			l := newLimitTest(t, maxTCPConns)
+			test.begin(l)
+			for range 5 {
+				var begun time.Time
+				for range enoughEnds - 1 {
+					l.after(time.Millisecond)
+					begun = l.now
+					l.after(time.Millisecond)
+					test.end(l)
+				}
+				l.accepted(begun) // from before the last end
+				if l.refusals != enoughEnds-1 {
+					t.Errorf("%d ends", l.refusals)
+				}
+				l.after(time.Millisecond)
+				l.accepted(l.now)
+				l.expectConns(test.conns, test.conns)
+			}
+			for range enoughEnds {
+				l.expectConns(test.conns, test.conns)
+				test.end(l)
+			}
+			l.expectConns(test.less, test.less)
+		})
+	}
+}
+
 func TestTCPLimitRefusedConnection(t *testing.T) {
 	l := newLimitTest(t, maxTCPConns)
 	l.busy(100)
 	l.busy(100)
 	l.expectConns(2, 2)
-	l.connRefused(l.now, l.now, 1)
+	l.refuse(1)
 	l.expectConns(1, 1)
 	for range int(trialPause/time.Second) - 1 {
 		l.busy(100)
@@ -941,8 +1010,9 @@ func TestTCPLimitNewConnections(t *testing.T) {
 		t.Errorf("%d at once, %d in 5 seconds, %d in a minute", second, minute, n)
 	}
 
-	// A connection that has given many answers may be replaced, but not one with a few.
-	for answers, more := range map[int]int{minLife - 1: 0, minLife: 1, 1000: 1} {
+	// A connection that has given many answers may be replaced. After a few, it gives back only a part
+	// of what it has cost.
+	for answers, more := range map[int]int{0: 0, minLife/2 - 1: 0, minLife / 2: 1, minLife: 2, 1000: 2} { // after two of them
 		l.after(2 * time.Second) // so there may be some in this second
 		l.mayOpen(l.now, asAnother)
 		l.perMinute.tokens = keptToCompare
@@ -953,8 +1023,8 @@ func TestTCPLimitNewConnections(t *testing.T) {
 		for l.mayOpen(l.now, asAnother) {
 			n++
 		}
-		if n != 2*more {
-			t.Errorf("%d new connections after two with %d answers, expected %d", n, answers, 2*more)
+		if n != more {
+			t.Errorf("%d new connections after two with %d answers, expected %d", n, answers, more)
 		}
 	}
 

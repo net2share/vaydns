@@ -47,6 +47,7 @@ type poolServer struct {
 	mute        atomic.Bool   // no answers at all
 	lose        int           // no answers to so many messages, the first ones
 	refuseFirst int           // it refuses so many messages, the first ones
+	unlucky     int           // it ends one in so many new connections with the first message
 	silent      int           // it gives no answer to one in so many messages
 	forge       int           // instead of the answer to one in so many messages, it sends REFUSED, SERVFAIL or an empty one
 	life        int           // it resets a connection after so many answers
@@ -94,7 +95,7 @@ func (s *poolServer) start(t *testing.T) string {
 			if err != nil {
 				return
 			}
-			if s.most > 0 && int(open) > s.most || tooFast {
+			if s.most > 0 && int(open) > s.most || tooFast || s.unlucky > 0 && number%int64(s.unlucky) == 0 {
 				return
 			}
 			tooMany := false
@@ -824,6 +825,26 @@ func TestPoolLateAnswers(t *testing.T) {
 	}
 }
 
+// Only a connection beside others that has given some answers shows that the resolver allows more than
+// one: it may have ended the other one for it.
+func TestPoolAcceptedBesideOthers(t *testing.T) {
+	q := query("message")
+	for _, beside := range []bool{true, false} {
+		c := &TLSPacketConn{limit: newTCPLimit(maxTCPConns, true), changed: make(chan struct{}, 1)}
+		c.limit.refusals = 1
+		conn := newTCPConn(nil)
+		conn.beside, conn.begun = beside, time.Now()
+		c.conns = []*tcpConn{conn}
+		for i := 1; i <= 2*provenAnswers; i++ {
+			conn.underWay = []sentMessage{{p: q, time: time.Now()}}
+			c.gotAnswer(conn, q)
+			if reset := c.limit.refusals == 0; reset != (beside && i >= provenAnswers) {
+				t.Fatalf("beside %v, %d answers: %d refusals", beside, i, c.limit.refusals)
+			}
+		}
+	}
+}
+
 // When all connections were silent and one gives an answer again, none of them is broken, and all
 // can be used at once.
 func TestPoolAllWereSilent(t *testing.T) {
@@ -1258,8 +1279,8 @@ func TestPoolStopWithoutAnswer(t *testing.T) {
 		conn.beside, conn.why, conn.begun, conn.stuck = true, asAnother, now, test.stuck
 		c := &TLSPacketConn{limit: limit, conns: []*tcpConn{conn}}
 		c.stop(conn, now, false)
-		if window, _ := limit.onEach(now, false, true); window != test.after || limit.failed() != test.refused {
-			t.Errorf("%+v: a window of %d, refused %v", test, window, limit.failed())
+		if window, _ := limit.onEach(now, false, true); window != test.after || limit.refusals > 0 != test.refused {
+			t.Errorf("%+v: a window of %d, %d refused", test, window, limit.refusals)
 		}
 	}
 }
@@ -1720,6 +1741,21 @@ func TestPoolRefusedAgain(t *testing.T) {
 				c.errorf("%d messages, expected 11", n)
 			}
 		})
+	}
+}
+
+// A resolver may end connections by chance, some of them before the first answer. That does not mean
+// that there may be fewer.
+func TestPoolEndsByChance(t *testing.T) {
+	t.Parallel()
+	server := &poolServer{delay: 20 * time.Millisecond, window: 1, life: 50, unlucky: 4}
+	limit := newTCPLimit(maxTCPConns, true)
+	c := newPoolTest(t, server.start(t), dialTCP, dialTCP, limit)
+	c.work("16 connections", func() bool { conns, _, _ := limit.useConns(time.Now()); return conns == maxTCPConns })
+	before := server.conns.Load()
+	c.work("20 more connections", func() bool { return server.conns.Load() >= before+20 })
+	if conns, _, _ := limit.useConns(time.Now()); conns != maxTCPConns {
+		c.errorf("only %d connections", conns)
 	}
 }
 

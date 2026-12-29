@@ -1039,7 +1039,9 @@ func (c *TLSPacketConn) gotAnswer(conn *tcpConn, answer []byte) {
 		message = conn.underWay[i]
 		conn.underWay = slices.Delete(conn.underWay, i, i+1)
 	}
-	conn.answers++
+	if conn.answers++; conn.answers == provenAnswers && conn.beside {
+		c.limit.accepted(conn.begun)
+	}
 	conn.waiting = time.Time{}
 	if conn.suspect {
 		// There was no answer at all for some time, or conn was only slow. Either way, it says
