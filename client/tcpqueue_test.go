@@ -1,6 +1,7 @@
 package client
 
 import (
+	"context"
 	"net"
 	"sync"
 	"testing"
@@ -104,5 +105,59 @@ func TestForeignCodeWithoutLock(t *testing.T) {
 	}}, time.Now(), asAnother)
 	if calls != 1 {
 		t.Errorf("a late connection was closed %d times", calls)
+	}
+}
+
+// Each connection counts from the decision to open it on. If it did not for a moment, another one
+// could be opened in its place, and there would be more than the maximum.
+func TestEachConnectionCounts(t *testing.T) {
+	t.Parallel()
+	dial := func(context.Context) (net.Conn, error) {
+		conn, other := net.Pipe()
+		t.Cleanup(func() { other.Close() })
+		return conn, nil
+	}
+	limit := newTCPLimit(maxTCPConns, true)
+	limit.conns, limit.until = 1000, time.Now().Add(time.Hour) // So watch closes none of them.
+	c := &TLSPacketConn{
+		QueuePacketConn: turbotunnel.NewQueuePacketConn(turbotunnel.DummyAddr{}, 0, 1, turbotunnel.QueueOverflowDrop),
+		limit:           limit,
+		dial:            dial,
+		more:            dial,
+		ctx:             t.Context(),
+		cancel:          func() {},
+		dialing:         true,
+	}
+	t.Cleanup(func() {
+		c.retire()
+		c.Close()
+	})
+	count := func() (open, all int) {
+		c.connMu.Lock()
+		defer c.connMu.Unlock()
+		open, all = len(c.conns), len(c.conns)+c.dialingMore
+		if c.dialing {
+			all++
+		}
+		return open, all
+	}
+	for i := 1; i <= 300; i++ {
+		if i == 1 {
+			go c.open()
+		} else {
+			c.connMu.Lock()
+			c.dialingMore++
+			c.connMu.Unlock()
+			go c.openMore(time.Now(), asAnother)
+		}
+		for {
+			open, all := count()
+			if all != i {
+				t.Fatalf("%d connections count, expected %d", all, i)
+			}
+			if open == i {
+				break
+			}
+		}
 	}
 }

@@ -631,17 +631,18 @@ func (c *TLSPacketConn) open() {
 	now := time.Now()
 	c.connMu.Lock()
 	c.dialing = false
-	delay := c.delay
+	delay, used := c.delay, false
 	if err == nil {
 		c.delay = min(delay, maxReconnectDelay)
+		c.limit.newPath(now.Sub(start))
+		used = c.use(conn, start, asNext) // There was none, so it is not one more, even if there is one now.
 	} else {
 		c.notBefore = now.Add(delay)
 	}
 	c.connMu.Unlock()
-	if err == nil {
-		c.limit.newPath(now.Sub(start))
-		c.add(conn, start, asNext) // There was none, so it is not one more, even if there is one now.
-	} else if c.ctx.Err() == nil {
+	if err == nil && !used {
+		conn.Close()
+	} else if err != nil && c.ctx.Err() == nil {
 		c.stats.pathStats().failed(err)
 		c.stats.logger().Errorf("cannot connect to the resolver: %v; retrying in %v", err, delay)
 	}
@@ -653,12 +654,13 @@ func (c *TLSPacketConn) openMore(begun time.Time, why purpose) {
 	conn, err := c.more(c.ctx)
 	c.connMu.Lock()
 	c.dialingMore--
+	used := err == nil && c.use(conn, begun, why)
 	others := slices.ContainsFunc(c.conns, func(conn *tcpConn) bool { return !conn.suspect })
 	working := c.working()
 	c.connMu.Unlock()
-	if err == nil {
-		c.add(conn, begun, why)
-	} else if c.ctx.Err() == nil {
+	if err == nil && !used {
+		conn.Close()
+	} else if err != nil && c.ctx.Err() == nil {
 		c.stats.logger().Debugf("cannot open another connection to the resolver: %v", err)
 		if why == asNext {
 			c.limit.nextRefused(time.Now())
@@ -679,15 +681,19 @@ func (c *TLSPacketConn) signal() {
 
 // add begins to use a new connection, or closes it after Close.
 func (c *TLSPacketConn) add(netConn net.Conn, begun time.Time, why purpose) {
-	if !c.use(netConn, begun, why) {
+	c.connMu.Lock()
+	used := c.use(netConn, begun, why)
+	c.connMu.Unlock()
+	if !used {
 		netConn.Close() // without the lock: it can take long, or be the code of a program
 	}
 }
 
-// use is add without the end. It returns whether c still needs the connection.
+// use begins to use a new connection, and returns whether c still needs it. If not, the caller
+// closes it after unlocking connMu. The caller holds connMu since it has noted that the connection
+// is not being opened any more. Otherwise it would not count for a moment, and pass could open one
+// too many.
 func (c *TLSPacketConn) use(netConn net.Conn, begun time.Time, why purpose) bool {
-	c.connMu.Lock()
-	defer c.connMu.Unlock()
 	if c.isClosed() || c.retired {
 		return false
 	}
