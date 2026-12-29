@@ -34,6 +34,7 @@ type poolServer struct {
 	newest   atomic.Pointer[chan struct{}]
 
 	window      int           // with more messages under way, a connection stops for good
+	spares      int64         // but this connection only after its first answer
 	newConns    atomic.Int64  // it ends more new connections in a second with their first message
 	slots       int           // it works on so many messages of a connection at the same time
 	mixesUp     int           // with more messages under way, it sends a FORMERR for an ID that it has never got, and ends the connection
@@ -132,7 +133,7 @@ func (s *poolServer) start(t *testing.T) string {
 			}
 			mu.Lock()
 			underWay++
-			if s.window > 0 && underWay > s.window && !stopped {
+			if s.window > 0 && underWay > s.window && !stopped && (number != s.spares || answers > 0) {
 				stopped = true
 				s.broken.Add(1)
 			}
@@ -1914,6 +1915,20 @@ func TestPoolMute(t *testing.T) {
 				c.errorf("this counts as a refused connection")
 			}
 		})
+	}
+}
+
+// With one message at a time, the connection to compare may give an answer before it breaks as well.
+// Then the first one is found out before it, and the limit seems to be two. If each new connection got
+// two messages then, it would break, and none could show that two are too many.
+func TestPoolOneAtATime(t *testing.T) {
+	t.Parallel()
+	server := &poolServer{delay: 10 * time.Millisecond, window: 1, spares: 2}
+	limit := newTCPLimit(maxTCPConns, true)
+	c := newPoolTest(t, server.start(t), dialTCP, dialTCP, limit)
+	c.work("a limit of one", func() bool { window, _ := limit.onEach(time.Now(), false, true); return window == 1 })
+	if n := server.broken.Load(); n > 8 {
+		c.errorf("%d connections had too many messages under way", n)
 	}
 }
 

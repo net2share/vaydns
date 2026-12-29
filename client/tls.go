@@ -565,8 +565,8 @@ func (c *TLSPacketConn) pass() (passed bool, wait time.Duration) {
 // the latest. working is how many work, at most conns. The caller holds connMu.
 //
 // While another one may be broken, a new connection gets only two messages at a time, because
-// their number may be the reason, and the next one only one. life is how many messages there may
-// be on each, or 0.
+// their number may be the reason, and only one if that did not help or there is a limit already.
+// life is how many messages there may be on each, or 0.
 func (c *TLSPacketConn) choose(now time.Time, conns, use, life int, trial bool) (next *tcpConn, working int, wait time.Duration) {
 	wait = 100 * time.Millisecond
 	comparing, others := slices.ContainsFunc(c.conns, isSuspect), c.working() > 1
@@ -585,8 +585,10 @@ func (c *TLSPacketConn) choose(now time.Time, conns, use, life int, trial bool) 
 		switch {
 		case comparing && conn.beside && (conn.why == toCompare || conn.answers < provenAnswers):
 			most = fewMessages
-			if c.compares > 1 {
-				most = 1 // Two did not help either.
+			if c.compares > 1 || window > 0 {
+				// Two did not help either, or may be too many as well: if two break each new connection,
+				// none is left to show that.
+				most = 1
 			}
 		case !trial && conn.beside && conn.answers == 0:
 			most = maxWindow // These can go again if the resolver does not allow it.
