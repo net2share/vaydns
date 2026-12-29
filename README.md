@@ -35,7 +35,7 @@ A connection through the tunnel can only be closed as a whole. If a program clos
 
 ### 1. Get the programs
 
-Download `vaydns-server` for the server and `vaydns-client` for your computer from the [releases page](https://github.com/net2share/vaydns/releases). `amd64` is for most PCs and servers, `386` for 32-bit ones, `arm64` for 64-bit ARM, such as Macs with Apple silicon, and `armv7` for 32-bit ARM from version 7 on, with a floating point unit. For routers, see [below](#files-for-openwrt). Beside each file, there is one with its checksum. With both in one directory, `sha256sum -c vaydns-client-linux-amd64.sha256` checks the download. On macOS, use `shasum -a 256 -c` instead. On Windows, `certutil -hashfile vaydns-client-windows-amd64.exe SHA256` shows the checksum to compare. Then rename the files to `vaydns-server` and `vaydns-client`, and make them executable (`chmod +x`).
+Download `vaydns-server` for the server and `vaydns-client` for your computer from the [releases page](https://github.com/net2share/vaydns/releases). `amd64` is for most PCs and servers, `386` for 32-bit ones, `arm64` for 64-bit ARM, such as Macs with Apple silicon, and `armv7` for 32-bit ARM from version 7 on, with a floating point unit. For routers, see [below](#files-for-openwrt). Beside each file, there is one with its checksum. With both in one directory, `sha256sum -c vaydns-client-linux-amd64.sha256` checks the download. On macOS, use `shasum -a 256 -c` instead. On Windows, `certutil -hashfile vaydns-client-windows-amd64.exe SHA256` shows the checksum to compare. The checksum does not help if you have both files from somewhere else. Then the [GitHub CLI](https://cli.github.com) can check, after `gh auth login`, that a file is from the release on GitHub, from v0.3.0 on: `gh release verify-asset v0.3.0 vaydns-client-linux-amd64 -R net2share/vaydns`. Then rename the files to `vaydns-server` and `vaydns-client`, and make them executable (`chmod +x`).
 
 Or get the source, and build it in that directory with Go 1.27 or later:
 
@@ -163,7 +163,7 @@ If another program on the machine uses TCP port 53, add `-tcp none`, and leave `
 
 ## Docker
 
-The image `ghcr.io/net2share/vaydns` has both programs and runs them as user 65532, not as root.
+The image `ghcr.io/net2share/vaydns` has both programs and runs them as user 65532, not as root. From v0.4.0 on, it is for `amd64`, `arm64` and `armv7`; before, only for `amd64`.
 
 ```sh
 # Keys in a volume, and the public key for the client.
