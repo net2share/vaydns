@@ -74,6 +74,44 @@ type writeRequest struct {
 	frame  Frame
 	seq    uint32
 	result chan writeResult
+
+	mu      sync.Mutex
+	claimed bool // by take or by cancel
+}
+
+// take writes the frame to buf and returns its length, or 0 if it has been cancelled. (VayDNS)
+func (r *writeRequest) take(buf []byte) int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.claimed {
+		return 0
+	}
+	r.claimed = true
+	buf[0] = r.frame.ver
+	buf[1] = r.frame.cmd
+	binary.LittleEndian.PutUint16(buf[2:], uint16(len(r.frame.data)))
+	binary.LittleEndian.PutUint32(buf[4:], r.frame.sid)
+	return headerSize + copy(buf[headerSize:], r.frame.data)
+}
+
+// cancel returns whether the frame will not be sent. After it, nothing uses the data of the
+// frame any more: if take is just copying it, cancel waits for that. (VayDNS)
+func (r *writeRequest) cancel() bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.claimed {
+		return false
+	}
+	r.claimed = true
+	r.frame.data = nil // the request stays in the queue until it is its turn
+	return true
+}
+
+// cancelled is for a request that is still in the queue. (VayDNS)
+func (r *writeRequest) cancelled() bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.claimed
 }
 
 // writeResult represents the result of a write request
@@ -118,8 +156,8 @@ type Session struct {
 	sessionIsActive int32        // flag session is active
 	acceptDeadline  atomic.Value // deadline for Accept()
 
-	requestID        uint32            // Monotonic increasing write request ID
-	shaper           chan writeRequest // a shaper for writing
+	requestID        uint32             // Monotonic increasing write request ID
+	shaper           chan *writeRequest // a shaper for writing
 	sq               *shaperQueue
 	chShaperPending  chan struct{}
 	chShaperConsumed chan struct{}
@@ -134,7 +172,7 @@ func newSession(config *Config, conn io.ReadWriteCloser, client bool) *Session {
 	s.chAccepts = make(chan *stream, defaultAcceptBacklog)
 	s.bucket = int32(config.MaxReceiveBuffer)
 	s.bucketNotify = make(chan struct{}, 1)
-	s.shaper = make(chan writeRequest, maxShaperSize)
+	s.shaper = make(chan *writeRequest, maxShaperSize)
 	s.chSocketReadError = make(chan struct{})
 	s.chSocketWriteError = make(chan struct{})
 	s.chProtoError = make(chan struct{})
@@ -564,21 +602,8 @@ func (s *Session) notifyShaperConsumed() {
 
 // sendLoop sends frames over the underlying connection
 func (s *Session) sendLoop() {
-	var buf []byte
-	var n int
-	var err error
-	var vec [][]byte // vector for writeBuffers
-
-	bw, ok := s.conn.(interface {
-		WriteBuffers(v [][]byte) (n int, err error)
-	})
-
-	if ok {
-		buf = make([]byte, headerSize)
-		vec = make([][]byte, 2)
-	} else {
-		buf = make([]byte, (1<<16)+headerSize)
-	}
+	// VayDNS: no WriteBuffers, which would need the data of the caller for as long as it blocks.
+	buf := make([]byte, (1<<16)+headerSize)
 
 EVENT_LOOP:
 	for {
@@ -594,20 +619,11 @@ EVENT_LOOP:
 					goto EVENT_LOOP
 				}
 
-				buf[0] = request.frame.ver
-				buf[1] = request.frame.cmd
-				binary.LittleEndian.PutUint16(buf[2:], uint16(len(request.frame.data)))
-				binary.LittleEndian.PutUint32(buf[4:], request.frame.sid)
-
-				// support for scatter-gather I/O
-				if len(vec) > 0 {
-					vec[0] = buf[:headerSize]
-					vec[1] = request.frame.data
-					n, err = bw.WriteBuffers(vec)
-				} else {
-					copy(buf[headerSize:], request.frame.data)
-					n, err = s.conn.Write(buf[:headerSize+len(request.frame.data)])
+				length := request.take(buf)
+				if length == 0 {
+					continue
 				}
+				n, err := s.conn.Write(buf[:length])
 
 				n -= headerSize
 				if n < 0 {
@@ -643,30 +659,54 @@ func (s *Session) writeControlFrame(f Frame) (n int, err error) {
 
 // internal writeFrame version to support deadline used in keepalive
 func (s *Session) writeFrameInternal(f Frame, deadline <-chan time.Time, class CLASSID) (int, error) {
-	req := writeRequest{
+	req := &writeRequest{
 		class:  class,
 		frame:  f,
 		seq:    atomic.AddUint32(&s.requestID, 1),
 		result: make(chan writeResult, 1),
 	}
-	select {
-	case s.shaper <- req:
-	case <-s.die:
-		return 0, io.ErrClosedPipe
-	case <-s.chSocketWriteError:
-		return 0, s.socketWriteError.Load().(error)
-	case <-deadline:
-		return 0, ErrTimeout
+	if f.cmd == cmdUPD {
+		// VayDNS: at once, even if the deadline has passed or the queue is full. Nobody repeats an
+		// update that is lost, and without it the peer could wait forever.
+		s.sq.Push(req)
+		s.notifyShaperPending()
+	} else {
+		select {
+		case s.shaper <- req:
+		case <-s.die:
+			return 0, io.ErrClosedPipe
+		case <-s.chSocketWriteError:
+			return 0, s.socketWriteError.Load().(error)
+		case <-deadline:
+			return 0, ErrTimeout
+		}
 	}
 
+	var err error
 	select {
 	case result := <-req.result:
 		return result.n, result.err
 	case <-s.die:
-		return 0, io.ErrClosedPipe
+		err = io.ErrClosedPipe
 	case <-s.chSocketWriteError:
-		return 0, s.socketWriteError.Load().(error)
+		err = s.socketWriteError.Load().(error)
 	case <-deadline:
-		return 0, ErrTimeout
+		err = ErrTimeout
 	}
+
+	// VayDNS: the data belongs to the caller of Write, who can change it from now on. The other
+	// frames stay in the queue: the peer still needs the end of a stream, and a window update.
+	if f.cmd != cmdPSH || req.cancel() {
+		return 0, err
+	}
+	// Too late, so the data counts as written, as with TCP.
+	select {
+	case result := <-req.result:
+		return result.n, result.err
+	default:
+	}
+	if err == ErrTimeout {
+		err = nil
+	}
+	return len(f.data), err
 }

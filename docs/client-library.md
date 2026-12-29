@@ -226,7 +226,7 @@ default:
 Connections from `Dial` have the errors of package `net`:
 
 - `net.ErrClosed`: the connection or the tunnel was closed, or the session is lost. `Read` returns `io.EOF` only when the server has closed the connection; `Write` returns it then, too. So `io.EOF` means that no session was lost, but not that you have got everything: the server also closes the connection when the program behind it has failed. As over TCP, only the protocol of that program can say whether a download is complete.
-- `os.ErrDeadlineExceeded`: a deadline has passed. Close the connection if it was a `Write`: a part of the data may still be sent, and the returned number of bytes does not count it.
+- `os.ErrDeadlineExceeded`: a deadline has passed. You can set a new one and go on. If it was a `Write`, the returned number of bytes is what is sent, so go on with the rest of the data.
 
 The texts can contain the tunnel domain and the address of the resolver, but only the host of a DoH resolver. Remove them if your users share their logs.
 

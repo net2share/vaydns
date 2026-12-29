@@ -9,7 +9,6 @@ import (
 	"os"
 	"runtime"
 	"strconv"
-	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -18,13 +17,8 @@ import (
 	"golang.org/x/net/nettest"
 )
 
-// TestMain leaves out a part of nettest.TestConn, which has no way to do that. RacyWrite
-// changes the data after a Write has timed out, but smux may still send it then, which the
-// race detector reports.
 func TestMain(m *testing.M) {
 	flag.Parse()
-	skip := flag.Lookup("test.skip").Value
-	skip.Set(strings.TrimPrefix(skip.String()+"|TestStreamConn/RacyWrite", "|"))
 	// The tests that run at the same time mostly wait, so there can be more than processors.
 	if parallel := flag.Lookup("test.parallel").Value; parallel.String() == strconv.Itoa(runtime.GOMAXPROCS(0)) {
 		parallel.Set(strconv.Itoa(max(runtime.GOMAXPROCS(0), 12)))

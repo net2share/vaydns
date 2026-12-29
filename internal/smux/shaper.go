@@ -36,7 +36,7 @@ func _itimediff(later, earlier uint32) int32 {
 
 // shaperHeap is a min-heap of writeRequest.
 // It orders writeRequests by class first, then by sequence number within the same class.
-type shaperHeap []writeRequest
+type shaperHeap []*writeRequest
 
 func (h shaperHeap) Len() int { return len(h) }
 
@@ -51,13 +51,13 @@ func (h shaperHeap) Less(i, j int) bool {
 }
 
 func (h shaperHeap) Swap(i, j int) { h[i], h[j] = h[j], h[i] }
-func (h *shaperHeap) Push(x any)   { *h = append(*h, x.(writeRequest)) }
+func (h *shaperHeap) Push(x any)   { *h = append(*h, x.(*writeRequest)) }
 
 func (h *shaperHeap) Pop() any {
 	old := *h
 	n := len(old)
 	x := old[n-1]
-	old[n-1] = writeRequest{} // avoid memory leak
+	old[n-1] = nil // avoid memory leak
 	*h = old[0 : n-1]
 	return x
 }
@@ -79,7 +79,7 @@ func NewShaperQueue() *shaperQueue {
 }
 
 // Push adds a writeRequest to the shaperQueue.
-func (sq *shaperQueue) Push(req writeRequest) {
+func (sq *shaperQueue) Push(req *writeRequest) {
 	sq.mu.Lock()
 	defer sq.mu.Unlock()
 
@@ -100,13 +100,13 @@ func (sq *shaperQueue) Push(req writeRequest) {
 }
 
 // Pop uses Round Robin to pop writeRequests from the shaperQueue.
-func (sq *shaperQueue) Pop() (req writeRequest, ok bool) {
+func (sq *shaperQueue) Pop() (req *writeRequest, ok bool) {
 	sq.mu.Lock()
 	defer sq.mu.Unlock()
 
 	// if there are no streams, return false
 	if sq.next == nil || sq.count == 0 {
-		return writeRequest{}, false
+		return nil, false
 	}
 
 	// get the starting index for round-robin.
@@ -119,8 +119,15 @@ func (sq *shaperQueue) Pop() (req writeRequest, ok bool) {
 		h := sq.streams[sid]
 
 		if h.Len() > 0 {
+			// VayDNS: the turn belongs to the first request that has not been cancelled. If there
+			// is none, sendLoop drops the last one and goes on with the next stream at once.
+			for h.Len() > 1 && (*h)[0].cancelled() {
+				heap.Pop(h)
+				sq.count--
+			}
+
 			// pop the top request from the heap
-			req := heap.Pop(h).(writeRequest)
+			req := heap.Pop(h).(*writeRequest)
 			sq.count--
 
 			// update next pointer for round-robin
@@ -159,7 +166,7 @@ func (sq *shaperQueue) Pop() (req writeRequest, ok bool) {
 	}
 
 	// no requests found in any stream
-	return writeRequest{}, false
+	return nil, false
 }
 
 // IsEmpty checks if the shaperQueue is empty.
