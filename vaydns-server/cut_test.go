@@ -8,8 +8,11 @@ import (
 	"net/http/httptest"
 	"os"
 	"runtime"
+	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/xtaci/kcp-go/v5"
 
 	"github.com/net2share/vaydns/client"
 	log "github.com/sirupsen/logrus"
@@ -215,5 +218,145 @@ func TestUpstreamEndsFirst(t *testing.T) {
 		}
 	case <-time.After(20 * time.Second):
 		t.Error("the program gets no end")
+	}
+}
+
+// chat sends something to c again and again until that fails.
+func chat(c net.Conn) {
+	for err := error(nil); err == nil; time.Sleep(200 * time.Microsecond) {
+		_, err = c.Write(make([]byte, 100))
+	}
+}
+
+// A client can close a stream while the upstream is still sending. The upstream gets all of the
+// upload nevertheless, also if it reads slowly, and if the upload is larger than what the system
+// keeps for it.
+func TestUploadBesideAnswer(t *testing.T) {
+	got := make(chan int, 1)
+	srv := startServer(t, 10*time.Second, newSessionTable(10*time.Second), func(c *net.TCPConn) {
+		go chat(c)
+		n, buf := 0, make([]byte, 16*1024)
+		for {
+			m, err := c.Read(buf)
+			n += m
+			if err != nil {
+				got <- n
+				return
+			}
+			time.Sleep(time.Millisecond)
+		}
+	})
+	sess := fastSession(t, newClientConn(t, srv, "chat"))
+	upload := func(size int) {
+		stream, err := sess.OpenStream()
+		if err != nil {
+			t.Fatal(err)
+		}
+		go io.Copy(io.Discard, stream)
+		if _, err := stream.Write(make([]byte, size)); err != nil {
+			t.Fatal(err)
+		}
+		stream.Close()
+		select {
+		case n := <-got:
+			if n != size && runtime.GOOS != "windows" { // it does not say how much is delivered
+				t.Fatalf("the upstream got %d of %d bytes", n, size)
+			}
+		case <-time.After(20 * time.Second):
+			t.Fatal("the upload does not end")
+		}
+	}
+	for range 100 { // it depends on the moment
+		upload(40_000)
+	}
+	for range 3 {
+		upload(3_000_000)
+	}
+}
+
+// If it does not read at all, it is let go after some time, whether the system has taken the rest
+// of the upload for it or not.
+func TestStalledUploadBesideAnswer(t *testing.T) {
+	for _, size := range []int{500_000, 20_000_000} {
+		handlers := countHandlers()
+		sessions := newSessionTable(10 * time.Second)
+		sessions.finishedTimeout, sessions.sessionEndTimeout = 300*time.Millisecond, time.Hour
+		srv := startServer(t, 10*time.Second, sessions, func(c *net.TCPConn) {
+			c.SetReadBuffer(4096)
+			chat(c)
+		})
+		sess := fastSession(t, newClientConn(t, srv, "chat"))
+		stream := open(t, sess)
+		go io.Copy(io.Discard, stream)
+		for err := error(nil); size > 0 && err == nil; size -= 100_000 { // until nobody takes any more
+			stream.SetWriteDeadline(time.Now().Add(time.Second))
+			_, err = stream.Write(make([]byte, 100_000))
+		}
+		if n := handlers(); n != 1 {
+			t.Fatalf("%d streams", n)
+		}
+		stream.Close()
+		waitFor(t, "the handler to end", func() bool { return handlers() == 0 })
+		if sess.IsClosed() {
+			t.Error("the session ended")
+		}
+	}
+}
+
+// The same if the session ends after the client has closed the stream, and the upstream sends
+// something only then.
+func TestUploadThenSessionEnds(t *testing.T) {
+	const size = 1_000_000
+	for range 10 { // smux chooses one of two errors by chance
+		sessions := newSessionTable(10 * time.Second)
+		got, ended := make(chan int, 1), make(chan struct{})
+		var accepted atomic.Int32
+		srv := startServer(t, 10*time.Second, sessions, func(c *net.TCPConn) {
+			if accepted.Add(1) > 1 {
+				return
+			}
+			go func() {
+				<-ended
+				chat(c)
+			}()
+			n, buf := 0, make([]byte, 16*1024)
+			for {
+				m, err := c.Read(buf)
+				n += m
+				if err != nil {
+					got <- n
+					return
+				}
+				time.Sleep(5 * time.Millisecond)
+			}
+		})
+		sess := fastSession(t, newClientConn(t, srv, "late"))
+		stream, err := sess.OpenStream()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := stream.Write(make([]byte, size)); err != nil {
+			t.Fatal(err)
+		}
+		stream.Close()
+		// When the server has a second stream, it has all of the first one.
+		open(t, sess)
+		waitFor(t, "the second stream", func() bool { return accepted.Load() == 2 })
+		sessions.mu.Lock()
+		var conn *kcp.UDPSession
+		for _, c := range sessions.established {
+			conn = c
+		}
+		sessions.mu.Unlock()
+		sessions.end(conn)
+		close(ended)
+		select {
+		case n := <-got:
+			if n != size && runtime.GOOS != "windows" {
+				t.Fatalf("the upstream got %d of %d bytes", n, size)
+			}
+		case <-time.After(20 * time.Second):
+			t.Fatal("the upload does not end")
+		}
 	}
 }

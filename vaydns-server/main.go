@@ -399,21 +399,24 @@ func handleStream(ctx context.Context, sessions *sessionTable, stream *smux.Stre
 
 	var wg sync.WaitGroup
 	var closed atomic.Bool // whether we have closed the stream
+	var unread atomic.Bool // whether the upstream was still sending when the client took no more
 	wg.Add(2)
 	go func() {
 		defer wg.Done()
 		src := &cut.Reader{R: upstreamTCPConn}
 		_, err := io.Copy(stream, src)
-		if err == io.EOF {
-			// smux Stream.Write may return io.EOF.
-			err = nil
-		}
-		// net.ErrClosed is from the other goroutine, when the session has ended.
-		if err != nil && !errors.Is(err, io.ErrClosedPipe) && !errors.Is(err, os.ErrDeadlineExceeded) && !errors.Is(err, net.ErrClosed) {
+		// io.EOF is from the stream: the client has closed it. net.ErrClosed is from the other
+		// goroutine, when the session has ended.
+		if err != nil && err != io.EOF && !errors.Is(err, io.ErrClosedPipe) && !errors.Is(err, os.ErrDeadlineExceeded) && !errors.Is(err, net.ErrClosed) {
 			log.Warnf("stream %08x:%d copy stream←upstream: %v", conv, stream.ID(), err)
 		}
 		if err != nil && src.Err == nil {
-			return // the session is lost, but the upstream may not have got everything yet
+			// The client takes no answer any more, but the upstream may not have got all of
+			// its data yet. It may not read that either while nobody takes what it sends, so
+			// this has a limit.
+			unread.Store(true)
+			upstreamTCPConn.SetWriteDeadline(time.Now().Add(sessions.finishedTimeout))
+			return
 		}
 		closed.Store(true)
 		upstreamTCPConn.CloseRead()
@@ -425,6 +428,10 @@ func handleStream(ctx context.Context, sessions *sessionTable, stream *smux.Stre
 		err := cmp.Or(upstreamErr, streamErr)
 		if err != nil && !errors.Is(err, io.ErrClosedPipe) && !errors.Is(err, os.ErrDeadlineExceeded) {
 			log.Warnf("stream %08x:%d copy upstream←stream: %v", conv, stream.ID(), err)
+		}
+		if errors.Is(upstreamErr, os.ErrDeadlineExceeded) && unread.Load() {
+			guard.Close() // it has had enough time
+			return
 		}
 		if streamErr != nil && !closed.Load() || errors.Is(upstreamErr, os.ErrDeadlineExceeded) {
 			ctx, cancel := context.WithTimeout(context.Background(), sessions.sessionEndTimeout)
@@ -443,6 +450,12 @@ func handleStream(ctx context.Context, sessions *sessionTable, stream *smux.Stre
 	}()
 	wg.Wait()
 	stream.Close()
+	if unread.Load() {
+		// The end of a connection with unread data is a reset, which drops what is on its way.
+		ctx, cancel := context.WithTimeout(context.Background(), sessions.finishedTimeout)
+		defer cancel()
+		guard.WaitDelivered(ctx)
+	}
 
 	return nil
 }
