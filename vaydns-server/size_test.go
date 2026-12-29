@@ -682,7 +682,11 @@ func TestResponsesToClients(t *testing.T) {
 			defer mu.Unlock()
 			sizes := newPayloadSizes(testDomain)
 			expected := sizes.mtu(nameLen(longest))
-			if isDefault := maxUDPPayload > classicSize; largest != expected || isDefault != (expected == sizes.mtu(maxNameLen)) && test.maxQnameLen != 253 {
+			// The first full packet of the client may have no filler, which adds up to two letters to the
+			// name. Until the first one with a filler, the packets are a little larger. They are not lost:
+			// they go with a query that has a shorter name, such as a poll.
+			most := sizes.mtu(nameLen(longest) - 2)
+			if isDefault := maxUDPPayload > classicSize; largest < expected || largest > most || isDefault != (expected == sizes.mtu(maxNameLen)) && test.maxQnameLen != 253 {
 				t.Errorf("names of up to %d octets: the largest packet has %d bytes, expected %d", nameLen(longest), largest, expected)
 			}
 		})
