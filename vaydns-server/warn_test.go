@@ -147,7 +147,7 @@ func TestResponseWarnings(t *testing.T) {
 	resp, _ := responseFor(&query, testDomain)
 	addr := &net.UDPAddr{IP: net.IPv4(192, 0, 2, 1), Port: 53}
 	send := func(failure error) {
-		err := sendResponse(&failingConn{err: failure}, newClientPaths(nil), &record{Resp: resp, Addr: addr}, testDomain)
+		err := sendResponse(&failingConn{err: failure}, newClientPaths(nil), &record{Resp: resp, Addr: addr})
 		if err != nil {
 			t.Fatal(err)
 		}

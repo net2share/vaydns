@@ -175,13 +175,13 @@ func TestLargestPackets(t *testing.T) {
 						conn := &messages{queries: [][]byte{buf}, addrs: []net.Addr{&net.UDPAddr{}}}
 						ttConn := turbotunnel.NewQueuePacketConn(turbotunnel.DummyAddr{}, 0, 8, "")
 						paths, ch := newClientPaths(nil), make(chan *record, 1)
-						if err := recvLoop(testDomain, conn, ttConn, newRecentAnswers(), paths, newShortNames(), ch, nil, &ServerStats{}, wireConfig); err != io.EOF {
+						if err := recvLoop(oneDomain(testDomain), conn, ttConn, newRecentAnswers(), paths, newShortNames(), ch, nil, &ServerStats{}, wireConfig); err != io.EOF {
 							t.Fatal(err)
 						}
 						close(ch)
 						packet := bytes.Repeat([]byte{'p'}, sizes.mtu(n)+more)
 						ttConn.WriteTo(packet, turbotunnel.ClientID("clientid"[:wireConfig.ClientIDSize]))
-						if err := sendLoop(conn, paths, ttConn, newSessionTable(time.Minute), ch, sizes, testDomain); err != nil {
+						if err := sendLoop(conn, paths, ttConn, newSessionTable(time.Minute), ch); err != nil {
 							t.Fatal(err)
 						}
 						ttConn.Close()
@@ -220,7 +220,7 @@ func TestLongestName(t *testing.T) {
 	ch := make(chan *record, 1)
 	paths := newClientPaths(nil)
 	goRun(t, server, func() {
-		recvLoop(testDomain, server, ttConn, newRecentAnswers(), paths, newShortNames(), ch, nil, &ServerStats{}, turbotunnel.WireConfig{ClientIDSize: 2})
+		recvLoop(oneDomain(testDomain), server, ttConn, newRecentAnswers(), paths, newShortNames(), ch, nil, &ServerStats{}, turbotunnel.WireConfig{ClientIDSize: 2})
 	})
 	for i, test := range []struct {
 		id              turbotunnel.ClientID
@@ -266,7 +266,7 @@ func TestLateQuerySize(t *testing.T) {
 		}
 		sizes := newPayloadSizes(testDomain)
 		for _, n := range []int{30, 105, 160, 254} { // with 255, it is as large as -mtu, and cannot count as late
-			paths, answers := newClientPaths(nil), newRecentAnswers()
+			paths, answers, served := newClientPaths(nil), newRecentAnswers(), oneDomain(testDomain)
 			ttConn := turbotunnel.NewQueuePacketConn(turbotunnel.DummyAddr{}, 0, 8, "")
 			conn := &messages{}
 			ask := func(size int) *record {
@@ -279,7 +279,7 @@ func TestLateQuerySize(t *testing.T) {
 				}
 				conn.queries, conn.addrs = [][]byte{buf}, []net.Addr{udp}
 				ch := make(chan *record, 1)
-				if err := recvLoop(testDomain, conn, ttConn, answers, paths, newShortNames(), ch, nil, &ServerStats{}, turbotunnel.WireConfig{ClientIDSize: 2}); err != io.EOF {
+				if err := recvLoop(served, conn, ttConn, answers, paths, newShortNames(), ch, nil, &ServerStats{}, turbotunnel.WireConfig{ClientIDSize: 2}); err != io.EOF {
 					t.Fatal(err)
 				}
 				return <-ch
@@ -288,7 +288,7 @@ func TestLateQuerySize(t *testing.T) {
 			ch <- ask(4096)
 			close(ch)
 			ttConn.WriteTo(make([]byte, sizes.mtu(n)), id)
-			if err := sendLoop(conn, paths, ttConn, newSessionTable(time.Minute), ch, sizes, testDomain); err != nil {
+			if err := sendLoop(conn, paths, ttConn, newSessionTable(time.Minute), ch); err != nil {
 				t.Fatal(err)
 			}
 			ttConn.Close()
@@ -310,7 +310,7 @@ func TestSizesInTurns(t *testing.T) {
 	const id = turbotunnel.ClientID("ab")
 	udp := &net.UDPAddr{IP: net.IPv4(192, 0, 2, 1), Port: 53}
 	for _, small := range []float64{0.5, 0} { // the part of the new questions before
-		paths, answers := newClientPaths(nil), newRecentAnswers()
+		paths, answers, served := newClientPaths(nil), newRecentAnswers(), oneDomain(testDomain)
 		paths.get(id, func(path *clientPath) { path.overTCP, path.small = time.Now(), small })
 		ttConn := turbotunnel.NewQueuePacketConn(turbotunnel.DummyAddr{}, 0, 8, "")
 		defer ttConn.Close()
@@ -327,7 +327,7 @@ func TestSizesInTurns(t *testing.T) {
 			}
 			conn := &messages{queries: [][]byte{buf}, addrs: []net.Addr{udp}}
 			ch := make(chan *record, 1)
-			if err := recvLoop(testDomain, conn, ttConn, answers, paths, newShortNames(), ch, nil, &ServerStats{}, turbotunnel.WireConfig{ClientIDSize: 2}); err != io.EOF {
+			if err := recvLoop(served, conn, ttConn, answers, paths, newShortNames(), ch, nil, &ServerStats{}, turbotunnel.WireConfig{ClientIDSize: 2}); err != io.EOF {
 				t.Fatal(err)
 			}
 			size := min(test.size, maxUDPPayload)
@@ -447,13 +447,13 @@ func TestSendLoopNameLengths(t *testing.T) {
 	sizes := newPayloadSizes(testDomain)
 	go func() {
 		defer close(done)
-		sendLoop(server, newClientPaths(nil), ttConn, newSessionTable(time.Minute), ch, sizes, testDomain)
+		sendLoop(server, newClientPaths(nil), ttConn, newSessionTable(time.Minute), ch)
 	}()
 	// ask returns the lengths of the packets in the response, and its size.
 	ask := func(nameLen, size int) ([]int, int) {
 		t.Helper()
 		resp, _ := responseFor(queryWithName(t, []byte(id), nameLen), testDomain)
-		ch <- &record{Resp: resp, Addr: conn.LocalAddr(), ClientID: id, Answer: &answer{}, Size: size}
+		ch <- &record{Resp: resp, Addr: conn.LocalAddr(), ClientID: id, Answer: emptyAnswer(), Size: size}
 		buf := make([]byte, 4096)
 		conn.SetReadDeadline(time.Now().Add(20 * time.Second))
 		n, err := conn.Read(buf)
@@ -528,15 +528,18 @@ func TestSessionMTU(t *testing.T) {
 	for _, test := range []struct {
 		name      string
 		clientMTU int
+		anyName   bool
 		before    int // the largest packet after a small request
 	}{
-		{"default names", 50, large}, // the handshake message needs two packets
-		{"long names", 133, first},
+		{"default names", 50, false, large}, // the handshake message needs two packets
+		{"long names", 133, false, first},
+		{"names do not matter", 133, true, large},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			var mtu atomic.Int64
 			mtu.Store(large)
 			sessions := newSessionTable(time.Minute)
+			sessions.anyName = test.anyName
 			sessions.mtu = func(turbotunnel.ClientID) int { return int(mtu.Load()) }
 			srv := startServer(t, time.Minute, sessions, func(conn *net.TCPConn) {
 				request := make([]byte, 200)

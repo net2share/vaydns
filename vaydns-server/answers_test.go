@@ -13,37 +13,44 @@ import (
 func TestRecentAnswers(t *testing.T) {
 	answers := newRecentAnswers()
 	start := time.Now()
-	if answers.has([]byte("a")) {
+	if answers.has(nil, []byte("a")) {
 		t.Error("a question has been asked before the first query")
 	}
-	first, repeated := answers.get([]byte("a"), start)
-	if !answers.has([]byte("a")) || answers.has([]byte("b")) {
+	first, repeated := answers.get(nil, []byte("a"), start)
+	if !answers.has(nil, []byte("a")) || answers.has(nil, []byte("b")) {
 		t.Error("not only the question that has been asked is known")
 	}
 	if repeated {
 		t.Error("the first query counts as repeated")
 	}
-	if b, repeated := answers.get([]byte("b"), start); repeated || b == first {
+	if b, repeated := answers.get(nil, []byte("b"), start); repeated || b == first {
 		t.Error("another question has the same answer")
 	}
-	if a, repeated := answers.get([]byte("a"), start.Add(recentTime)); !repeated || a != first {
+	if a, repeated := answers.get(nil, []byte("a"), start.Add(recentTime)); !repeated || a != first {
 		t.Error("the repeated question has no answer")
 	}
-	if a, repeated := answers.get([]byte("a"), start.Add(recentTime+1)); repeated || a == first {
+	if a, repeated := answers.get(nil, []byte("a"), start.Add(recentTime+1)); repeated || a == first {
 		t.Error("the answer is still there after its time")
 	}
 
 	// There is a limit, and the oldest answers go first.
 	for i := range 2 * maxRecent {
-		answers.get([]byte(fmt.Sprint(i)), start.Add(2*recentTime))
+		answers.get(nil, []byte(fmt.Sprint(i)), start.Add(2*recentTime))
 	}
-	if len(answers.answers) != maxRecent || len(answers.queue) != maxRecent {
-		t.Errorf("%d answers, %d in the queue", len(answers.answers), len(answers.queue))
+	if len(answers.answers[nil]) != maxRecent || len(answers.queue) != maxRecent {
+		t.Errorf("%d answers, %d in the queue", len(answers.answers[nil]), len(answers.queue))
 	}
 	for _, i := range []int{maxRecent, 2*maxRecent - 1, maxRecent - 1} {
-		if _, repeated := answers.get([]byte(fmt.Sprint(i)), start.Add(2*recentTime)); repeated != (i >= maxRecent) {
+		if _, repeated := answers.get(nil, []byte(fmt.Sprint(i)), start.Add(2*recentTime)); repeated != (i >= maxRecent) {
 			t.Errorf("answer %d of %d is there: %t", i, 2*maxRecent, repeated)
 		}
+	}
+
+	// Nothing stays of a domain that has no questions any more.
+	other := new(tunnelDomain)
+	answers.get(other, []byte("a"), start.Add(4*recentTime))
+	if len(answers.answers) != 1 || len(answers.answers[other]) != 1 {
+		t.Errorf("answers of %d domains", len(answers.answers))
 	}
 }
 
@@ -56,9 +63,9 @@ func TestRepeatedQueries(t *testing.T) {
 	defer ttConn.Close()
 	ch := make(chan *record, 100)
 	goRun(t, server, func() {
-		recvLoop(testDomain, server, ttConn, newRecentAnswers(), newClientPaths(nil), newShortNames(), ch, nil, &ServerStats{}, turbotunnel.WireConfig{ClientIDSize: 2})
+		recvLoop(oneDomain(testDomain), server, ttConn, newRecentAnswers(), newClientPaths(nil), newShortNames(), ch, nil, &ServerStats{}, turbotunnel.WireConfig{ClientIDSize: 2})
 	})
-	go sendLoop(server, newClientPaths(nil), ttConn, newSessionTable(time.Minute), ch, newPayloadSizes(testDomain), testDomain)
+	go sendLoop(server, newClientPaths(nil), ttConn, newSessionTable(time.Minute), ch)
 
 	// ask sends a query, and leaves the server some time to receive it.
 	from := id

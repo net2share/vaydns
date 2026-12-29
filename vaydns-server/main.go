@@ -3,7 +3,7 @@
 // Usage:
 //
 //	vaydns-server -gen-key [-force] [-privkey-file PRIVKEYFILE] [-pubkey-file PUBKEYFILE]
-//	vaydns-server -udp ADDR [-privkey PRIVKEY|-privkey-file PRIVKEYFILE] [-fallback FALLBACKADDR] -domain DOMAIN -upstream UPSTREAMADDR
+//	vaydns-server -udp ADDR [-privkey PRIVKEY|-privkey-file PRIVKEYFILE] [-fallback FALLBACKADDR] -domain DOMAIN|-domain-file DOMAINFILE -upstream UPSTREAMADDR
 //
 // Example:
 //
@@ -46,7 +46,9 @@
 // dropped.
 //
 // The -domain option specifies the root of the DNS zone reserved for the
-// tunnel. See README for instructions on setting it up.
+// tunnel. See README for instructions on setting it up. It can be given several
+// times. The -domain-file option reads the domains from a file instead, which can
+// change while the server runs.
 //
 // The -upstream option specifies the TCP address to which incoming tunnelled
 // streams will be forwarded.
@@ -824,7 +826,7 @@ type record struct {
 	Resp     *dns.Message
 	Addr     net.Addr
 	ClientID turbotunnel.ClientID
-	Answer   *answer   // nil in a response without data, such as an error
+	Answer   *answer   // nil in a response without data, such as an error; it has the domain
 	Size     int       // the maximum size of the response, or 0 to refuse the query
 	TCP      bool      // whether the resolver can ask again over TCP
 	OnlyTCP  bool      // whether it must do that to get more
@@ -1005,7 +1007,7 @@ func (m *FallbackManager) forwardReplies(proxyConn net.PacketConn, clientAddr ne
 // sendLoop over ch. Invalid DNS packets are passed to the FallbackManager.
 //
 // If wireConfig.ClientIDSize is 0, each client can have a ClientID of 4 or 2 bytes.
-func recvLoop(domain dns.Name, dnsConn survive.Reader, ttConn *turbotunnel.QueuePacketConn, answers *recentAnswers, paths *clientPaths, names *shortNames, ch chan<- *record, fallbackMgr *FallbackManager, stats *ServerStats, wireConfig turbotunnel.WireConfig) error {
+func recvLoop(domains *domains, dnsConn survive.Reader, ttConn *turbotunnel.QueuePacketConn, answers *recentAnswers, paths *clientPaths, names *shortNames, ch chan<- *record, fallbackMgr *FallbackManager, stats *ServerStats, wireConfig turbotunnel.WireConfig) error {
 	var pause time.Duration // after the next temporary error
 
 	for {
@@ -1042,7 +1044,13 @@ func recvLoop(domain dns.Name, dnsConn survive.Reader, ttConn *turbotunnel.Queue
 			size = math.MaxUint16
 		}
 
-		resp, payload := responseFor(&query, domain)
+		var name dns.Name
+		if len(query.Question) == 1 {
+			name = query.Question[0].Name
+		}
+		list := domains.current.Load()
+		domain, prefix, isBelow := list.find(name)
+		resp, payload := responseFor(&query, domain.name)
 		idSize := wireConfig.ClientIDSize
 		if idSize == 0 {
 			idSize = idSizeOf(payload)
@@ -1058,14 +1066,15 @@ func recvLoop(domain dns.Name, dnsConn survive.Reader, ttConn *turbotunnel.Queue
 				log.Debugf("NXDOMAIN: %d bytes are too short to contain a ClientID", len(payload))
 			}
 			if resp != nil && resp.Rcode() == dns.RcodeNameError {
-				prefix, ok := query.Question[0].Name.TrimSuffix(domain)
-				if ok && names.exists(prefix, query.Question[0].Type, addr, time.Now()) {
+				qtype := query.Question[0].Type
+				if isBelow && names.exists(domain, prefix, qtype, addr, time.Now()) {
 					resp.Flags &^= dns.RcodeNameError // no error, but also no data
+				} else if !isBelow && qtype == dns.RRTypeNS && list.isAbove(name) {
+					resp.Flags = resp.Flags&^dns.RcodeNameError | 0x0400 // the same, and AA = 1
 				}
 			}
 		} else {
-			prefix, _ := query.Question[0].Name.TrimSuffix(domain)
-			names.isWhole(prefix, addr, time.Now())
+			names.isWhole(domain, prefix, addr, time.Now())
 			if !wireConfig.IsDnstt() {
 				checkIDSize(payload, idSize, wireConfig)
 			}
@@ -1075,7 +1084,7 @@ func recvLoop(domain dns.Name, dnsConn survive.Reader, ttConn *turbotunnel.Queue
 			now := time.Now()
 			var isLate bool
 			if size < maxUDPPayload {
-				isLate, isSmall, canUseTCP = paths.small(clientID, addr, answers.has(question), now)
+				isLate, isSmall, canUseTCP = paths.small(clientID, addr, answers.has(domain, question), now)
 			} else if !overTCP {
 				paths.full(clientID, now)
 			}
@@ -1088,10 +1097,10 @@ func recvLoop(domain dns.Name, dnsConn survive.Reader, ttConn *turbotunnel.Queue
 				// not repeat the query again and again.
 				size, payload = 0, nil
 				canUseTCP = paths.try(clientID, addr, now)
-			} else if ans, repeated = answers.get(question, now); repeated {
+			} else if ans, repeated = answers.get(domain, question, now); repeated {
 				payload = nil // KCP has these packets already
 			}
-			paths.query(clientID, nameLen(query.Question[0].Name))
+			paths.query(clientID, nameLen(name))
 			if overTCP {
 				paths.overTCP(clientID, now, ans.truncated.Load())
 			}
@@ -1204,7 +1213,7 @@ func encodeResponsePayload(rec *record, data []byte, domain dns.Name) error {
 // Error responses are sent at once. They also end the wait of all queries that
 // came from the same resolver: Unbound sends a query of its own for each name
 // first, which gets an error, and slows down when the server takes long.
-func sendLoops(dnsConn net.PacketConn, paths *clientPaths, ttConn *turbotunnel.QueuePacketConn, sessions *sessionTable, ch <-chan *record, sizes *payloadSizes, domain dns.Name) error {
+func sendLoops(dnsConn net.PacketConn, paths *clientPaths, ttConn *turbotunnel.QueuePacketConn, sessions *sessionTable, ch <-chan *record) error {
 	var loops [numSendLoops]struct {
 		ch       chan *record
 		waiting  bool      // about the last query; it may have been answered
@@ -1218,7 +1227,7 @@ func sendLoops(dnsConn net.PacketConn, paths *clientPaths, ttConn *turbotunnel.Q
 		defer close(ch)
 		loops[i].ch = ch
 		go func() {
-			if err := sendLoop(dnsConn, paths, ttConn, sessions, ch, sizes, domain); err != nil {
+			if err := sendLoop(dnsConn, paths, ttConn, sessions, ch); err != nil {
 				failed <- err
 			}
 		}()
@@ -1256,7 +1265,7 @@ func sendLoops(dnsConn net.PacketConn, paths *clientPaths, ttConn *turbotunnel.Q
 			}
 		}
 		if rec.Answer == nil {
-			if err := sendResponse(dnsConn, paths, rec, domain); err != nil {
+			if err := sendResponse(dnsConn, paths, rec); err != nil {
 				return err
 			}
 			continue
@@ -1284,7 +1293,7 @@ func sendLoopOf(clientID turbotunnel.ClientID) int {
 // response, it sends on the network immediately. Those that represent a
 // response capable of carrying data, it packs full of as many packets as will
 // fit, then sends it. All queries that ask the same question get the same packets.
-func sendLoop(dnsConn net.PacketConn, paths *clientPaths, ttConn *turbotunnel.QueuePacketConn, sessions *sessionTable, ch <-chan *record, sizes *payloadSizes, domain dns.Name) error {
+func sendLoop(dnsConn net.PacketConn, paths *clientPaths, ttConn *turbotunnel.QueuePacketConn, sessions *sessionTable, ch <-chan *record) error {
 	var nextRec *record
 	for {
 		rec := nextRec
@@ -1307,7 +1316,7 @@ func sendLoop(dnsConn net.PacketConn, paths *clientPaths, ttConn *turbotunnel.Qu
 			// section with downstream packets.
 			var payload bytes.Buffer
 			tooSmall := false // the response, even for one packet
-			room := sizes[nameLen(rec.Resp.Question[0].Name)]
+			room := rec.room()
 			// We loop and bundle as many packets from OutgoingQueue
 			// into the response as will fit. Any packet that would
 			// overflow the capacity of the DNS response, we stash
@@ -1360,7 +1369,7 @@ func sendLoop(dnsConn net.PacketConn, paths *clientPaths, ttConn *turbotunnel.Qu
 								continue
 							}
 							if nextRec.Answer.ready {
-								if err := sendResponse(dnsConn, paths, nextRec, domain); err != nil {
+								if err := sendResponse(dnsConn, paths, nextRec); err != nil {
 									return err
 								}
 								nextRec = nil
@@ -1368,6 +1377,13 @@ func sendLoop(dnsConn net.PacketConn, paths *clientPaths, ttConn *turbotunnel.Qu
 							}
 						}
 					}
+				}
+				if nameBased(rec.Resp.Question[0].Type) && 2+len(p) > room {
+					// It is from before this domain was added, which is longer than
+					// the others. It can never go out below it, and must not hold up
+					// the packets behind it. If the client still needs it, KCP sends it
+					// again, perhaps for a query below another domain.
+					continue
 				}
 				// We wait for the first packet in a bundle
 				// only. The second and later packets must be
@@ -1387,7 +1403,7 @@ func sendLoop(dnsConn net.PacketConn, paths *clientPaths, ttConn *turbotunnel.Qu
 				length := payload.Len()
 				binary.Write(&payload, binary.BigEndian, uint16(len(p)))
 				payload.Write(p)
-				if length > 0 && payload.Len() > room || !fits(payload.Bytes(), room, recs, domain) {
+				if length > 0 && payload.Len() > room || !fits(payload.Bytes(), room, recs) {
 					// Stash this packet to send in the next
 					// response.
 					ttConn.Stash(p, rec.ClientID)
@@ -1402,19 +1418,19 @@ func sendLoop(dnsConn net.PacketConn, paths *clientPaths, ttConn *turbotunnel.Qu
 			timer.Stop()
 			rec.Answer.payload = bytes.Clone(payload.Bytes()) // without spare capacity
 			rec.Answer.ready = !tooSmall
-			rec.Answer.before, rec.Answer.room = paths.sent(rec.ClientID, rec.Answer.payload, time.Now()), room
+			rec.Answer.before = paths.sent(rec.ClientID, rec.Answer.payload, time.Now())
 			if rec.Answer.before%2 != 0 && nameBased(rec.Resp.Question[0].Type) {
 				// See fillers in the client: some networks drop messages with certain
 				// words, and the same data always gives the same letters. An empty packet,
 				// which is only its length, makes all letters after it other ones.
-				if p := append(make([]byte, fillerLen), rec.Answer.payload...); len(p) <= room && fits(p, room, recs, domain) {
+				if p := append(make([]byte, fillerLen), rec.Answer.payload...); len(p) <= room && fits(p, room, recs) {
 					rec.Answer.payload = p
 				}
 			}
 		}
 
 		for _, rec := range recs {
-			if err := sendResponse(dnsConn, paths, rec, domain); err != nil {
+			if err := sendResponse(dnsConn, paths, rec); err != nil {
 				return err
 			}
 		}
@@ -1422,12 +1438,18 @@ func sendLoop(dnsConn net.PacketConn, paths *clientPaths, ttConn *turbotunnel.Qu
 	return nil
 }
 
+// room returns how much data the largest usual response to the query has. Only a query with an
+// Answer has room.
+func (rec *record) room() int {
+	return rec.Answer.domain.sizes[nameLen(rec.Resp.Question[0].Name)]
+}
+
 // isFullSize returns whether a response over UDP may be as large as any.
 func (rec *record) isFullSize() bool { return rec.Size == maxUDPPayload }
 
 // fits returns whether the resolver can get a response with data for at least one
 // of recs, which ask the same question. room is how much fits into a full-size one.
-func fits(data []byte, room int, recs []*record, domain dns.Name) bool {
+func fits(data []byte, room int, recs []*record) bool {
 	size := 0
 	for _, rec := range recs {
 		// If the resolver never accepts more, only TCP can carry the data. Otherwise,
@@ -1440,7 +1462,7 @@ func fits(data []byte, room int, recs []*record, domain dns.Name) bool {
 	if size == maxUDPPayload {
 		return false
 	}
-	buf, err := recs[0].response(data, domain)
+	buf, err := recs[0].response(data, recs[0].Answer.domain.name)
 	return err == nil && len(buf) <= size
 }
 
@@ -1483,7 +1505,7 @@ func (rec *record) otherBorders(buf []byte) ([]byte, error) {
 	stringsFor := func(n int) int { return max((n+254)/255, 1) } // how many EncodeRDataTXT makes
 	limit := maxUDPPayload
 	if !isLarge(rec.Answer.before) {
-		limit = len(buf) - len(data) - stringsFor(len(data)) + rec.Answer.room + stringsFor(rec.Answer.room)
+		limit = len(buf) - len(data) - stringsFor(len(data)) + rec.room() + stringsFor(rec.room())
 	}
 	most := stringsFor(len(data)) + min(limit, rec.Size) - len(buf)
 	if most <= stringsFor(len(data))+1 {
@@ -1508,13 +1530,13 @@ func (rec *record) otherBorders(buf []byte) ([]byte, error) {
 }
 
 // sendResponse sends one response. It returns an error only if dnsConn is closed.
-func sendResponse(dnsConn net.PacketConn, paths *clientPaths, rec *record, domain dns.Name) error {
+func sendResponse(dnsConn net.PacketConn, paths *clientPaths, rec *record) error {
 	var buf []byte
 	var err error
 	if rec.Answer == nil {
 		buf, err = rec.Resp.WireFormat()
 	} else if rec.Answer.ready {
-		buf, err = rec.response(rec.Answer.payload, domain)
+		buf, err = rec.response(rec.Answer.payload, rec.Answer.domain.name)
 		if err == nil && rec.Answer.before > 0 && rec.Resp.Question[0].Type == dns.RRTypeTXT {
 			buf, err = rec.otherBorders(buf)
 		}
@@ -1687,7 +1709,7 @@ func tooSmallError(domain dns.Name) error {
 	for maxPayload(0, maxNameLen, nameOf(longest+1+2))-2 >= minMTU {
 		longest++
 	}
-	return fmt.Errorf("the domain is too long for -record-type %s: it can have at most %d characters", name, longest)
+	return fmt.Errorf("%s: the domain is too long for -record-type %s: it can have at most %d characters", domain, name, longest)
 }
 
 // longDomain returns a warning if clients with the default settings cannot use the domain. They
@@ -1730,7 +1752,7 @@ func longDomain(domain dns.Name, wireConfig turbotunnel.WireConfig) string {
 	return warning
 }
 
-func run(privkey []byte, domain dns.Name, upstream string, dnsConn net.PacketConn, dnsListener net.Listener, fallbackAddr *net.UDPAddr, idleTimeout time.Duration, keepAlive time.Duration, queueSize int, kcpWindowSize int, queueOverflowMode turbotunnel.QueueOverflowMode, wireConfig turbotunnel.WireConfig) error {
+func run(privkey []byte, domains *domains, upstream string, dnsConn net.PacketConn, dnsListener net.Listener, fallbackAddr *net.UDPAddr, idleTimeout time.Duration, keepAlive time.Duration, queueSize int, kcpWindowSize int, queueOverflowMode turbotunnel.QueueOverflowMode, wireConfig turbotunnel.WireConfig) error {
 	defer dnsConn.Close()
 
 	log.Infof("pubkey %x", noise.PubkeyFromPrivkey(privkey))
@@ -1741,13 +1763,18 @@ func run(privkey []byte, domain dns.Name, upstream string, dnsConn net.PacketCon
 	// data into packets before we know which query they answer. So a session
 	// starts with packets that fit even in the worst case of a maximum-length
 	// name. With a small -mtu, they get larger once we know the longest name that
-	// its client sends, see payloadSizes.
-	sizes := newPayloadSizes(domain)
-	mtu := sizes.mtu(maxNameLen)
-	if mtu < minMTU {
-		return tooSmallError(domain)
+	// its client sends, see payloadSizes. A client can use each of the domains, so
+	// packets fit below the longest one.
+	longest := domains.current.Load().longest
+	longest.sizes.log(longest.name)
+	if domains.file != "" {
+		done, ended := make(chan struct{}), make(chan struct{})
+		defer func() { close(done); <-ended }()
+		go func() {
+			defer close(ended)
+			domains.watch(wireConfig, done)
+		}()
 	}
-	sizes.log(domain)
 
 	// Start up the virtual PacketConn for turbotunnel.
 	ttConn := turbotunnel.NewQueuePacketConn(turbotunnel.DummyAddr{}, idleTimeout*2, queueSize, queueOverflowMode)
@@ -1763,9 +1790,10 @@ func run(privkey []byte, domain dns.Name, upstream string, dnsConn net.PacketCon
 	}
 	answers, paths, names := newRecentAnswers(), newClientPaths(tcp), newShortNames()
 	filler := roomForFiller()
-	sessions.mtu = func(id turbotunnel.ClientID) int { return sizes.mtu(paths.longestName(id)) - filler }
+	sessions.anyName = nameBased(recordType)
+	sessions.mtu = func(id turbotunnel.ClientID) int { return domains.mtu(paths.longestName(id)) - filler }
 	go func() {
-		err := acceptSessions(ln, sessions, privkey, mtu-filler, upstream, keepAlive, kcpWindowSize)
+		err := acceptSessions(ln, sessions, privkey, domains.mtu(maxNameLen)-filler, upstream, keepAlive, kcpWindowSize)
 		if err != nil {
 			log.Warnf("accept sessions: %v", err)
 		}
@@ -1802,20 +1830,20 @@ func run(privkey []byte, domain dns.Name, upstream string, dnsConn net.PacketCon
 		go func() {
 			defer close(tcpDone)
 			survive.Loop(tcp, logPanic, func(tcp survive.Reader) error {
-				return recvLoop(domain, tcp, ttConn, answers, paths, names, ch, nil, stats, wireConfig)
+				return recvLoop(domains, tcp, ttConn, answers, paths, names, ch, nil, stats, wireConfig)
 			})
 		}()
 	}
 
 	go func() {
-		err := sendLoops(dnsConn, paths, ttConn, sessions, ch, sizes, domain)
+		err := sendLoops(dnsConn, paths, ttConn, sessions, ch)
 		if err != nil {
 			log.Warnf("sendLoop: %v", err)
 		}
 	}()
 
 	return survive.Loop(dnsConn, logPanic, func(dnsConn survive.Reader) error {
-		return recvLoop(domain, dnsConn, ttConn, answers, paths, names, ch, fallbackMgr, stats, wireConfig)
+		return recvLoop(domains, dnsConn, ttConn, answers, paths, names, ch, fallbackMgr, stats, wireConfig)
 	})
 }
 
@@ -1825,7 +1853,8 @@ func main() {
 	var showVersion bool
 	var genKey bool
 	var force bool
-	var domainArg string
+	var domainArgs []string
+	var domainFile string
 	var upstream string
 	var privkeyFilename string
 	var privkeyString string
@@ -1845,7 +1874,7 @@ func main() {
 	flag.Usage = func() {
 		fmt.Fprintf(flag.CommandLine.Output(), `Usage:
   %[1]s -gen-key [-force] -privkey-file PRIVKEYFILE -pubkey-file PUBKEYFILE
-  %[1]s -udp ADDR -privkey-file PRIVKEYFILE [-fallback FALLBACKADDR] -domain DOMAIN -upstream UPSTREAMADDR
+  %[1]s -udp ADDR -privkey-file PRIVKEYFILE [-fallback FALLBACKADDR] -domain DOMAIN|-domain-file DOMAINFILE -upstream UPSTREAMADDR
 
 Example:
   %[1]s -gen-key -privkey-file server.key -pubkey-file server.pub
@@ -1864,7 +1893,11 @@ Example:
 	flag.StringVar(&udpAddr, "udp", "", "UDP address to listen on (required)")
 	flag.StringVar(&tcpAddr, "tcp", "", "TCP address to listen on for DNS over TCP, or \"none\", for example if another program needs the port (default: the address of -udp)")
 	flag.StringVar(&fallbackAddrString, "fallback", "", "UDP endpoint to forward non-DNS packets to (e.g., 127.0.0.1:8888), for at most 4096 senders at a time")
-	flag.StringVar(&domainArg, "domain", "", "tunnel domain (e.g., t.example.com)")
+	flag.Func("domain", "tunnel `domain` (e.g., t.example.com); can be given several times", func(s string) error {
+		domainArgs = append(domainArgs, s)
+		return nil
+	})
+	flag.StringVar(&domainFile, "domain-file", "", "read the tunnel domains from this file instead, one in each line; the server looks at it once a second, and takes changes without a restart")
 	flag.StringVar(&upstream, "upstream", "", "TCP address to forward tunneled connections to (e.g., 127.0.0.1:8000)")
 	// idle-timeout: if no packet is received from a client for twice this
 	// long, the tunnel session is considered dead and torn down. Should
@@ -1907,7 +1940,7 @@ Example:
 
 	if genKey {
 		// -gen-key mode.
-		if flag.NArg() != 0 || privkeyString != "" || udpAddr != "" || fallbackAddrString != "" || domainArg != "" || upstream != "" || idleTimeoutStr != defaultIdleTimeout.String() || keepAliveStr != defaultKeepAlive.String() {
+		if flag.NArg() != 0 || privkeyString != "" || udpAddr != "" || fallbackAddrString != "" || len(domainArgs) > 0 || domainFile != "" || upstream != "" || idleTimeoutStr != defaultIdleTimeout.String() || keepAliveStr != defaultKeepAlive.String() {
 			flag.Usage()
 			os.Exit(1)
 		}
@@ -1924,20 +1957,40 @@ Example:
 			flag.Usage()
 			os.Exit(1)
 		}
-		if domainArg == "" {
-			fmt.Fprintf(os.Stderr, "the -domain option is required\n")
+		if len(domainArgs) > 0 && domainFile != "" {
+			fmt.Fprintf(os.Stderr, "only one of -domain and -domain-file may be used\n")
+			os.Exit(1)
+		}
+		if domainFile == "" && (len(domainArgs) == 0 || slices.Contains(domainArgs, "")) {
+			fmt.Fprintf(os.Stderr, "the -domain option is required, or -domain-file\n")
 			os.Exit(1)
 		}
 		if upstream == "" {
 			fmt.Fprintf(os.Stderr, "the -upstream option is required\n")
 			os.Exit(1)
 		}
-		domain, err := dns.ParseName(domainArg)
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "invalid domain %+q: %v\n", domainArg, err)
-			os.Exit(1)
+		var names []dns.Name
+		for _, arg := range domainArgs {
+			name, err := parseDomain(arg)
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "invalid domain %+q: %v\n", arg, err)
+				os.Exit(1)
+			}
+			names = append(names, name)
 		}
-		log.Infof("serving domain: %s", domain)
+		var domainFileContent []byte
+		if domainFile != "" {
+			domainFileContent, err = readDomainFile(domainFile)
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "cannot read the domains: %v%s\n", err, process.AccessHint(err))
+				os.Exit(1)
+			}
+			names, err = parseDomainFile(domainFileContent)
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "cannot read the domains: %s: %v\n", domainFile, err)
+				os.Exit(1)
+			}
+		}
 		// We keep upstream as a string in order to eventually pass it
 		// to net.Dial in handleStream. But for the sake of displaying
 		// an error or warning at startup, rather than only when the
@@ -2130,15 +2183,21 @@ Example:
 			wireConfig = turbotunnel.WireConfig{ClientIDSize: clientIDSize}
 		}
 		log.Infof("wire config: clientid-size=%s compat=%v", idSizes(wireConfig), wireConfig.Compat)
-		if problem := longDomain(domain, wireConfig); problem != "" {
-			log.Warn(problem)
+		served, err := newDomains(names)
+		if err != nil {
+			log.Fatalf("%v", err)
+		}
+		served.file, served.seen = domainFile, string(domainFileContent)
+		for _, d := range served.current.Load().domains {
+			log.Infof("serving domain: %s", d)
+			d.warnIfLong(wireConfig)
 		}
 
 		if explicitFlags["mtu"] && nameBased(recordType) {
 			log.Warnf("with -record-type %s, responses have about 400 bytes, and up to 554 if clients set a larger -max-qname-len; a smaller -mtu makes the tunnel slower, and a larger one does not help", recordTypeStr)
 		}
 
-		err = run(privkey, domain, upstream, dnsConn, dnsListener, fallbackAddr, idleTimeout, keepAlive, queueSize, kcpWindowSize, queueOverflowMode, wireConfig)
+		err = run(privkey, served, upstream, dnsConn, dnsListener, fallbackAddr, idleTimeout, keepAlive, queueSize, kcpWindowSize, queueOverflowMode, wireConfig)
 		if err != nil {
 			log.Fatalf("%v", err)
 		}

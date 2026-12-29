@@ -23,7 +23,7 @@
 .Op Fl tcp Ar ADDR : Ns Ar PORT | Cm none
 .Op Fl privkey Ar HEX | Fl privkey-file Ar FILENAME
 .Op Fl mtu Ar MTU
-.Fl domain Ar DOMAIN
+.Fl domain Ar DOMAIN | Fl domain-file Ar FILENAME
 .Fl upstream Ar UPSTREAMADDR : Ns Ar UPSTREAMPORT
 .
 .
@@ -37,8 +37,10 @@ decodes the streams they contain,
 and forwards the streams as TCP connections to the address given by
 .Fl upstream .
 .Nm
-acts as the authoritative name server for the domain given by
+acts as the authoritative name server for the domains given by
 .Fl domain
+or
+.Fl domain-file
 and communicates with an instance of
 .Xr vaydns-client 1
 via a recursive resolver.
@@ -138,7 +140,45 @@ if another program needs this TCP port.
 .
 .It Fl domain Ar DOMAIN
 Tunnel domain.
-Required.
+Required, unless there is a
+.Fl domain-file .
+.Pp
+This option can be given several times.
+Then the server answers for all of these domains,
+and each client uses one of them.
+Domains must be beside each other:
+if one is below another, such as
+.Cm a.t.example.com
+and
+.Cm t.example.com ,
+the server cannot always tell the queries for them apart, and does not start.
+Then use only one of them.
+.
+.It Fl domain-file Ar FILENAME
+Read the tunnel domains from
+.Ar FILENAME
+instead.
+The file has one domain in each line; what follows a
+.Sq #
+is a comment.
+It can have up to 16 kB.
+.Pp
+The server looks at the file once a second
+and takes changes without a restart.
+To change it, write a new file and rename it to
+.Ar FILENAME .
+If there is a mistake in it, or it is missing,
+the server keeps all domains that it has and logs a warning,
+and another line when the file is right again.
+At the start, it ends with an error instead.
+.Pp
+The log has the line
+.Dq domain added
+or
+.Dq domain removed
+with the name for each change.
+Clients of the other domains notice nothing.
+Those of a removed one lose their connection.
 .
 .It Fl upstream Ar ADDR
 TCP address to forward tunneled connections to.
@@ -429,9 +469,7 @@ and with
 .Cm mx
 and
 .Cm srv
-on the length of
-.Fl domain
-instead of
+on the length of the longest domain instead of
 .Fl mtu .
 It is for queries with the longest possible name.
 The responses to shorter names stay smaller than

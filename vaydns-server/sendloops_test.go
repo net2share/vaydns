@@ -57,7 +57,7 @@ func TestSendLoops(t *testing.T) {
 	ch := make(chan *record, 100)
 	done := make(chan error, 1)
 	go func() {
-		done <- sendLoops(conn, paths, ttConn, newSessionTable(time.Minute), ch, newPayloadSizes(testDomain), testDomain)
+		done <- sendLoops(conn, paths, ttConn, newSessionTable(time.Minute), ch)
 	}()
 
 	// These clients have different sendLoops. The last one has that of queries
@@ -91,7 +91,7 @@ func TestSendLoops(t *testing.T) {
 		if client < 0 {
 			resp.Flags |= dns.RcodeNameError
 		} else {
-			answers[queryID] = &answer{}
+			answers[queryID] = emptyAnswer()
 			if repeats != 0 {
 				answers[queryID] = answers[repeats]
 			}
@@ -241,9 +241,9 @@ func TestSendLoopsRoundTrip(t *testing.T) {
 	ch := make(chan *record, 8)
 	go func() {
 		defer close(ch)
-		recvLoop(testDomain, server, ttConn, newRecentAnswers(), paths, newShortNames(), ch, nil, &ServerStats{}, turbotunnel.WireConfig{ClientIDSize: 2})
+		recvLoop(oneDomain(testDomain), server, ttConn, newRecentAnswers(), paths, newShortNames(), ch, nil, &ServerStats{}, turbotunnel.WireConfig{ClientIDSize: 2})
 	}()
-	go sendLoops(server, paths, ttConn, newSessionTable(time.Minute), ch, newPayloadSizes(testDomain), testDomain)
+	go sendLoops(server, paths, ttConn, newSessionTable(time.Minute), ch)
 	ttConn.WriteTo(kcpSegment(7, kcp.IKCP_CMD_PUSH, 0, 0, 10), id)
 	for una := range uint32(2) {
 		packet := kcpSegment(7, kcp.IKCP_CMD_PUSH, una, una, 10)
@@ -279,9 +279,9 @@ func TestEndWaitAfterData(t *testing.T) {
 		ttConn.WriteTo([]byte("data"), id)
 		resp, _ := responseFor(&query, testDomain)
 		ch := make(chan *record, 2)
-		ch <- &record{Resp: resp, Addr: &net.UDPAddr{}, Size: maxUDPPayload, ClientID: id, Answer: &answer{}}
+		ch <- &record{Resp: resp, Addr: &net.UDPAddr{}, Size: maxUDPPayload, ClientID: id, Answer: emptyAnswer()}
 		ch <- &record{EndWait: time.Now().Add(time.Hour)}
-		go sendLoop(conn, newClientPaths(nil), ttConn, newSessionTable(time.Minute), ch, newPayloadSizes(testDomain), testDomain)
+		go sendLoop(conn, newClientPaths(nil), ttConn, newSessionTable(time.Minute), ch)
 		select {
 		case sent := <-conn.ch:
 			if sent.payload != "\x00\x04data" {
@@ -304,7 +304,7 @@ func TestRepeatedRecords(t *testing.T) {
 		conn.queries, conn.addrs = append(conn.queries, testQuery(t, []byte(question))), append(conn.addrs, &net.UDPAddr{})
 	}
 	ch := make(chan *record, 5)
-	recvLoop(testDomain, conn, ttConn, newRecentAnswers(), newClientPaths(nil), newShortNames(), ch, nil, &ServerStats{}, turbotunnel.WireConfig{ClientIDSize: 2})
+	recvLoop(oneDomain(testDomain), conn, ttConn, newRecentAnswers(), newClientPaths(nil), newShortNames(), ch, nil, &ServerStats{}, turbotunnel.WireConfig{ClientIDSize: 2})
 	for i, repeated := range []bool{false, true, false, false, true} {
 		if rec := <-ch; rec.Repeated != repeated {
 			t.Errorf("query %d: repeated %v", i, rec.Repeated)
@@ -313,7 +313,9 @@ func TestRepeatedRecords(t *testing.T) {
 }
 
 func TestSendLoopsClosed(t *testing.T) {
-	for _, ans := range []*answer{nil, {ready: true}} {
+	ready := emptyAnswer()
+	ready.ready = true
+	for _, ans := range []*answer{nil, ready} {
 		conn := &sentResponses{err: &net.OpError{Op: "write", Err: net.ErrClosed}}
 		ch := make(chan *record, 1)
 		query, err := dns.MessageFromWireFormat(testQuery(t, []byte("ab")))
@@ -323,7 +325,7 @@ func TestSendLoopsClosed(t *testing.T) {
 		resp, _ := responseFor(&query, testDomain)
 		ch <- &record{Resp: resp, Addr: &net.UDPAddr{}, Answer: ans, Size: maxUDPPayload}
 		timeout := time.AfterFunc(20*time.Second, func() { close(ch) })
-		if err := sendLoops(conn, newClientPaths(nil), nil, newSessionTable(time.Minute), ch, newPayloadSizes(testDomain), testDomain); !errors.Is(err, net.ErrClosed) {
+		if err := sendLoops(conn, newClientPaths(nil), nil, newSessionTable(time.Minute), ch); !errors.Is(err, net.ErrClosed) {
 			t.Errorf("after the connection was closed: %v", err)
 		}
 		timeout.Stop()

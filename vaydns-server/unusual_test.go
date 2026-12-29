@@ -75,7 +75,7 @@ func TestUnusualQueries(t *testing.T) {
 			ttConn := turbotunnel.NewQueuePacketConn(turbotunnel.DummyAddr{}, 0, 8, "")
 			defer ttConn.Close()
 			ch, paths := make(chan *record, queries.n), newClientPaths(nil)
-			recvLoop(testDomain, queries, ttConn, newRecentAnswers(), paths, newShortNames(), ch, nil, &ServerStats{}, config.wire)
+			recvLoop(oneDomain(testDomain), queries, ttConn, newRecentAnswers(), paths, newShortNames(), ch, nil, &ServerStats{}, config.wire)
 			close(ch)
 			for rec := range ch {
 				if rec.Answer != nil {
@@ -84,7 +84,7 @@ func TestUnusualQueries(t *testing.T) {
 				if _, tcp := rec.Addr.(*tcpConn); tcp {
 					rec.Addr = udp
 				}
-				if err := sendResponse(discard{}, paths, rec, testDomain); err != nil {
+				if err := sendResponse(discard{}, paths, rec); err != nil {
 					t.Error(err)
 				}
 				buf, err := rec.Resp.WireFormat()

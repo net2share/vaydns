@@ -167,7 +167,7 @@ func TestRecvLoopIDSizes(t *testing.T) {
 		done := make(chan struct{})
 		go func() {
 			defer close(done)
-			recvLoop(testDomain, server, ttConn, newRecentAnswers(), newClientPaths(nil), newShortNames(), ch, nil, &ServerStats{},
+			recvLoop(oneDomain(testDomain), server, ttConn, newRecentAnswers(), newClientPaths(nil), newShortNames(), ch, nil, &ServerStats{},
 				turbotunnel.WireConfig{ClientIDSize: test.idSize, Compat: test.idSize == 8})
 		}()
 		if _, err := client.Write(queryWith(t, test.payload)); err != nil {
@@ -393,11 +393,11 @@ func TestIDSizesStayApart(t *testing.T) {
 	server, _ := udpPair(t)
 	ch := make(chan *record, 100)
 	paths := newClientPaths(nil)
-	go sendLoops(server, paths, srv.ttConn, srv.sessions, ch, newPayloadSizes(testDomain), testDomain)
+	go sendLoops(server, paths, srv.ttConn, srv.sessions, ch)
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		recvLoop(testDomain, server, srv.ttConn, newRecentAnswers(), paths, newShortNames(), ch, nil, &ServerStats{}, turbotunnel.WireConfig{})
+		recvLoop(oneDomain(testDomain), server, srv.ttConn, newRecentAnswers(), paths, newShortNames(), ch, nil, &ServerStats{}, turbotunnel.WireConfig{})
 	}()
 	t.Cleanup(func() { server.Close(); <-done; close(ch) })
 

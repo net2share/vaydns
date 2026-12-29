@@ -115,10 +115,13 @@ func TestDeprecatedFlags(t *testing.T) {
 }
 
 // runServerProgram starts a server with args, and stops it when it has logged started.
-// It returns the log.
+// It returns the log. Without a domain in args, that is t.example.com.
 func runServerProgram(t *testing.T, started, args string) (output string) {
 	t.Helper()
-	cmd := exec.Command(os.Args[0], append([]string{"-udp", "127.0.0.1:0", "-domain", "t.example.com",
+	if !strings.Contains(args, "-domain") {
+		args = "-domain t.example.com " + args
+	}
+	cmd := exec.Command(os.Args[0], append([]string{"-udp", "127.0.0.1:0",
 		"-privkey", strings.Repeat("01", 32), "-upstream", "127.0.0.1:9"}, strings.Fields(args)...)...)
 	cmd.Env = append(os.Environ(), runServer+"=1")
 	stderr, err := cmd.StderrPipe()

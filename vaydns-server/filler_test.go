@@ -305,12 +305,12 @@ func TestRepeatedAnswers(t *testing.T) {
 			rand.NewChaCha8([32]byte{byte(number)}).Read(packet[kcp.IKCP_OVERHEAD:])
 			ttConn.WriteTo(packet, id)
 			question := dns.Question{Name: queryWithName(t, nil, 105).Question[0].Name, Type: recordType, Class: dns.ClassIN}
-			answer, _ := answers.get([]byte{byte(i)}, time.Now())
+			answer, _ := answers.get(&tunnelDomain{testDomain, sizes}, []byte{byte(i)}, time.Now())
 			ch := make(chan *record, 1)
 			ch <- &record{Resp: &dns.Message{Flags: 0x8400, Question: []dns.Question{question}}, Addr: turbotunnel.DummyAddr{}, ClientID: id, Answer: answer, Size: maxUDPPayload}
 			close(ch)
 			var conn messages
-			if err := sendLoop(&conn, paths, ttConn, newSessionTable(time.Minute), ch, sizes, testDomain); err != nil {
+			if err := sendLoop(&conn, paths, ttConn, newSessionTable(time.Minute), ch); err != nil {
 				t.Fatal(err)
 			}
 			if len(conn.sent) != 1 {
@@ -360,12 +360,12 @@ func TestNoRoomForFiller(t *testing.T) {
 			for i := range 2 {
 				ttConn.WriteTo(packet, id)
 				question := dns.Question{Name: queryWithName(t, nil, 105).Question[0].Name, Type: recordType, Class: dns.ClassIN}
-				answer, _ := answers.get([]byte{byte(i)}, time.Now())
+				answer, _ := answers.get(&tunnelDomain{testDomain, sizes}, []byte{byte(i)}, time.Now())
 				ch := make(chan *record, 1)
 				ch <- &record{Resp: &dns.Message{Flags: 0x8400, Question: []dns.Question{question}}, Addr: turbotunnel.DummyAddr{}, ClientID: id, Answer: answer, Size: size}
 				close(ch)
 				var conn messages
-				if err := sendLoop(&conn, paths, ttConn, newSessionTable(time.Minute), ch, sizes, testDomain); err != nil {
+				if err := sendLoop(&conn, paths, ttConn, newSessionTable(time.Minute), ch); err != nil {
 					t.Fatal(err)
 				}
 				if len(conn.sent) != 1 {

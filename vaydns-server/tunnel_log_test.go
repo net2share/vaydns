@@ -33,7 +33,7 @@ func TestClientLog(t *testing.T) {
 	}
 	defer dnsConn.Close()
 	goRun(t, dnsConn, func() {
-		run(privkey, domain, "127.0.0.1:9", dnsConn, nil, nil, defaultIdleTimeout, defaultKeepAlive,
+		run(privkey, oneDomain(domain), "127.0.0.1:9", dnsConn, nil, nil, defaultIdleTimeout, defaultKeepAlive,
 			100, 100, turbotunnel.QueueOverflowDrop, turbotunnel.WireConfig{ClientIDSize: turbotunnel.DefaultClientIDSize})
 	})
 

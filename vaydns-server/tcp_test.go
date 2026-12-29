@@ -344,11 +344,11 @@ func TestResponseSizes(t *testing.T) {
 					if tcp == "works" { // also for this client
 						paths.get(id, func(path *clientPath) { path.overTCP = time.Now() })
 					}
-					if err := recvLoop(testDomain, conn, ttConn, newRecentAnswers(), paths, newShortNames(), ch, nil, &ServerStats{}, turbotunnel.WireConfig{ClientIDSize: 2}); err != io.EOF {
+					if err := recvLoop(oneDomain(testDomain), conn, ttConn, newRecentAnswers(), paths, newShortNames(), ch, nil, &ServerStats{}, turbotunnel.WireConfig{ClientIDSize: 2}); err != io.EOF {
 						t.Fatal(err)
 					}
 					close(ch)
-					if err := sendLoop(conn, paths, ttConn, newSessionTable(time.Minute), ch, sizes, testDomain); err != nil {
+					if err := sendLoop(conn, paths, ttConn, newSessionTable(time.Minute), ch); err != nil {
 						t.Fatal(err)
 					}
 					ttConn.Close()
@@ -404,7 +404,7 @@ func TestResponseSizesLater(t *testing.T) {
 	defer close(ch)
 	sizes := newPayloadSizes(testDomain)
 	capacity := sizes[maxNameLen]
-	go sendLoop(server, newClientPaths(nil), ttConn, newSessionTable(time.Minute), ch, sizes, testDomain)
+	go sendLoop(server, newClientPaths(nil), ttConn, newSessionTable(time.Minute), ch)
 	large := &tcpConn{Conn: fakeTCPConn{}, responses: make(chan []byte, 1)}
 	ask := func(ans *answer, addr net.Addr, size int) {
 		t.Helper()
@@ -438,7 +438,7 @@ func TestResponseSizesLater(t *testing.T) {
 		}
 	}
 
-	both := &answer{}
+	both := emptyAnswer()
 	ask(both, small.LocalAddr(), 512)
 	ask(both, large, 65535)
 	first := bytes.Repeat([]byte("1"), capacity-2)
@@ -446,11 +446,11 @@ func TestResponseSizesLater(t *testing.T) {
 	expectFormErr()
 	expectData(first)
 
-	ask(&answer{}, small.LocalAddr(), 512)
+	ask(emptyAnswer(), small.LocalAddr(), 512)
 	second := bytes.Repeat([]byte("2"), capacity-2)
 	ttConn.WriteTo(second, id)
 	expectFormErr()
-	ask(&answer{}, large, 65535)
+	ask(emptyAnswer(), large, 65535)
 	expectData(second)
 }
 
@@ -675,7 +675,7 @@ func TestTunnelOverTCP(t *testing.T) {
 	}
 	done := make(chan error)
 	go func() {
-		done <- run(privkey, domain, upstream.Addr().String(), dnsConn, dnsListener, nil, defaultIdleTimeout, defaultKeepAlive,
+		done <- run(privkey, oneDomain(domain), upstream.Addr().String(), dnsConn, dnsListener, nil, defaultIdleTimeout, defaultKeepAlive,
 			100, 100, turbotunnel.QueueOverflowDrop, turbotunnel.WireConfig{ClientIDSize: turbotunnel.DefaultClientIDSize})
 	}()
 
@@ -750,7 +750,7 @@ func TestRefusedQuery(t *testing.T) {
 	resp, _ := responseFor(&query, testDomain)
 	addr := &net.UDPAddr{IP: net.IPv4(192, 0, 2, 1), Port: 53}
 	conn := &messages{}
-	if err := sendResponse(conn, newClientPaths(queries), &record{Resp: resp, Addr: addr}, testDomain); err != nil {
+	if err := sendResponse(conn, newClientPaths(queries), &record{Resp: resp, Addr: addr}); err != nil {
 		t.Fatal(err)
 	}
 	if got, err := dns.MessageFromWireFormat(conn.sent[0]); err != nil || got.Rcode() != dns.RcodeFormatError || got.Flags&0x0200 != 0 {
