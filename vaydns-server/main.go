@@ -2125,7 +2125,7 @@ Example:
 				os.Exit(1)
 			}
 			if explicitFlags["clientid-size"] {
-				log.Infof("-clientid-size is deprecated, but works as before in v0.4, so keep it if you need it; v0.5 will ignore it")
+				log.Warnf("-clientid-size is deprecated, but works as before in v0.4, so keep it if you need it; v0.5 will ignore it")
 			}
 			wireConfig = turbotunnel.WireConfig{ClientIDSize: clientIDSize}
 		}
