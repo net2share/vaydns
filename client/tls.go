@@ -607,8 +607,13 @@ func (c *TLSPacketConn) underWay() (n int) {
 func (c *TLSPacketConn) sendAgain(conn *tcpConn) {
 	again := conn.underWay
 	queued := conn.notSent
-	for ; len(conn.queue) > 0; queued++ {
-		<-conn.queue
+	for empty := false; !empty; {
+		select { // without waiting: write may take the last one at the same time
+		case <-conn.queue:
+			queued++
+		default:
+			empty = true
+		}
 	}
 	if c.limit.repeats() { // else only those that conn has not sent yet
 		queued = max(queued, muchToDo)
@@ -674,11 +679,17 @@ func (c *TLSPacketConn) signal() {
 
 // add begins to use a new connection, or closes it after Close.
 func (c *TLSPacketConn) add(netConn net.Conn, begun time.Time, why purpose) {
+	if !c.use(netConn, begun, why) {
+		netConn.Close() // without the lock: it can take long, or be the code of a program
+	}
+}
+
+// use is add without the end. It returns whether c still needs the connection.
+func (c *TLSPacketConn) use(netConn net.Conn, begun time.Time, why purpose) bool {
 	c.connMu.Lock()
 	defer c.connMu.Unlock()
 	if c.isClosed() || c.retired {
-		netConn.Close()
-		return
+		return false
 	}
 	conn := newTCPConn(netConn)
 	conn.beside, conn.begun, conn.why, conn.slow = len(c.conns) > 0, begun, why, conn.used.Sub(begun) >= slowOpening
@@ -689,6 +700,7 @@ func (c *TLSPacketConn) add(netConn net.Conn, begun time.Time, why purpose) {
 	}
 	c.conns = append(c.conns, conn)
 	go c.exchange(conn)
+	return true
 }
 
 // remove ends the use of conn: it gets no more messages. The caller holds connMu.
@@ -772,6 +784,9 @@ func (c *TLSPacketConn) watch(conn *tcpConn, limit, late time.Duration) (silent,
 // resolver may end all connections, so there is only one warning in
 // networkErrorWarnInterval.
 func (c *TLSPacketConn) ended(conn *tcpConn, err error, silent bool) {
+	// The error may come from the program. So its methods are not called while holding connMu.
+	var formErr formError
+	noAnswer, isFormErr := errors.Is(err, errNoAnswer), errors.As(err, &formErr)
 	now := time.Now()
 	c.connMu.Lock()
 	if conn.stopped {
@@ -790,9 +805,8 @@ func (c *TLSPacketConn) ended(conn *tcpConn, err error, silent bool) {
 		c.limit.nextRefused(now)
 	case conn.beside && conn.answers == 0:
 		c.limit.connRefused(now, conn.begun, c.working())
-	case errors.Is(err, errNoAnswer):
-		var formErr formError
-		if errors.As(err, &formErr) && conn.hasUnderWay(formErr.id) {
+	case noAnswer:
+		if isFormErr && conn.hasUnderWay(formErr.id) {
 			break // Some resolvers without EDNS answer like that. BIND 9.11 has a wrong ID.
 		}
 		c.limit.mixedUp(now, conn.tried)
@@ -808,11 +822,21 @@ func (c *TLSPacketConn) ended(conn *tcpConn, err error, silent bool) {
 		c.notBefore = now.Add(c.delay)
 	}
 
+	warn := !others && now.Sub(c.lastWarning) >= networkErrorWarnInterval
+	normal := err == nil && !silent && !unanswered // Many resolvers end a connection after some time.
+	if warn && !normal {
+		c.lastWarning = now
+	}
+	c.connMu.Unlock()
+	if normal {
+		return
+	}
+
 	var message string
 	switch {
 	case silent:
 		message = fmt.Sprintf("no answer from the resolver at %s for %v, connecting again", c.addr, time.Duration(answerTimeout.Load()))
-	case errors.Is(err, errNoAnswer):
+	case noAnswer:
 		message = fmt.Sprintf("%v from the resolver at %s, connecting again", err, c.addr)
 	case unanswered:
 		message = fmt.Sprintf("the resolver at %s has ended the connection without an answer", c.addr)
@@ -821,14 +845,6 @@ func (c *TLSPacketConn) ended(conn *tcpConn, err error, silent bool) {
 		}
 	case err != nil:
 		message = fmt.Sprintf("connection to the resolver at %s: %v", c.addr, err)
-	}
-	warn := !others && now.Sub(c.lastWarning) >= networkErrorWarnInterval
-	if message != "" && warn {
-		c.lastWarning = now
-	}
-	c.connMu.Unlock()
-	if message == "" {
-		return // Many resolvers end a connection after some time.
 	}
 	if err == nil {
 		err = errors.New(strings.TrimSuffix(message, ", connecting again"))
