@@ -26,12 +26,9 @@ func newTunnelTo(t *testing.T, upstream string, queueSize int, mode turbotunnel.
 	if err != nil {
 		t.Fatal(err)
 	}
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
+	goRun(t, dnsConn, func() {
 		run(privkey, testDomain, upstream, dnsConn, nil, nil, defaultIdleTimeout, defaultKeepAlive, queueSize, 100, mode, turbotunnel.WireConfig{})
-	}()
-	t.Cleanup(func() { dnsConn.Close(); <-done })
+	})
 	tunnel := newClient(t, dnsConn.LocalAddr().String(), hex.EncodeToString(noise.PubkeyFromPrivkey(privkey)))
 	tunnel.TunnelServer.Addr = testDomain
 	t.Cleanup(func() { tunnel.Close() })

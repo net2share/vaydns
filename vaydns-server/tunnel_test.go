@@ -51,6 +51,17 @@ func newServerWithKey(t *testing.T, privkey []byte, serve func(net.Conn)) (resol
 	return startServerWith(t, privkey, defaultIdleTimeout, serve)
 }
 
+// goRun starts a server that ends when conn is closed. The test ends only after it, because the
+// next one may set recordType.
+func goRun(t *testing.T, conn io.Closer, run func()) {
+	ended := make(chan struct{})
+	t.Cleanup(func() { conn.Close(); <-ended })
+	go func() {
+		defer close(ended)
+		run()
+	}()
+}
+
 func startServerWith(t *testing.T, privkey []byte, idleTimeout time.Duration, serve func(net.Conn)) (resolverAddr string) {
 	upstream, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -77,13 +88,10 @@ func startServerWith(t *testing.T, privkey []byte, idleTimeout time.Duration, se
 	if err != nil {
 		t.Fatal(err)
 	}
-	ended := make(chan struct{})
-	t.Cleanup(func() { dnsConn.Close(); <-ended }) // the next test may set recordType
-	go func() {
-		defer close(ended)
+	goRun(t, dnsConn, func() {
 		run(privkey, domain, upstream.Addr().String(), dnsConn, nil, nil, idleTimeout, min(defaultKeepAlive, idleTimeout/5),
 			100, 100, turbotunnel.QueueOverflowDrop, turbotunnel.WireConfig{})
-	}()
+	})
 	return dnsConn.LocalAddr().String()
 }
 

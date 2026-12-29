@@ -333,20 +333,37 @@ func TestShortOutage(t *testing.T) {
 	}
 }
 
-// segmentFilter drops the first segment with data that it sees, and the same one each time that it
-// is sent again.
+// segmentFilter drops the first new segment with data after start, and the same one each time that
+// it is sent again.
 type segmentFilter struct {
-	on    atomic.Bool
-	first atomic.Value // the conversation and the number of the segment
+	mu      sync.Mutex
+	started bool
+	before  map[string]bool // the segments before start: they can still be sent again
+	dropped string          // the conversation and the number of the segment
+}
+
+func (f *segmentFilter) start() {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.started = true
 }
 
 // drops returns whether a packet of KCP has the segment.
 func (f *segmentFilter) drops(p []byte) bool {
-	for f.on.Load() && len(p) >= kcp.IKCP_OVERHEAD {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for len(p) >= kcp.IKCP_OVERHEAD {
 		if p[4] == kcp.IKCP_CMD_PUSH {
 			segment := string(p[:4]) + string(p[kcp.IKCP_SN_OFFSET:][:4])
-			f.first.CompareAndSwap(nil, segment)
-			if f.first.Load() == segment {
+			if !f.started {
+				if f.before == nil {
+					f.before = make(map[string]bool)
+				}
+				f.before[segment] = true
+			} else if f.dropped == "" && !f.before[segment] {
+				f.dropped = segment
+			}
+			if f.dropped == segment {
 				return true
 			}
 		}
@@ -409,7 +426,7 @@ func TestPacketThatNeverArrives(t *testing.T) {
 			defer tunnel.Close()
 			conn := mustDial(t, tunnel)
 			echoWorks(t, conn)
-			filter.on.Store(true)
+			filter.start()
 			start := time.Now()
 			conn.SetDeadline(start.Add(60 * time.Second))
 			conn.Write([]byte("x"))

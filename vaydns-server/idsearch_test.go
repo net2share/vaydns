@@ -52,8 +52,10 @@ func newFilteredServer(t *testing.T, privkey []byte, size int, filter *segmentFi
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { dnsConn.Close() })
-	go run(privkey, dns.Name{[]byte("t"), []byte("example"), []byte("com")}, upstream.Addr().String(), filteredConn{dnsConn, filter}, nil, nil,
-		defaultIdleTimeout, defaultKeepAlive, 100, 100, turbotunnel.QueueOverflowDrop, turbotunnel.WireConfig{ClientIDSize: size})
+	goRun(t, dnsConn, func() {
+		run(privkey, dns.Name{[]byte("t"), []byte("example"), []byte("com")}, upstream.Addr().String(), filteredConn{dnsConn, filter}, nil, nil,
+			defaultIdleTimeout, defaultKeepAlive, 100, 100, turbotunnel.QueueOverflowDrop, turbotunnel.WireConfig{ClientIDSize: size})
+	})
 	return dnsConn.LocalAddr().String()
 }
 
@@ -74,8 +76,7 @@ func newSwitch(t *testing.T, choose func(payload []byte) (delay time.Duration, s
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { conn.Close() })
-	go func() {
+	goRun(t, conn, func() {
 		for {
 			buf := make([]byte, 4096)
 			n, addr, err := conn.ReadFrom(buf)
@@ -111,7 +112,7 @@ func newSwitch(t *testing.T, choose func(payload []byte) (delay time.Duration, s
 				}
 			}()
 		}
-	}()
+	})
 	return conn.LocalAddr().String()
 }
 
