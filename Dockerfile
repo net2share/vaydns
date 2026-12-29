@@ -13,7 +13,7 @@ RUN CGO_ENABLED=0 go build -trimpath -ldflags="-s -w -X main.version=${VERSION}"
 # "e", they also start where the capability is dropped.
 RUN apk add --no-cache libcap-setcap && setcap cap_net_bind_service=p /vaydns-server && setcap cap_net_bind_service=p /vaydns-client
 
-FROM alpine
+FROM alpine:3.25
 RUN apk add --no-cache curl
 COPY --from=build /vaydns-server /usr/local/bin/
 COPY --from=build /vaydns-client /usr/local/bin/
