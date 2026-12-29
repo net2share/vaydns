@@ -78,6 +78,7 @@ import (
 
 	"github.com/jellydator/ttlcache/v3"
 	"github.com/net2share/vaydns/dns"
+	"github.com/net2share/vaydns/internal/buildinfo"
 	"github.com/net2share/vaydns/internal/cut"
 	"github.com/net2share/vaydns/internal/datagram"
 	"github.com/net2share/vaydns/internal/process"
@@ -1790,7 +1791,7 @@ func run(privkey []byte, domain dns.Name, upstream string, dnsConn net.PacketCon
 	})
 }
 
-var version = "dev"
+var version string // set by the linker in the programs of a release
 
 func main() {
 	var showVersion bool
@@ -1857,7 +1858,7 @@ Example:
 	flag.Parse()
 
 	if showVersion {
-		fmt.Println(version)
+		fmt.Println(buildinfo.Version(version))
 		os.Exit(0)
 	}
 
