@@ -1,5 +1,129 @@
 # Changelog
 
+## [0.3.0](https://github.com/net2share/vaydns/compare/v0.2.9...v0.3.0) (2026-12-29)
+
+
+### ⚠ BREAKING CHANGES
+
+* **client:** A program that uses the library with DoT or DoH and sets no TLS fingerprint now looks like a browser, as `vaydns-client` always has, and not like a Go program. DoH then no longer uses `http.DefaultTransport`, so neither the proxy from `HTTPS_PROXY` nor a `DialContext` or CAs that you set there. `Resolver.Fingerprints = "none"` or an own `RoundTripper` brings them back; `"none"` also brings back Go's own TLS.
+* Client IDs have 4 bytes by default now, instead of 2, so that two users of a server hardly ever get the same one. Old and new versions still work together without a setting. On a server with many users, set `-clientid-size 4` when all clients are updated. Programs that use the library should leave `ClientIDSize` and `MaxQnameLen` at 0.
+* The container no longer runs as root. Give existing key files to the new user once (`docker run --rm --user 0 -v vaydns-keys:/keys ghcr.io/net2share/vaydns chown -R 65532:65532 /keys`), or run it with `--user 0`. Write new keys to `/keys` or another directory that the user can write to. Images built `FROM` this one need `USER 0` before `apk add`. `--security-opt no-new-privileges` can block port 53, see the README.
+* **server:** do not overwrite key files ([#124](https://github.com/net2share/vaydns/issues/124))
+* **deps:** update the Go libraries, building needs Go 1.27 or later ([#118](https://github.com/net2share/vaydns/issues/118))
+* Tunnels with `-record-type a` or `aaaa` need this version on both sides. Other record types are not affected.
+
+### Features
+
+* **client:** ask resolvers over TCP ([#154](https://github.com/net2share/vaydns/issues/154)) ([60c29ef](https://github.com/net2share/vaydns/commit/60c29efbfecb1ed98c0d6b0a935d35cfbfd969c8))
+* **client:** check the settings in the library and look like a browser by default ([#150](https://github.com/net2share/vaydns/issues/150)) ([bec20cd](https://github.com/net2share/vaydns/commit/bec20cd2f607cfd4a30135ea8b0de46494d2484d))
+* **client:** Connect, Dial and Serve ([#165](https://github.com/net2share/vaydns/issues/165)) ([53e4ed7](https://github.com/net2share/vaydns/commit/53e4ed7473d68de13916983f50f2e16d9e3d619a))
+* **client:** find out which client ID size the server uses ([#168](https://github.com/net2share/vaydns/issues/168)) ([8c633ad](https://github.com/net2share/vaydns/commit/8c633ad3295d3469bcf3b468c27d33e55374f650))
+* **client:** let programs open or protect the connections to the resolver ([#151](https://github.com/net2share/vaydns/issues/151)) ([34504ed](https://github.com/net2share/vaydns/commit/34504ed4c6c0664ec749d83e04457d968ca2e432))
+* **client:** Reset for a changed network ([#177](https://github.com/net2share/vaydns/issues/177)) ([9104b58](https://github.com/net2share/vaydns/commit/9104b58b209c6ba24890f50d7b469cc34a1513b7))
+* **client:** send several queries from one UDP socket ([#135](https://github.com/net2share/vaydns/issues/135)) ([fc40ec1](https://github.com/net2share/vaydns/commit/fc40ec1396faa5bc0eeb8b677db9567b5cb0b27f))
+* **client:** try another TLS fingerprint after a failed handshake ([#121](https://github.com/net2share/vaydns/issues/121)) ([d9ffc5d](https://github.com/net2share/vaydns/commit/d9ffc5d17f7cce8fb4d3bf7e18fcffa7633b8049))
+* **client:** use the TLS fingerprints of newer browsers ([#125](https://github.com/net2share/vaydns/issues/125)) ([564e609](https://github.com/net2share/vaydns/commit/564e609e8f03752c5c0cc0538fff21b8fdccc1ae))
+* release files for MIPS routers and Windows on ARM ([#156](https://github.com/net2share/vaydns/issues/156)) ([b5baeee](https://github.com/net2share/vaydns/commit/b5baeeef1491572f6951640fbd28b7ffd75d6c75))
+* **server:** accept client IDs of 2 and 4 bytes ([#159](https://github.com/net2share/vaydns/issues/159)) ([8154ea4](https://github.com/net2share/vaydns/commit/8154ea4003638691ebde887d807152e32eb17574))
+* **server:** answer DNS over TCP ([#132](https://github.com/net2share/vaydns/issues/132)) ([e1d5fe4](https://github.com/net2share/vaydns/commit/e1d5fe417f122c47cefad7b78cd13ffd5785acd7))
+* use 4-byte client IDs by default ([#144](https://github.com/net2share/vaydns/issues/144)) ([f815495](https://github.com/net2share/vaydns/commit/f8154955c5eb5b607e1e18b8ff637a6d3ceb6ee9))
+
+
+### Bug Fixes
+
+* **build:** build with Go 1.27, macOS binaries need macOS 13 or later ([#93](https://github.com/net2share/vaydns/issues/93)) ([c57e847](https://github.com/net2share/vaydns/commit/c57e847eeb27a3c1666410003f7a108c978c88c9))
+* check the length of KCP segments ([#146](https://github.com/net2share/vaydns/issues/146)) ([ed34409](https://github.com/net2share/vaydns/commit/ed344090483a8b6d81f66150681b84bc8bf0065a))
+* **client:** accept answers from another address with -udp-shared-socket ([#88](https://github.com/net2share/vaydns/issues/88)) ([da564a7](https://github.com/net2share/vaydns/commit/da564a78e05bca498a2d238c207c1c1cc249273b))
+* **client:** begin a new session when a packet never gets through ([#200](https://github.com/net2share/vaydns/issues/200)) ([1781f23](https://github.com/net2share/vaydns/commit/1781f235ca177be47cd53b5d83444e6827a7ccce))
+* **client:** close old connections and keep to pauses when connecting again ([#149](https://github.com/net2share/vaydns/issues/149)) ([c83e98e](https://github.com/net2share/vaydns/commit/c83e98e7ad4e3349fbe991924b2eab458cabc000))
+* **client:** connect to Knot Resolver over DoT ([#163](https://github.com/net2share/vaydns/issues/163)) ([0142d1a](https://github.com/net2share/vaydns/commit/0142d1afbaf2233a386b83b9da995ec81a1ca768))
+* **client:** cope with a clock that stands still, as on Windows ([#164](https://github.com/net2share/vaydns/issues/164)) ([99ec926](https://github.com/net2share/vaydns/commit/99ec926ce0e810e2345aac98575dc1250525cfb4))
+* **client:** do not follow a DoH redirect from https to http ([#129](https://github.com/net2share/vaydns/issues/129)) ([33723c4](https://github.com/net2share/vaydns/commit/33723c4124ae0122675acc556f084891ae86d97c))
+* **client:** do not lose an answer that comes at once ([#173](https://github.com/net2share/vaydns/issues/173)) ([2397aaf](https://github.com/net2share/vaydns/commit/2397aaf157d2a286c51bd5e166d63909903a02d8))
+* **client:** do not rest when a connection has just begun ([#187](https://github.com/net2share/vaydns/issues/187)) ([5df0d01](https://github.com/net2share/vaydns/commit/5df0d01b28a553185948df6e68b1bf4594222b9c))
+* **client:** don't block forever with -rps below 1 ([#90](https://github.com/net2share/vaydns/issues/90)) ([6aa6b77](https://github.com/net2share/vaydns/commit/6aa6b774a7cd0a905d862d343d4bdda5e4be8c3f))
+* **client:** give streams addresses and standard errors ([#147](https://github.com/net2share/vaydns/issues/147)) ([24c46bc](https://github.com/net2share/vaydns/commit/24c46bcdcea8a7432781d6b1bf7d931db806b2ab))
+* **client:** go on when connecting over TCP or DoT hangs, or a full connection stops ([#206](https://github.com/net2share/vaydns/issues/206)) ([92e1a50](https://github.com/net2share/vaydns/commit/92e1a50280d5c67721681dcb6bcede0d9ebe1463))
+* **client:** keep connections working while others are paused ([#103](https://github.com/net2share/vaydns/issues/103)) ([69cebc2](https://github.com/net2share/vaydns/commit/69cebc23addabccc5bad4cc71db7b06d5045f73d))
+* **client:** keep DoH fast with forged answers and after Reset ([#216](https://github.com/net2share/vaydns/issues/216)) ([c183232](https://github.com/net2share/vaydns/commit/c18323294fd2581510c318ecdd7233ad985cc553))
+* **client:** keep open connections in short outages ([#196](https://github.com/net2share/vaydns/issues/196)) ([268be27](https://github.com/net2share/vaydns/commit/268be27cd67ffb101490544ef0305343ccbd5625))
+* **client:** keep running with too many open files ([#97](https://github.com/net2share/vaydns/issues/97)) ([48fc88a](https://github.com/net2share/vaydns/commit/48fc88ab1dc09aa7a8e7e7856b134ed1c42cd4c1))
+* **client:** keep slow sessions and leave dead ones sooner ([#141](https://github.com/net2share/vaydns/issues/141)) ([ec55d64](https://github.com/net2share/vaydns/commit/ec55d64accbb611d17ace1b56d57b65b54188fac))
+* **client:** keep the TLS fingerprint when there is a system proxy ([#120](https://github.com/net2share/vaydns/issues/120)) ([16ac096](https://github.com/net2share/vaydns/commit/16ac096e2a81241917cac692426cc3b894e8cce1))
+* **client:** keep waiting for the real answer after a forged one ([#127](https://github.com/net2share/vaydns/issues/127)) ([22517d8](https://github.com/net2share/vaydns/commit/22517d8c432ea5ea486022a14adf61965fd12685))
+* **client:** let Close stop ListenAndServe ([#137](https://github.com/net2share/vaydns/issues/137)) ([5782d66](https://github.com/net2share/vaydns/commit/5782d66b79b6fe55945cd40043f553da39e8b352))
+* **client:** let several goroutines write to one stream ([#170](https://github.com/net2share/vaydns/issues/170)) ([0718732](https://github.com/net2share/vaydns/commit/0718732f34756ecb06b26ab40d8a3fdc83e5cf6c))
+* **client:** limit the time for the TLS handshake with DoT and DoH resolvers ([#91](https://github.com/net2share/vaydns/issues/91)) ([3696de0](https://github.com/net2share/vaydns/commit/3696de0e2ceb9fbb27b420cbc76255bac343e45f))
+* **client:** log a session as ready only after the handshake ([#131](https://github.com/net2share/vaydns/issues/131)) ([9350939](https://github.com/net2share/vaydns/commit/935093907eba0cdc7aa80a4d40328e3317bda98f))
+* **client:** make DoH faster ([#116](https://github.com/net2share/vaydns/issues/116)) ([f73ff21](https://github.com/net2share/vaydns/commit/f73ff21b0bd6fb0343af209831929e00611799c4))
+* **client:** make the `random` TLS fingerprint work with more handshakes ([#105](https://github.com/net2share/vaydns/issues/105)) ([e4f615c](https://github.com/net2share/vaydns/commit/e4f615c7f5a5c4972ab055d243b5ab3658a2276c))
+* **client:** notice a waiting program after another one has given up ([#160](https://github.com/net2share/vaydns/issues/160)) ([c135a50](https://github.com/net2share/vaydns/commit/c135a502d23fcf1d065de74c8757258a63651c80))
+* **client:** notice closed DoT connections and keep reconnecting ([#92](https://github.com/net2share/vaydns/issues/92)) ([dd73a18](https://github.com/net2share/vaydns/commit/dd73a18115f8de1f08460ea3ca6be17ea25a5408))
+* **client:** read answers of more than 4096 bytes ([#212](https://github.com/net2share/vaydns/issues/212)) ([ad81df2](https://github.com/net2share/vaydns/commit/ad81df2995817f22de02366c891d82348901dd72))
+* **client:** reconnect sooner when a program is waiting ([#142](https://github.com/net2share/vaydns/issues/142)) ([a1d5a2f](https://github.com/net2share/vaydns/commit/a1d5a2ff7ee2be1fa7d86b4c136ed10af8958228))
+* **client:** recover after a network loss ([#123](https://github.com/net2share/vaydns/issues/123)) ([3462e2f](https://github.com/net2share/vaydns/commit/3462e2ff64eee5abd4a1b7b02d733c3a5e803a2a))
+* **client:** replace dead DoH connections sooner ([#175](https://github.com/net2share/vaydns/issues/175)) ([41b14d1](https://github.com/net2share/vaydns/commit/41b14d104d02440a4b91f9305eca9baedb1c26b6))
+* **client:** report settings that can never work at start ([#94](https://github.com/net2share/vaydns/issues/94)) ([c8729b7](https://github.com/net2share/vaydns/commit/c8729b7b0baf49ca36b50a37e82e4d3eaabd2c44))
+* **client:** return errors from setup steps called out of order ([#96](https://github.com/net2share/vaydns/issues/96)) ([3acda44](https://github.com/net2share/vaydns/commit/3acda4426e6a96dffd492e265422165fa1e9aac9))
+* **client:** say what to do with resolvers that take only short names ([#181](https://github.com/net2share/vaydns/issues/181)) ([00b888d](https://github.com/net2share/vaydns/commit/00b888d83fd8486b998fb3a0d43777299b4e96b9))
+* **client:** use DNS answers that arrive late ([#110](https://github.com/net2share/vaydns/issues/110)) ([00782e2](https://github.com/net2share/vaydns/commit/00782e2731d3f259aa22305b6c3381207e0d3056))
+* **client:** wait longer when a DoH resolver keeps refusing requests ([#152](https://github.com/net2share/vaydns/issues/152)) ([b1fa736](https://github.com/net2share/vaydns/commit/b1fa736da735db55b5d1c905a22749d76287d340))
+* connect again soon when the server has lost the session ([#157](https://github.com/net2share/vaydns/issues/157)) ([fdaaa61](https://github.com/net2share/vaydns/commit/fdaaa61906e42804d5a03d23234cc103fff45843))
+* **deps:** update brotli to 1.3.0 ([#100](https://github.com/net2share/vaydns/issues/100)) ([8e48916](https://github.com/net2share/vaydns/commit/8e489167479392f4ed782a2d783741ac6cfe3377))
+* go on when the handling of a packet fails ([#176](https://github.com/net2share/vaydns/issues/176)) ([98b9158](https://github.com/net2share/vaydns/commit/98b9158690ada65eaee45075e4c4db342e3542bc))
+* handle key files more carefully ([#104](https://github.com/net2share/vaydns/issues/104)) ([7007567](https://github.com/net2share/vaydns/commit/7007567f49b50df2efdb511aea7b2ac9ef0e3f3f))
+* handle long UDP datagrams on Windows ([#113](https://github.com/net2share/vaydns/issues/113)) ([03ea19b](https://github.com/net2share/vaydns/commit/03ea19bd69ccff9110f120f9047a58cdc0b3b43f))
+* keep small requests fast beside downloads ([#117](https://github.com/net2share/vaydns/issues/117)) ([54fff38](https://github.com/net2share/vaydns/commit/54fff381aedfd898d0b53cc24cf951f8d877efff))
+* log each connection only at debug level ([#119](https://github.com/net2share/vaydns/issues/119)) ([bc0a044](https://github.com/net2share/vaydns/commit/bc0a044054ffc9fe0590c84556a9c4ecbeb02964))
+* log repeated warnings less often ([#140](https://github.com/net2share/vaydns/issues/140)) ([0b92f7a](https://github.com/net2share/vaydns/commit/0b92f7aecad326d0d2b143e5022721d47459fcf5))
+* **noise:** release the reader goroutine on close ([#111](https://github.com/net2share/vaydns/issues/111)) ([cd40f08](https://github.com/net2share/vaydns/commit/cd40f088827e2e17312aa12712ea0aabc6d240cc))
+* number A and AAAA records so that they work through resolvers ([#115](https://github.com/net2share/vaydns/issues/115)) ([baa1af6](https://github.com/net2share/vaydns/commit/baa1af6b5e2dee66a3d361bf7c2eeea0da2227bd))
+* run the container as a normal user, and exit with 0 when stopped ([#126](https://github.com/net2share/vaydns/issues/126)) ([084749a](https://github.com/net2share/vaydns/commit/084749a7f797a67b69ac5c455dd0edc460598c27))
+* say what helps when settings do not fit together ([#204](https://github.com/net2share/vaydns/issues/204)) ([88b4835](https://github.com/net2share/vaydns/commit/88b4835683eae7741ff74e2d7eb15727120d1c22))
+* **server:** answer queries with an unknown EDNS version correctly ([#172](https://github.com/net2share/vaydns/issues/172)) ([7980140](https://github.com/net2share/vaydns/commit/79801400b59302f934750baaa126d69eb0c1adfc))
+* **server:** close sessions and upstream connections that are left behind ([#114](https://github.com/net2share/vaydns/issues/114)) ([73f20a6](https://github.com/net2share/vaydns/commit/73f20a6a0b37b8ead25f2c4610cc12dc329677cb))
+* **server:** do not answer queries that come too late ([#192](https://github.com/net2share/vaydns/issues/192)) ([da593af](https://github.com/net2share/vaydns/commit/da593afd4c11242691f46da1f658c57857a162db))
+* **server:** do not cut an upload when the client closes first ([#199](https://github.com/net2share/vaydns/issues/199)) ([cb86773](https://github.com/net2share/vaydns/commit/cb8677324a076f9888299b08f57a956443871b4a))
+* **server:** do not open sessions for leftover packets ([#139](https://github.com/net2share/vaydns/issues/139)) ([457620e](https://github.com/net2share/vaydns/commit/457620e115fb3a33943be169c6e3730afd5637c9))
+* **server:** do not overwrite key files ([#124](https://github.com/net2share/vaydns/issues/124)) ([5ac9dec](https://github.com/net2share/vaydns/commit/5ac9dec47957e03a01ffe0944f3447c40c53f98e))
+* **server:** give repeated queries the same answer ([#109](https://github.com/net2share/vaydns/issues/109)) ([47af472](https://github.com/net2share/vaydns/commit/47af4724017953cc48e1f69a4a74fa4a1e794fca))
+* **server:** keep connections working while uploads are stalled ([#148](https://github.com/net2share/vaydns/issues/148)) ([0f1225c](https://github.com/net2share/vaydns/commit/0f1225cbf293fb0b881cef0d5aad1cf0045c3815))
+* **server:** keep sessions whose data arrives slowly ([#108](https://github.com/net2share/vaydns/issues/108)) ([3060b3b](https://github.com/net2share/vaydns/commit/3060b3b78e0b0301f06ef085ef8c7e1ed1131517))
+* **server:** let name-based record types work with small responses ([#106](https://github.com/net2share/vaydns/issues/106)) ([31a9bd6](https://github.com/net2share/vaydns/commit/31a9bd678563f3b7b6b4299e7e6ab71d6ee7d6cf))
+* **server:** limit the number of -fallback users at the same time ([#122](https://github.com/net2share/vaydns/issues/122)) ([d9dfc05](https://github.com/net2share/vaydns/commit/d9dfc054abea7f2690d2112b8c80bf1e0524f319))
+* **server:** limit the parsing work per packet ([#112](https://github.com/net2share/vaydns/issues/112)) ([0d0ae30](https://github.com/net2share/vaydns/commit/0d0ae30151dfd6950650c2bb808825713e711f71))
+* **server:** limit the total size of waiting TCP responses ([#214](https://github.com/net2share/vaydns/issues/214)) ([3bb0013](https://github.com/net2share/vaydns/commit/3bb0013775dbf4b4735713d7104b8b2b6ac5ba59))
+* **server:** pause after temporary read errors ([#99](https://github.com/net2share/vaydns/issues/99)) ([24546c5](https://github.com/net2share/vaydns/commit/24546c5376614b4f0b0191af2d73fb60448451a0))
+* **server:** refuse a -fallback address that is the server itself ([#130](https://github.com/net2share/vaydns/issues/130)) ([a8807ba](https://github.com/net2share/vaydns/commit/a8807ba737994dedc2603343797e65bd33ecaa2d))
+* **server:** report settings that cannot work ([#107](https://github.com/net2share/vaydns/issues/107)) ([5aa2af0](https://github.com/net2share/vaydns/commit/5aa2af09e8f5cae21c1f83e6ca59cfeeadb47505))
+* **server:** say what to do when the TCP port is in use ([#213](https://github.com/net2share/vaydns/issues/213)) ([3eb8dc3](https://github.com/net2share/vaydns/commit/3eb8dc3fd7649694ce9405ac221046e504b8533e))
+* **server:** warn if the domain is too long for clients ([#188](https://github.com/net2share/vaydns/issues/188)) ([8a42b99](https://github.com/net2share/vaydns/commit/8a42b99ab21250c54a8d20a76d3e48155122285f))
+* **server:** work with BIND if it minimises names strictly ([#136](https://github.com/net2share/vaydns/issues/136)) ([42cc2f6](https://github.com/net2share/vaydns/commit/42cc2f63bd115d2fa2e812b4a9caf35c7ff5fb7d))
+* **server:** work with strict BIND from the start ([#190](https://github.com/net2share/vaydns/issues/190)) ([35e8bd0](https://github.com/net2share/vaydns/commit/35e8bd070b20ba8078a58daa0c7e00589f488517))
+* **server:** write repeated answers differently, so that filters cannot block them for good ([#203](https://github.com/net2share/vaydns/issues/203)) ([806d4bd](https://github.com/net2share/vaydns/commit/806d4bde9b7861d602c3190265d00d8ad3f638dd))
+* show cut transfers as errors ([#167](https://github.com/net2share/vaydns/issues/167)) ([3725574](https://github.com/net2share/vaydns/commit/3725574a9503b6c35c6527c2f78e012cfc3d8667))
+* show the version of programs from go install ([#208](https://github.com/net2share/vaydns/issues/208)) ([abad6e8](https://github.com/net2share/vaydns/commit/abad6e839d8ecef02d03c7cd2eb0e718cd0d9996))
+* use the official kcp-go instead of a fork ([#133](https://github.com/net2share/vaydns/issues/133)) ([9ce1a80](https://github.com/net2share/vaydns/commit/9ce1a80c0b9a1ce314397643175011bfda915dbb))
+* write repeated queries differently, so that filters cannot block them for good ([#201](https://github.com/net2share/vaydns/issues/201)) ([eadc70a](https://github.com/net2share/vaydns/commit/eadc70ab8fbaee677c0581ba7dd8cdfcb46fbff9))
+
+
+### Performance Improvements
+
+* **client:** do not wait longer than necessary for waiting programs ([#166](https://github.com/net2share/vaydns/issues/166)) ([5af1e47](https://github.com/net2share/vaydns/commit/5af1e4797db84de4d43c8dc183e15f64fcc686cc))
+* **client:** keep more connections to resolvers that end them by chance ([#207](https://github.com/net2share/vaydns/issues/207)) ([cba50fe](https://github.com/net2share/vaydns/commit/cba50fe075f3cdced44ef12f2ddf5a7ed7198735))
+* **client:** keep small requests fast during uploads ([#95](https://github.com/net2share/vaydns/issues/95)) ([8969ed0](https://github.com/net2share/vaydns/commit/8969ed0e2e09bf99d218b2f80586e11025bd8bcc))
+* **client:** let idle tunnels rest ([#155](https://github.com/net2share/vaydns/issues/155)) ([206a953](https://github.com/net2share/vaydns/commit/206a953263f8fa65d58b7a5a6387658b2dad603d))
+* **client:** use more connections to TCP and DoT resolvers that limit each one ([#193](https://github.com/net2share/vaydns/issues/193)) ([77d6c51](https://github.com/net2share/vaydns/commit/77d6c51f459d54892ad12657f57dae106c6863ca))
+* **dns:** build and parse messages faster ([#98](https://github.com/net2share/vaydns/issues/98)) ([e918770](https://github.com/net2share/vaydns/commit/e9187702b6320915f459bbb60b66f926342f4b04))
+* need fewer queries for keepalives ([#209](https://github.com/net2share/vaydns/issues/209)) ([41d5047](https://github.com/net2share/vaydns/commit/41d5047869d13a1338cd7976f984fe0aa31a41bd))
+* **server:** keep queries of different clients apart ([#134](https://github.com/net2share/vaydns/issues/134)) ([a6d9ab8](https://github.com/net2share/vaydns/commit/a6d9ab85002780a3c8f8f7104d5f4a121f5d4e35))
+* **server:** use the whole response with `-mtu 512` or less ([#162](https://github.com/net2share/vaydns/issues/162)) ([93781ce](https://github.com/net2share/vaydns/commit/93781ce03e0127953fdb155b6c28a6a947f046d1))
+
+
+### Build System
+
+* **deps:** update the Go libraries, building needs Go 1.27 or later ([#118](https://github.com/net2share/vaydns/issues/118)) ([12bb345](https://github.com/net2share/vaydns/commit/12bb34592452eaf00649fb88f088bb7b289cbb35))
+
 ## [0.2.9](https://github.com/net2share/vaydns/compare/v0.2.8...v0.2.9) (2026-12-25)
 
 
