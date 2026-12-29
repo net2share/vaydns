@@ -1,6 +1,7 @@
 package client
 
 import (
+	"bytes"
 	"context"
 	"crypto/tls"
 	"errors"
@@ -390,6 +391,49 @@ func TestSettingsQueueOverflowMode(t *testing.T) {
 	} {
 		if mode := (&Tunnel{QueueOverflowMode: text}).effectiveQueueOverflowMode(); mode != expected {
 			t.Errorf("%q: got %q", text, mode)
+		}
+	}
+}
+
+// If the names have too little room, the error names all settings that are enough alone, or if there
+// are none, those that help together.
+func TestTooLittleRoom(t *testing.T) {
+	const (
+		domain  = "using a shorter domain"
+		length  = "increasing MaxQnameLen (currently %d)"
+		labels  = "increasing MaxNumLabels (currently %d)"
+		size    = "decreasing ClientIDSize (currently %d)"
+		message = "MTU %d is too small (minimum 25); try "
+	)
+	for _, test := range []struct {
+		characters int // of the domain
+		server     TunnelServer
+		expected   string
+	}{
+		{55, TunnelServer{}, fmt.Sprintf(message+domain+" or "+length, 24, 101)},
+		{55, TunnelServer{ClientIDSize: 2}, fmt.Sprintf(message+domain+" or "+length, 24, 101)},
+		{55, TunnelServer{ClientIDSize: 4}, fmt.Sprintf(message+domain+" or "+length, 22, 101)}, // with 2, it is 24
+		{53, TunnelServer{ClientIDSize: 4}, fmt.Sprintf(message+domain+" or "+length+" or "+size, 23, 101, 4)},
+		{215, TunnelServer{MaxQnameLen: 253}, fmt.Sprintf(message+domain, 19)}, // also with the largest value
+		{206, TunnelServer{}, fmt.Sprintf(message+domain+" or "+length, -3, 101)},
+		{55, TunnelServer{MaxNumLabels: 1}, fmt.Sprintf(message+domain+" or "+length, 24, 101)}, // one label is enough for that
+		{15, TunnelServer{MaxQnameLen: 61}, fmt.Sprintf(message+domain+" or "+length, 24, 61)},
+		{230, TunnelServer{MaxQnameLen: 253}, fmt.Sprintf(message+domain, 10)},
+		{230, TunnelServer{MaxQnameLen: 300}, fmt.Sprintf(message+domain, 10)}, // like 253
+		{70, TunnelServer{DnsttCompat: true, MaxQnameLen: 101, ClientIDSize: 4}, fmt.Sprintf(message+domain+" or "+length, 5, 101)},
+		{13, TunnelServer{ClientIDSize: 20, MaxNumLabels: 1}, fmt.Sprintf(message+labels+" or "+size, 18, 1, 20)},
+		{13, TunnelServer{ClientIDSize: 40}, fmt.Sprintf(message+length+" or "+size, 12, 101, 40)}, // no domain is short enough
+	} {
+		var name dns.Name
+		for left := test.characters; left > 0; left -= 1 + len(name[len(name)-1]) {
+			name = append(name, bytes.Repeat([]byte("a"), min(left, 50)))
+		}
+		if n := len(name.String()); n != test.characters {
+			t.Fatalf("%d characters instead of %d", n, test.characters)
+		}
+		test.server.Addr = name
+		if _, err := (&Tunnel{TunnelServer: test.server}).mtu(name, 0); err == nil || err.Error() != test.expected {
+			t.Errorf("%d characters, %+v:\n%v, expected\n%s", test.characters, test.server, err, test.expected)
 		}
 	}
 }

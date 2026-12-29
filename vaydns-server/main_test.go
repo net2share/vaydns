@@ -69,12 +69,16 @@ func TestStart(t *testing.T) {
 		{"-mtu 450 -record-type aaaa", started, true},
 		{"-mtu 376", "-mtu must be at least 377 with -record-type txt", false},
 		{"-mtu 377", started, true},
-		{"-mtu 100 -record-type cname", started, true}, // only the domain matters
+		{"-mtu 100 -record-type cname", "with -record-type cname, responses have about 400 bytes", true},
+		{"-mtu 1232 -record-type srv", "a larger one does not help", true},
 		{"-record-type srv -domain aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.example.com", "the domain is too long for -record-type srv: it can have at most 118 characters", false},
 		{"-record-type cname -domain " + strings.Repeat("abcdefg.", 14) + "abcdef", started, true}, // 118 characters
 		{"-record-type cname -domain " + strings.Repeat("abcdefg.", 14) + "abcdefg", "too long", false},
 		{"-mtu 382 -record-type caa", "-mtu must be at least 383 with -record-type caa", false},
 		{"-mtu -1000000000 -record-type null", "-mtu must be at least 376 with -record-type null", false},
+		{"-queue-size 31", "-queue-size (31) must be at least 32", false},
+		{"-queue-size 32", started, true},
+		{"-help", "at least 32", false},
 		{"-dnstt-compat", "effective MTU 932", true},
 		// The defaults with -dnstt-compat are 10s and 2m.
 		{"-dnstt-compat -keepalive 10s", started, true},
