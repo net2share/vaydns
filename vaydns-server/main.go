@@ -1874,7 +1874,7 @@ Example:
 	// idle-timeout. Should match the client's -keepalive value.
 	flag.StringVar(&keepAliveStr, "keepalive", defaultKeepAlive.String(), "keepalive ping interval (e.g. 2s, 500ms); must be less than idle-timeout")
 	flag.BoolVar(&compatDnstt, "dnstt-compat", false, "deprecated, goes away in v0.5: use original dnstt wire format (8-byte ClientID, padding prefixes)")
-	flag.IntVar(&clientIDSize, "clientid-size", 0, "accept only clients with this client ID size in bytes (default 4 and 2, the defaults of clients since v0.3.0 and before). With many clients, 4 is better, because those with 2 bytes can get the same ID and interrupt each other; then clients before v0.3.0 can only connect if they set 4 too. Ignored when -dnstt-compat is set")
+	flag.IntVar(&clientIDSize, "clientid-size", 0, "deprecated, but works as before in v0.4; v0.5 ignores it: accept only clients with this client ID size in bytes (default 4 and 2, the defaults of clients since v0.3.0 and before). With many clients, 4 is better, because those with 2 bytes can get the same ID and interrupt each other; then clients before v0.3.0 can only connect if they set 4 too. Ignored when -dnstt-compat is set")
 	flag.StringVar(&recordTypeStr, "record-type", "txt", "DNS record type for downstream data (txt, null, cname, a, aaaa, mx, ns, srv, caa)")
 	flag.IntVar(&queueSize, "queue-size", turbotunnel.QueueSize, "packet queue size for DNS tunnel transport, at least 32")
 	flag.IntVar(&kcpWindowSize, "kcp-window-size", 0, "KCP send/receive window size in packets (0 = queue-size/2)")
@@ -2123,6 +2123,9 @@ Example:
 			if clientIDSize <= 0 && explicitFlags["clientid-size"] {
 				fmt.Fprintf(os.Stderr, "-clientid-size must be positive\n")
 				os.Exit(1)
+			}
+			if explicitFlags["clientid-size"] {
+				log.Infof("-clientid-size is deprecated, but works as before in v0.4, so keep it if you need it; v0.5 will ignore it")
 			}
 			wireConfig = turbotunnel.WireConfig{ClientIDSize: clientIDSize}
 		}

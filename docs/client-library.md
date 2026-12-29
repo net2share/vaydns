@@ -370,7 +370,7 @@ r.UDPAcceptErrors = true              // accept the first response, also an erro
 
 // Tunnel server options
 ts.DnsttCompat = true   // deprecated: original dnstt wire format; the record type is then always txt
-ts.ClientIDSize = 3     // must be the same as on the server; leave it 0 (the default) unless the server uses another size than 4, or 2 as before v0.3.0: the client finds out which of these two it is
+ts.ClientIDSize = 3     // deprecated, but works as before in v0.4: must be the same as on the server; leave it 0 (the default) unless the server uses another size than 4, or 2 as before v0.3.0: the client finds out which of these two it is
 ts.MaxQnameLen = 80     // QNAME length constraint, for resolvers that need shorter names than the default
 ts.MaxNumLabels = 2     // label count constraint
 ts.RPS = 200            // rate limit queries/second
@@ -395,7 +395,7 @@ t.KCPWindowSize = 256                               // KCP window, at most Packe
 t.QueueOverflowMode = turbotunnel.QueueOverflowDrop // "drop" or "block"
 ```
 
-The defaults are constants, such as `client.DefaultClientIDSize`, `client.DefaultMaxQnameLen` and `client.DefaultKeepAlive`. Do not copy the numbers: they can change with a new version.
+The defaults are constants, such as `client.DefaultUDPWorkers`, `client.DefaultMaxQnameLen` and `client.DefaultKeepAlive`. Do not copy the numbers: they can change with a new version.
 
 The record types `a` and `aaaa` need v0.3.0 or later on both sides. For the size of the client ID, see [the README](../README.md#client-ids).
 
@@ -783,9 +783,10 @@ Everything that a program for v0.2.9 uses still works, but these functions and f
 | `Handle(conn)` | `Serve(ctx, listener)`, or `Dial` and `io.Copy` |
 | `Outbound` | `Tunnel` |
 | `UTLSClientHelloID`, `SampleUTLSDistribution`, `UTLSLookup`, `UTLSClientHelloIDMap`, `UTLSDialContext`, `NewUTLSRoundTripper` | [`Resolver.Fingerprints`](#tls-fingerprint), `FingerprintNames` |
-| `NewDNSPacketConn`, `DNSPacketConn` | `Tunnel`, with [`Resolver.Open`](#vpn-apps-and-other-cores) for a transport of your own |
+| `NewDNSPacketConn`, `DNSPacketConn`, `turbotunnel.WireConfig` | `Tunnel`, with [`Resolver.Open`](#vpn-apps-and-other-cores) for a transport of your own |
 | `NewRateLimiter`, `RateLimiter` | `TunnelServer.RPS` |
-| `DnsttCompat`, `DnsttIdleTimeout`, `DnsttKeepAlive`, and `Compat` and `IsDnstt` of `turbotunnel.WireConfig` | nothing; for a dnstt server, use a dnstt client |
+| `DnsttCompat`, `DnsttIdleTimeout`, `DnsttKeepAlive` | nothing; for a dnstt server, use a dnstt client |
+| `ClientIDSize`, `DefaultClientIDSize` | v0.5 needs no setting for it; in v0.4, it works as before |
 
 `ListenAndServe` stays.
 

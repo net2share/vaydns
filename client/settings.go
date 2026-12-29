@@ -33,6 +33,8 @@ const (
 	// TunnelServer.ClientIDSize is not set. A server that does not understand it answers
 	// without data. Then the client uses 2 bytes, the default before v0.3.0. After two
 	// connections in a row with 2 bytes, the tunnel begins with them.
+	//
+	// Deprecated: It goes away in v0.5, with TunnelServer.ClientIDSize.
 	DefaultClientIDSize = turbotunnel.DefaultClientIDSize
 )
 

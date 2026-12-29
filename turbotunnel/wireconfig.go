@@ -2,23 +2,24 @@ package turbotunnel
 
 // DefaultClientIDSize is the number of bytes in a ClientID, unless set otherwise.
 // Before v0.3.0, it was 2. The server must accept the size that the client uses.
+//
+// Deprecated: It goes away in v0.5, which needs no setting for it.
 const DefaultClientIDSize = 4
 
 // WireConfig holds wire protocol parameters that differ between VayDNS and
 // dnstt compatibility mode.
+//
+// Deprecated: Use a client.Tunnel, which does not need it. It goes away in v0.5, which has
+// only one format.
 type WireConfig struct {
 	// ClientIDSize is the number of bytes used for the ClientID on the wire.
 	// dnstt compatibility mode sets this to 8.
 	ClientIDSize int
 	// Compat enables the original dnstt wire format with padding prefixes.
-	//
-	// Deprecated: It goes away in v0.5, with dnstt mode.
 	Compat bool
 }
 
 // IsDnstt reports whether dnstt wire compatibility is active.
-//
-// Deprecated: It goes away in v0.5, with dnstt mode.
 func (wc WireConfig) IsDnstt() bool {
 	return wc.Compat
 }
