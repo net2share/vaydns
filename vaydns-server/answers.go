@@ -34,6 +34,8 @@ type answer struct {
 	// Only the sendLoop of the client uses these.
 	ready   bool
 	payload []byte
+	before  int // how often the data was sent before, see clientPaths.sent
+	room    int // how much data the largest usual response to such a query has
 }
 
 // recentAnswers finds the answers to recent questions.
