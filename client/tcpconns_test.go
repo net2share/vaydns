@@ -1638,10 +1638,11 @@ func TestPoolMaximum(t *testing.T) {
 func TestPoolDialHangs(t *testing.T) {
 	t.Parallel()
 	server := &poolServer{delay: 20 * time.Millisecond, slots: 20}
-	var calls atomic.Int64
+	var calls, ended atomic.Int64
 	more := func(ctx context.Context, _, _ string) (net.Conn, error) {
 		calls.Add(1)
 		<-ctx.Done()
+		ended.Add(1)
 		return nil, ctx.Err()
 	}
 	c := newPoolTest(t, server.start(t), dialTCP, more, newTCPLimit(maxTCPConns, true))
@@ -1653,7 +1654,12 @@ func TestPoolDialHangs(t *testing.T) {
 		c.errorf("the answers took %v", d)
 	}
 	c.Close()
-	waitUntil(t, "the end of all goroutines", noDoTGoroutines)
+	// Not noDoTGoroutines: other tests run at the same time.
+	start = time.Now()
+	waitUntil(t, "the end of the new connections", func() bool { return ended.Load() == calls.Load() })
+	if d := time.Since(start); d > dialTimeout/2 {
+		c.errorf("they ended after %v", d)
+	}
 }
 
 // When there was no answer on any connection for some time, that says nothing about the

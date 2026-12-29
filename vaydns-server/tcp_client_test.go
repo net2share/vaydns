@@ -371,7 +371,8 @@ func TestTCPLostPlace(t *testing.T) {
 			resolver.resolverServer = &resolverServer{serverAddr: serverAddr}
 			resolver.start(t)
 			stream := connectTunnel(t, newTCPClient(t, resolver.addr, pubkey))
-			for i := range 2 {
+			// The resolver gets too many queries at the same time only now and then.
+			for i := 0; i < 2 || resolver.most > 0 && resolver.opened.Load() < 2 && i < 100; i++ {
 				resolver.inject.Store(resolver.most == 0)
 				if err := roundTrip(stream, 1500); err != nil {
 					t.Fatalf("round trip %d: %v", i, err)
