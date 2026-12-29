@@ -233,6 +233,7 @@ These still work, but are deprecated and go away in v0.5:
 | What | Instead |
 | --- | --- |
 | `-dnstt-compat` | If both sides are VayDNS, leave it out on both sides at the same time. With `-max-qname-len 253` on the client, queries stay as large as before. For dnstt clients, use the original `dnstt-server`, with the same key file. For a dnstt server, use the original `dnstt-client`. |
+| `-clientid-size` | In v0.4, it works as before, so keep it where you [need it](#client-ids). v0.5 works without it, and ignores the flag. |
 | old functions of the client library | [New ones](docs/client-library.md#from-the-old-functions-to-the-new-ones) |
 
 If your program speaks our message format itself: the description of the new one, with examples in bytes, comes with or before v0.5.
@@ -257,7 +258,7 @@ If your program speaks our message format itself: the description of the new one
 | `-keepalive D`       | Keepalive ping interval, the same as on the clients. Must be less than `-idle-timeout`. | `2s`      |
 | `-fallback ADDR`     | UDP endpoint to forward non-DNS packets to (e.g. `127.0.0.1:8888`), for at most 4096 senders at a time: when one more comes, the one that has been silent the longest is dropped | —          |
 | `-dnstt-compat`      | [Deprecated](#moving-to-v05). Use original dnstt wire format (8-byte ClientID, padding prefixes). Also changes some defaults, see [below](#what--dnstt-compat-changes). | `false`    |
-| `-clientid-size N`   | Accept only clients with this ClientID size in bytes. Normally, leave it out. With many users, set `4`, see [Client IDs](#client-ids). No effect with `-dnstt-compat`. | `4` and `2` |
+| `-clientid-size N`   | [Deprecated](#moving-to-v05), but works as before in v0.4. Accept only clients with this ClientID size in bytes. Normally, leave it out. With many users, set `4`, see [Client IDs](#client-ids). No effect with `-dnstt-compat`. | `4` and `2` |
 | `-record-type TYPE`  | DNS record type for downstream data: `txt`, `null`, `cname`, `a`, `aaaa`, `mx`, `ns`, `srv`, `caa`. Must match the client, see [Record types](#record-types). With `-dnstt-compat`, it is always `txt`. | `txt`      |
 | `-queue-size N`      | Packet queue size for transport and DNS layers, at least 32       | `512`      |
 | `-kcp-window-size N` | KCP send/receive window size in packets (0 = queue-size/2). Must be <= queue-size. | `0`        |
@@ -393,7 +394,7 @@ The client logs how much fits into a query as `effective MTU`. It must be at lea
 | ------------------ | ---------------------------------------------------------- | --------------- |
 | `-rps N`           | Rate limit outgoing DNS queries per second (0 = unlimited). After a pause, it can send the queries of one second at once. For resolvers that block clients above a limit. Below 5, even small requests can take many seconds or fail. | `0`             |
 | `-dnstt-compat`    | [Deprecated](#moving-to-v05). Use original dnstt wire format (8-byte ClientID, padding prefixes). Also changes some defaults, see [below](#what--dnstt-compat-changes). | `false`         |
-| `-clientid-size N` | ClientID size in bytes. Normally, leave it out: `0` means 4, or 2 if the server does not understand 4, as before v0.3.0 (see [Client IDs](#client-ids)). No effect with `-dnstt-compat`. | `0`             |
+| `-clientid-size N` | [Deprecated](#moving-to-v05), but works as before in v0.4. ClientID size in bytes. Normally, leave it out: `0` means 4, or 2 if the server does not understand 4, as before v0.3.0 (see [Client IDs](#client-ids)). No effect with `-dnstt-compat`. | `0`             |
 | `-record-type TYPE` | DNS record type for downstream data: `txt`, `null`, `cname`, `a`, `aaaa`, `mx`, `ns`, `srv`, `caa`. Must match the server, see [Record types](#record-types). | `txt`           |
 | `-utls SPEC`       | TLS fingerprint distribution (see below)                   | weighted random |
 | `-log-level LEVEL` | Log level: debug, info, warning, error                     | `info`          |
@@ -599,6 +600,8 @@ The bytes in a packet are those with the default `-mtu`; the server logs them as
 > **Compatibility:** The types `a` and `aaaa` need v0.3.0 or later on both sides, because resolvers change the order of the records and older versions could not restore it.
 
 ### Client IDs
+
+> **Deprecated:** `-clientid-size` works as before in v0.4. v0.5 works without it, see [Moving to v0.5](#moving-to-v05).
 
 Each client draws a random ClientID when it connects. It has 4 bytes since v0.3.0 and had 2 before. Normally, there is nothing to set: servers accept both sizes, and clients find out which one the server uses.
 

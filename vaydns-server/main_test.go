@@ -101,12 +101,15 @@ func TestStart(t *testing.T) {
 	}
 }
 
-// The log names a flag that goes away once, and only if it is used.
+// The log names a flag that goes away once, and only if it is used. -clientid-size is no reason
+// for a warning: it still has a use, and with -dnstt-compat, it has no effect.
 func TestDeprecatedFlags(t *testing.T) {
-	for args, expected := range map[string]int{"": 0, "-clientid-size 4": 0, "-dnstt-compat=false": 0, "-dnstt-compat": 1} {
+	const dnstt, idSize = `level=warning msg="-dnstt-compat is deprecated`, `level=info msg="-clientid-size is deprecated`
+	for args, expected := range map[string]string{"": "", "-dnstt-compat=false": "", "-dnstt-compat": dnstt,
+		"-clientid-size 4": idSize, "-clientid-size 2 -dnstt-compat": dnstt} {
 		output := runServerProgram(t, "effective MTU", args)
-		if n := strings.Count(output, "-dnstt-compat is deprecated"); n != expected || strings.Count(output, "deprecated") != n {
-			t.Errorf("%q: %d warnings, expected %d:\n%s", args, n, expected, output)
+		if n := strings.Count(output, "deprecated"); n != min(len(expected), 1) || !strings.Contains(output, expected) {
+			t.Errorf("%q: expected only %q, got:\n%s", args, expected, output)
 		}
 	}
 }
