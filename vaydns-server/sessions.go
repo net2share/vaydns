@@ -608,8 +608,8 @@ type sessionConn struct {
 	writeOnce sync.Once
 	writeErr  error
 
-	// Whether the client has sent a full packet. Its queries have no longer names
-	// than the one with that packet.
+	// Whether the client has sent a full packet. Its queries have hardly longer
+	// names than the one with that packet: a filler can add two letters.
 	fullPacket atomic.Bool
 	mtu        int // what Write has set, or 0
 }
