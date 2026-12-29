@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"iter"
 	"net"
 	"slices"
 	"sync"
@@ -70,7 +71,8 @@ type liveness struct {
 	wait  atomic.Int64 // when smux began to wait for data, or 0 if it does not; since start
 	used  atomic.Int64 // when a program sent or got data last; since start
 
-	setInterval func(ms int) // sets how often KCP runs
+	setInterval func(ms int)         // sets how often KCP runs
+	timeout     func() time.Duration // of KCP, after which it repeats a segment
 
 	reached atomic.Bool                   // whether any packet of the conversation has arrived
 	next    atomic.Pointer[chan struct{}] // see nextPacket
@@ -86,6 +88,8 @@ type liveness struct {
 	sentLock sync.Mutex
 	sent     []byte // the last data that KCP has sent, see again
 	sentAt   time.Time
+
+	stuck stuck
 
 	datagrams atomic.Bool // whether queries are sent over UDP, for skipLateTime
 
@@ -104,7 +108,7 @@ type liveness struct {
 func newLiveness() *liveness {
 	// A moment ago, because the clock of Windows can stand still for 16 ms, and now must
 	// not return 0, which has another meaning for wait and lost.
-	return &liveness{start: time.Now().Add(-1), setInterval: func(int) {}}
+	return &liveness{start: time.Now().Add(-1), setInterval: func(int) {}, timeout: func() time.Duration { return 0 }, stuck: stuck{queries: new(queryCount), last: new(atomic.Pointer[time.Time])}}
 }
 
 func (l *liveness) now() int64 { return int64(time.Since(l.start)) }
@@ -347,6 +351,9 @@ func (c livePacketConn) ReadFrom(p []byte) (int, net.Addr, error) {
 		if n >= kcp.IKCP_OVERHEAD && binary.LittleEndian.Uint32(p) == conv {
 			c.received()
 			c.survived(p[:n])
+			if c.stuck.receive(p[:n], time.Now(), c.timeout()) {
+				c.isStuck()
+			}
 			n = c.skipLateTime(p, n, time.Now())
 		}
 	}
@@ -421,20 +428,36 @@ func (l *liveness) isUsual(age time.Duration) bool {
 	return age <= max(usualTime, 2*l.median)
 }
 
+// segments returns the segments of a valid packet.
+func segments(p []byte) iter.Seq[[]byte] {
+	return func(yield func([]byte) bool) {
+		for len(p) >= kcp.IKCP_OVERHEAD {
+			n := kcp.IKCP_OVERHEAD + int(binary.LittleEndian.Uint32(p[20:]))
+			if !yield(p[:n]) {
+				return
+			}
+			p = p[n:]
+		}
+	}
+}
+
 // lastSegment returns the last segment with this command in a valid packet, or nil.
 func lastSegment(p []byte, cmd byte) (last []byte) {
-	for len(p) >= kcp.IKCP_OVERHEAD {
-		n := kcp.IKCP_OVERHEAD + int(binary.LittleEndian.Uint32(p[20:]))
-		if p[4] == cmd {
-			last = p[:n]
+	for seg := range segments(p) {
+		if seg[4] == cmd {
+			last = seg
 		}
-		p = p[n:]
 	}
 	return last
 }
 
 // WriteTo is called by KCP, and remembers the data for again.
 func (c livePacketConn) WriteTo(p []byte, addr net.Addr) (int, error) {
+	if len(p) >= kcp.IKCP_OVERHEAD {
+		if number, again := c.stuck.send(p, time.Now()); again {
+			c.repeat(number, addr)
+		}
+	}
 	if dataLength(p, c.conv.Load()) >= 0 {
 		c.sentLock.Lock()
 		c.sent, c.sentAt = append(c.sent[:0], p...), time.Now()
@@ -494,6 +517,36 @@ func (l *liveness) serverLost() {
 			l.logger().Warnf("session %08x: %v", l.conv.Load(), errLost)
 		}
 	})
+}
+
+// repeat sends our first segment again and again until the server acknowledges it, or the
+// session ends.
+func (c livePacketConn) repeat(number uint32, addr net.Addr) {
+	time.AfterFunc(repeatDelay(), func() {
+		p, isFirst := c.stuck.repeat(number, time.Now())
+		if sess := c.sess.Load(); !isFirst || sess == nil || sess.IsClosed() {
+			return
+		}
+		if p != nil {
+			c.WriteTo(p, addr)
+		}
+		c.repeat(number, addr)
+	})
+}
+
+// isStuck ends a session that cannot go on, so that a new one begins.
+func (l *liveness) isStuck() {
+	sess := l.sess.Load()
+	if sess == nil || !l.ended.CompareAndSwap(nil, &errStuck) {
+		return
+	}
+	now := time.Now()
+	l.stuck.last.Store(&now)
+	go func() { // KCP calls this
+		if sess.Close() == nil {
+			l.logger().Warnf("session %08x: %v", l.conv.Load(), errStuck)
+		}
+	}()
 }
 
 // dataLength returns the length of the longest data segment in a packet of a KCP
