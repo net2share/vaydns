@@ -180,6 +180,14 @@ Required.
 .It Fl listen Ar ADDR
 Local TCP address to listen on for incoming connections.
 Required.
+With
+.Ql 127.0.0.1:7000 ,
+only programs on this computer can use the tunnel.
+With
+.Ql :7000
+or
+.Ql 0.0.0.0:7000 ,
+every computer that can reach this one can use it too.
 .
 .It Fl idle-timeout Ar DURATION
 Session idle timeout.
