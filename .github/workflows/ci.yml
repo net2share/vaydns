@@ -2,9 +2,14 @@ name: CI
 
 on:
   push:
-    branches: ['**']
+    branches: [main, dev] # a pull request tests every other branch
   pull_request:
     branches: [main]
+
+# A new commit in a pull request ends the run for the one before it.
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
 
 permissions:
   contents: read
