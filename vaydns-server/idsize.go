@@ -38,8 +38,11 @@ func fitsIDSize(payload []byte, size int) bool {
 }
 
 // hasPacketAt returns whether the rest of payload after n bytes is the length of a KCP
-// packet and the packet.
+// packet and the packet. An empty packet can come before it, see fillers in the client.
 func hasPacketAt(payload []byte, n int) bool {
+	if len(payload) > n && payload[n] == 0 {
+		n++
+	}
 	return len(payload) > n && int(payload[n]) == len(payload)-n-1 && kcpcheck.Exact(payload[n+1:])
 }
 
@@ -65,7 +68,7 @@ func checkIDSize(payload []byte, idSize int, wireConfig turbotunnel.WireConfig) 
 		if !hasPacketAt(payload, n) {
 			continue
 		}
-		if n == 8+1+3 && payload[8] == 224+3 { // see nextPacketDnstt
+		if n == 8+1+3 && payload[8] == 224+3 || n == 8+1+2 && payload[8] == 224+2 { // see nextPacketDnstt
 			idSizeWarning.log(log.Warnf, "a dnstt client cannot connect: the server needs -dnstt-compat for it")
 		} else if isDefaultIDSize(n) && isDefaultIDSize(idSize) {
 			otherDefaultInfo.log(log.Infof, "a client uses client IDs of %d bytes, but the server accepts only %s (see -clientid-size); clients since v0.3.0 find the right size by themselves, older ones cannot connect", n, idSizes(wireConfig))

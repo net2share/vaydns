@@ -80,6 +80,8 @@ type clientPath struct {
 	since     time.Time // the start of the last measurement
 
 	longestName int // of the client's queries, in octets
+
+	repeated [256]uint8 // how often each of the last segments was sent again, by its number
 }
 
 type clientPaths struct {
@@ -218,8 +220,9 @@ func (p *clientPaths) overTCP(id turbotunnel.ClientID, now time.Time, truncated 
 
 // sent records the payload of a response: KCP packets with their lengths. A segment
 // may be lost and sent again. Then the time counts from the first one, and the round
-// trip seems longer, which does no harm.
-func (p *clientPaths) sent(id turbotunnel.ClientID, payload []byte, now time.Time) {
+// trip seems longer, which does no harm. It returns how often the segment was sent before,
+// and if there are several, the most of these numbers.
+func (p *clientPaths) sent(id turbotunnel.ClientID, payload []byte, now time.Time) (before int) {
 	for len(payload) >= 2 {
 		n := 2 + int(binary.BigEndian.Uint16(payload))
 		packet := payload[2:n]
@@ -231,10 +234,13 @@ func (p *clientPaths) sent(id turbotunnel.ClientID, payload []byte, now time.Tim
 					if path.conv != conv {
 						path.conv, path.next, path.since = conv, 0, time.Time{}
 					}
+					repeated := &path.repeated[byte(sn)]
 					if int32(sn-path.next) < 0 {
-						return // sent again
+						*repeated++
+						before = max(before, int(*repeated))
+						return
 					}
-					path.next = sn + 1
+					path.next, *repeated = sn+1, 0
 					if now.Sub(path.since) >= roundTripTime {
 						path.measured, path.sent, path.since = sn, now, now
 					}
@@ -243,6 +249,7 @@ func (p *clientPaths) sent(id turbotunnel.ClientID, payload []byte, now time.Tim
 			packet = packet[min(kcp.IKCP_OVERHEAD+int(binary.LittleEndian.Uint32(packet[20:])), len(packet)):]
 		}
 	}
+	return before
 }
 
 // received records a KCP packet from a client.

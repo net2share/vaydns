@@ -14,6 +14,7 @@ import (
 	"github.com/net2share/vaydns/turbotunnel"
 	utls "github.com/refraction-networking/utls"
 	log "github.com/sirupsen/logrus"
+	"github.com/xtaci/kcp-go/v5"
 )
 
 // Defaults of a Resolver and a TunnelServer. A program does not need them to connect: 0
@@ -292,6 +293,20 @@ func positiveOr[T int | time.Duration](v, def T) T {
 		return v
 	}
 	return def
+}
+
+// maxData returns how many bytes of data to put into a packet if KCP has packets of mtu bytes. If
+// they fill a query, it is one byte less, for a filler. Packets with acknowledgements keep their
+// size: with the default settings, two of them often just fit. If there is only little data, as
+// with a MaxQnameLen of 61, a byte less would make uploads much slower.
+func (t *Tunnel) maxData(domain dns.Name, mtu int) int {
+	const enough = 8
+	data := mtu - kcp.IKCP_OVERHEAD
+	wireConfig := t.TunnelServer.wireConfig(domain)
+	if !wireConfig.IsDnstt() && mtu == t.TunnelServer.nameMTU(domain, wireConfig) && data > enough {
+		data--
+	}
+	return data
 }
 
 // mtu returns how many bytes KCP can put into a query for a name below domain: as many as

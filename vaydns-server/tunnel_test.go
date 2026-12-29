@@ -77,9 +77,13 @@ func startServerWith(t *testing.T, privkey []byte, idleTimeout time.Duration, se
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { dnsConn.Close() })
-	go run(privkey, domain, upstream.Addr().String(), dnsConn, nil, nil, idleTimeout, min(defaultKeepAlive, idleTimeout/5),
-		100, 100, turbotunnel.QueueOverflowDrop, turbotunnel.WireConfig{})
+	ended := make(chan struct{})
+	t.Cleanup(func() { dnsConn.Close(); <-ended }) // the next test may set recordType
+	go func() {
+		defer close(ended)
+		run(privkey, domain, upstream.Addr().String(), dnsConn, nil, nil, idleTimeout, min(defaultKeepAlive, idleTimeout/5),
+			100, 100, turbotunnel.QueueOverflowDrop, turbotunnel.WireConfig{})
+	}()
 	return dnsConn.LocalAddr().String()
 }
 

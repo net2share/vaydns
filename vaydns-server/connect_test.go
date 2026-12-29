@@ -400,7 +400,8 @@ func TestPacketThatNeverArrives(t *testing.T) {
 			}
 			defer nobody.Close()
 			tunnel := newClient(t, newSwitch(t, func(payload []byte) (time.Duration, []string) {
-				if n := idSizeOf(payload); len(payload) > n+1 && queries.drops(payload[n+1:]) {
+				p := bytes.TrimPrefix(payload[min(idSizeOf(payload), len(payload)):], []byte{0}) // a filler
+				if len(p) > 1 && queries.drops(p[1:]) {
 					return 0, []string{nobody.LocalAddr().String()}
 				}
 				return 0, []string{server}
