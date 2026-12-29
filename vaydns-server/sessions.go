@@ -43,7 +43,9 @@ const (
 	// after its session has ended.
 	sessionEndTimeout = time.Minute
 	// finishedTimeout is how long the upstream has to close the connection once
-	// the client has closed the stream and all of its data is written.
+	// the client has closed the stream and all of its data is written. If it is
+	// still sending, it has as long to take that data, also if the session has
+	// ended.
 	finishedTimeout = time.Minute
 
 	// maxFirstSN limits the sequence numbers of the packets that may open a
