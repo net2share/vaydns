@@ -4,12 +4,12 @@
 # an outage of the servers.
 # Usage: bash run.sh
 # Examples: bash run.sh
-#           RELEASE=v0.2.8 bash run.sh
+#           RELEASE=v0.2.9 bash run.sh
 set -euo pipefail
 cd "$(dirname "$0")"
 
 # All versions. That of Alpine decides those of BIND, Unbound and Knot Resolver.
-export RELEASE="${RELEASE:-v0.2.9}"
+export RELEASE="${RELEASE:-v0.3.0}"
 export DNSTT=v1.20260501.0
 export GOLANG=1.27-alpine
 export ALPINE=3.25.1
