@@ -291,6 +291,7 @@ type dnsTransport struct {
 	addr    net.Addr
 	answers atomic.Int64 // of the tunnel server, for Reset
 	known   *knownSession
+	filling filling // only sendLoop uses it
 }
 
 // knownSession is whether an answer has shown that the server has the session with this
@@ -778,6 +779,8 @@ func (c *DNSPacketConn) send(transport net.PacketConn, p []byte, addr net.Addr) 
 		}
 	}
 
+	tr, isKnown := transport.(*dnsTransport)
+	fill := isKnown && c.fills(tr)
 	var decoded []byte
 	{
 		var buf bytes.Buffer
@@ -799,6 +802,9 @@ func (c *DNSPacketConn) send(transport net.PacketConn, p []byte, addr net.Addr) 
 			}
 			buf.WriteByte(byte(len(p)))
 			buf.Write(p)
+			if fill {
+				c.fill(&buf, encodedCapacity*5/8)
+			}
 		} else {
 			if c.wireConfig.IsDnstt() {
 				// dnstt poll: [ClientID][PaddingPrefix:224+8][Padding:8]
@@ -858,8 +864,104 @@ func (c *DNSPacketConn) send(transport net.PacketConn, p []byte, addr net.Addr) 
 	}
 
 	c.queries.sent.Add(1)
+	if isKnown {
+		tr.filling.sent(tr.answers.Load())
+	}
 	_, err = transport.WriteTo(buf, addr)
 	return err
+}
+
+// filling decides when to make the queries as long as they may be. Some resolvers send only so many
+// bytes of answers over UDP for each byte of the queries of a client, and drop the large answers above
+// that. In a long download with short queries, that is a quarter of them.
+//
+// But longer queries need a faster uplink, and some resolvers are slower with them. So the client only
+// begins with them when many answers are missing, stops for some time when that does not help, and
+// checks from time to time whether it still needs them.
+type filling struct {
+	queries int   // in this round
+	answers int64 // before it
+	missing int   // rounds in a row in which many answers were missing
+	wait    int   // rounds until the next decision
+	on      bool
+	before  int // how many answers were missing in the last round before on
+	left    int // rounds until the next check
+	every   int // how many that were after the last one
+	check   int // rounds until the end of the check
+}
+
+const (
+	fillRound  = 500 // queries
+	fillSettle = 3   // rounds until filled queries must have helped; Google needs 1 to 2 seconds
+	fillPause  = 20  // rounds until the next try
+	// fillCheck is how many rounds the first check comes after, each one twice as many up to fillMost,
+	// and how many one lasts: at Google, it takes about 5 until many answers are missing again.
+	fillCheck = 10
+	fillMost  = 200
+)
+
+// sent is called for each query, with the number of all answers so far.
+func (f *filling) sent(answers int64) {
+	if f.queries++; f.queries < fillRound {
+		return
+	}
+	missing := fillRound - int(answers-f.answers)
+	f.queries, f.answers = 0, answers
+	switch {
+	case f.on:
+		if f.left--; f.left == 0 {
+			f.on, f.missing, f.check = false, 0, fillCheck
+			return
+		}
+	case f.check > 0:
+		if f.check--; f.check == 0 {
+			f.every = 0
+		}
+	}
+	if f.wait > 0 {
+		f.wait--
+		return
+	}
+	// When more than half are missing, it is an outage. And some may get lost on the way as well.
+	if missing <= fillRound/10 || missing >= fillRound/2 || f.on && missing <= f.before*2/3 {
+		f.missing = 0
+		return
+	}
+	// When a download begins, answers are missing because more queries are under way. With the default
+	// number of workers, that is one round at most. So it takes two rounds, except in a check.
+	if f.missing++; f.missing == 1 && f.check == 0 {
+		return
+	}
+	f.missing = 0
+	if f.on {
+		f.on, f.wait, f.every = false, fillPause, 0
+		return
+	}
+	f.on, f.wait, f.before, f.check = true, fillSettle, missing, 0
+	f.every = min(max(2*f.every, fillCheck), fillMost)
+	f.left = f.every
+}
+
+// fills returns whether to fill the next query, if it has a packet. Polls are not worth it: a download
+// has few, and an idle client sends little else.
+//
+// The server must be able to read it: with other sizes of the ClientID than the default one, it finds
+// out the size from the form of the queries, and with other record types than TXT, that is how it knows
+// those of a client.
+func (c *DNSPacketConn) fills(tr *dnsTransport) bool {
+	return tr.filling.on && overUDP(tr.PacketConn) && c.rrType == dns.RRTypeTXT &&
+		len(c.clientID) == turbotunnel.DefaultClientIDSize // in dnstt mode, it has 8 bytes
+}
+
+// fillMark is the length of a packet that never fits into a query, so servers ignore it and all after it.
+const fillMark = 255
+
+// fill adds fillMark and random bytes until buf has size.
+func (c *DNSPacketConn) fill(buf *bytes.Buffer, size int) {
+	if n := size - buf.Len(); n > 0 {
+		buf.WriteByte(fillMark)
+		io.CopyN(buf, rand.Reader, int64(n-1))
+	}
 }
 
 // sendAs is like send, but with another ClientID, and when the rate limiter allows it. It
@@ -880,21 +982,15 @@ func (c *DNSPacketConn) sendAs(id turbotunnel.ClientID, transport net.PacketConn
 
 // waitForRoom waits until the current transport has room for a message, if it can say that.
 //
-// The rate limiter counts the messages that we pass to the transport. So with it, they must
-// not pile up there while they cannot be sent: they would all go out at once later.
+// Messages must not pile up in the transport while it cannot send them: data and
+// acknowledgements would wait there behind hundreds of polls. And the rate limiter counts the
+// messages that we pass to the transport, so they would all go out at once later.
 func (c *DNSPacketConn) waitForRoom() {
 	tr, replaced := c.currentTransport()
-	switch t := tr.PacketConn.(type) {
-	case interface {
+	if tr, ok := tr.PacketConn.(interface {
 		waitForRoom(closed, replaced <-chan struct{})
-	}:
-		t.waitForRoom(c.QueuePacketConn.Closed(), replaced)
-	case interface {
-		waitUntilTaken(closed, replaced <-chan struct{})
-	}:
-		if c.rateLimiter != nil {
-			t.waitUntilTaken(c.QueuePacketConn.Closed(), replaced)
-		}
+	}); ok {
+		tr.waitForRoom(c.QueuePacketConn.Closed(), replaced)
 	}
 }
 

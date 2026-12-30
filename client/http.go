@@ -447,7 +447,7 @@ type HTTPPacketConn struct {
 	busy      time.Time // when the first connection that works last had perConn requests
 	connsLock sync.Mutex
 	freed     chan struct{}
-	taken     chan struct{}               // for waitUntilTaken
+	taken     chan struct{}               // for waitForRoom
 	limiter   atomic.Pointer[RateLimiter] // of the DNSPacketConn, for the copies of probe
 
 	// These are for attempts to replace conns that have died, see probe.
@@ -1046,8 +1046,8 @@ func (c *HTTPPacketConn) sendLoop() {
 	}
 }
 
-// waitUntilTaken waits until no message waits for a request, see DNSPacketConn.waitForRoom.
-func (c *HTTPPacketConn) waitUntilTaken(closed, replaced <-chan struct{}) {
+// waitForRoom waits until no message waits for a request, see DNSPacketConn.waitForRoom.
+func (c *HTTPPacketConn) waitForRoom(closed, replaced <-chan struct{}) {
 	waitUntilTaken(c.OutgoingQueue(turbotunnel.DummyAddr{}), c.taken, closed, replaced, c.Closed())
 }
 

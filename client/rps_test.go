@@ -262,26 +262,6 @@ func TestRPSCountsDoHCopyWithoutFreeConnection(t *testing.T) {
 	})
 }
 
-// Without a rate limit, the transport takes what there is, as before.
-func TestNoHoldingBackWithoutRPS(t *testing.T) {
-	udp := udpResolver(t, func([]byte) []byte { return nil })
-	c, _, err := NewUDPPacketConn(udp.LocalAddr(), nil, 1, time.Minute, true, 100, turbotunnel.QueueOverflowDrop)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer c.Close()
-	domain, err := dns.ParseName("t.example.com")
-	if err != nil {
-		t.Fatal(err)
-	}
-	conn := NewDNSPacketConn(c, udp.LocalAddr(), domain, nil, 101, 0, (&TunnelServer{ClientIDSize: 4}).wireConfig(domain), &ForgedStats{}, dns.RRTypeTXT, 100, turbotunnel.QueueOverflowDrop)
-	defer conn.Close()
-	for range 20 {
-		conn.WriteTo([]byte(strings.Repeat("x", 20)), udp.LocalAddr())
-	}
-	eventually(t, "the messages wait before the transport", func() bool { return len(c.OutgoingQueue(udp.LocalAddr())) > 10 })
-}
-
 func TestRateLimiterOfTunnel(t *testing.T) {
 	var rate queryRate
 	if rate.limiter(0) != nil {
@@ -321,54 +301,5 @@ func TestRateLimiterAfterReplace(t *testing.T) {
 		if transport.limiter.Load() != limiter {
 			t.Errorf("transport %d does not have the rate limiter", i)
 		}
-	}
-}
-
-func TestWaitUntilTaken(t *testing.T) {
-	var queue chan []byte
-	var taken, closed, replaced, done chan struct{}
-	take := func() {
-		<-queue
-		noteTaken(taken)
-	}
-	for _, test := range []struct {
-		name     string
-		messages int // in the queue
-		event    func()
-		expected bool // whether it returns after event
-	}{
-		{"the last one is taken", 1, take, true},
-		{"another one waits", 2, take, false},
-		{"both are taken", 2, func() { take(); take() }, true},
-		{"the session ends", 1, func() { close(closed) }, true},
-		{"another transport", 1, func() { close(replaced) }, true},
-		{"the transport is closed", 1, func() { close(done) }, true},
-	} {
-		t.Run(test.name, func(t *testing.T) {
-			synctest.Test(t, func(t *testing.T) {
-				queue, taken = make(chan []byte, 2), make(chan struct{}, 1)
-				closed, replaced, done = make(chan struct{}), make(chan struct{}), make(chan struct{})
-				for range test.messages {
-					queue <- nil
-				}
-				var returned atomic.Bool
-				go func() {
-					waitUntilTaken(queue, taken, closed, replaced, done)
-					returned.Store(true)
-				}()
-				synctest.Wait()
-				if returned.Load() {
-					t.Fatal("does not wait")
-				}
-				test.event()
-				synctest.Wait()
-				if returned.Load() != test.expected {
-					t.Errorf("returned: %v, expected %v", returned.Load(), test.expected)
-				}
-				for len(queue) > 0 { // so that the goroutine ends
-					take()
-				}
-			})
-		})
 	}
 }

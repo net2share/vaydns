@@ -444,6 +444,8 @@ These flags apply to all transports (UDP, TCP, DoH, DoT) on the client side. The
 | 240 ms away | 10.6 / 2.6 s | 90 / 69 KB/s |
 | 90 ms away, loses 5 to 8 % of the queries, allows only short names | 13.1 / 4.8 s | 140 / 96 KB/s |
 
+Clients from v0.4.0 on are faster in both, and then `64` costs more: in our tests, a small website went from 2.1 to 0.7 s, but the download from 463 to 299 KB/s.
+
 A lossy resolver also makes other transfers slower with `64`: uploads took about 45 % longer there. If most of your users have such a resolver, try `128` or keep the default.
 
 #### QNAME constraints
