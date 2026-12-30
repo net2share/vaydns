@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Test: tunnel — client fetches nginx page through DNS tunnel.
 # Usage: bash run.sh [record-type]
+# Only the client gets the record type: the server answers all of them.
 # Examples: bash run.sh          (defaults to txt)
 #           bash run.sh cname
 set -euo pipefail

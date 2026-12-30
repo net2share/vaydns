@@ -197,7 +197,7 @@ A `ConnectError` counts what came back:
 |---|---|
 | nothing | The resolver cannot be reached, or does not answer. `ResolverErr` may say more. |
 | `SERVFAIL` | The resolver gets no answer from the tunnel server: it is down, or a network in between blocks it, or the domain is wrong. |
-| `NXDOMAIN` | The domain or the record type is wrong. A censor can also forge such answers. |
+| `NXDOMAIN` | The domain is wrong, or the server does not answer the record type: it has another `-record-type`, or it is older than v0.4.0. A censor can also forge such answers. |
 | `REFUSED` | The resolver does not work for you, or not for this domain. |
 | `Other` | The answers do not come from the tunnel server: they are forged, or the resolver does not support the record type. With `a` and `aaaa`, the server can also be older than v0.3.0. |
 | `HTTPErrors` | The DoH resolver answers, but not with a DNS message: 403 or 429 if it refuses you or so many requests, 502 or 504 if it gets no answer from the server. With 404 or a web page, there is no resolver at this address, or the network wants its users to log in first. `ResolverErr` has the last one. |
@@ -380,7 +380,7 @@ ts.MaxQnameLen = 80     // QNAME length constraint, for resolvers that need shor
 ts.MaxNumLabels = 2     // label count constraint
 ts.RPS = 200            // rate limit queries/second
 ts.MTU = 40             // most data in a query, if less than fits (at least 25)
-ts.RecordType = "cname" // DNS record type for downstream data: txt, null, cname, a, aaaa, mx, ns, srv, caa, private, https, ptr (default: "txt")
+ts.RecordType = "cname" // DNS record type for downstream data: txt, null, cname, a, aaaa, mx, ns, srv, caa, private, https, ptr, or 65280 to 65534 (default: "txt")
 
 // Session options
 t.IdleTimeout = 10 * time.Second // the same as on the server
@@ -406,7 +406,7 @@ t.MaxStreamBuffer = 256 << 10 // bytes of each
 
 The defaults are constants, such as `client.DefaultUDPWorkers`, `client.DefaultMaxQnameLen` and `client.DefaultKeepAlive`. Do not copy the numbers: they can change with a new version.
 
-The record types `a` and `aaaa` need v0.3.0 or later on both sides, and `private`, `https` and `ptr` v0.4.0 or later. For the size of the client ID, see [the README](../README.md#client-ids).
+Servers since v0.4.0 answer every record type, so a program can try another one without a change on the server. Older servers, and those with a `-record-type` of their own, answer only one, and `RecordType` must be the same. The types `a` and `aaaa` need v0.3.0 or later on both sides, and `private`, `https`, `ptr` and the numbers v0.4.0 or later. A number, such as `"65400"`, is another type for private use, in case a network blocks `private`, which is 65399. For the size of the client ID, see [the README](../README.md#client-ids).
 
 `IdleTimeout` and `KeepAlive` have to fit the server, which by default has 10 s and 2 s. A server ends a session when it has heard nothing for its own idle timeout (since v0.3.0, for twice as long). So on a server of v0.2.9 with default settings, a client with a `KeepAlive` of 10 s can lose its session when it is idle, and with more than 10 s it does lose it, and does not notice at first. For longer times, change both sides.
 

@@ -52,7 +52,10 @@ func TestStart(t *testing.T) {
 		expected string // part of the output
 		starts   bool
 	}{
-		{"", "effective MTU 932", true},
+		{"", "effective MTU 929", true},
+		{"-record-type txt", "effective MTU 932", true},
+		{"-record-type 65400", "effective MTU 936", true},
+		{"-record-type 65535", "a number for private use from 65280 to 65534", false},
 		{"", "clientid-size=4 or 2 compat=false", true},
 		{"-clientid-size 4", "clientid-size=4 compat=false", true},
 		{"-clientid-size 2 -dnstt-compat", "clientid-size=8 compat=true", true},
@@ -68,7 +71,9 @@ func TestStart(t *testing.T) {
 		{"-mtu 730 -record-type a", "effective MTU 80", true},
 		{"-mtu 449 -record-type aaaa", "-mtu must be at least 450 with -record-type aaaa", false},
 		{"-mtu 450 -record-type aaaa", started, true},
-		{"-mtu 376", "-mtu must be at least 377 with -record-type txt", false},
+		{"-mtu 376", "-mtu must be at least 377, but is 376", false},
+		{"-mtu 376 -record-type txt", "-mtu must be at least 377 with -record-type txt, but is 376", false},
+		{"-mtu 375 -record-type 65400", "-mtu must be at least 376 with -record-type 65400, but is 375", false},
 		{"-mtu 377", started, true},
 		{"-mtu 100 -record-type cname", "with -record-type cname, responses have about 400 bytes", true},
 		{"-mtu 1232 -record-type srv", "a larger one does not help", true},
@@ -106,12 +111,14 @@ func TestStart(t *testing.T) {
 	}
 }
 
-// The log warns once of a flag that goes away, and only if it is used. With -dnstt-compat,
-// -clientid-size has no effect, so the log says nothing about it.
+// The log warns once of a deprecated flag, and only if it is used. With -dnstt-compat, -clientid-size
+// and -record-type have no effect, so the log does not say that they are deprecated.
 func TestDeprecatedFlags(t *testing.T) {
 	const dnstt, idSize = `level=warning msg="-dnstt-compat is deprecated`, `level=warning msg="-clientid-size is deprecated`
+	const recordType = `level=warning msg="-record-type is deprecated`
 	for args, expected := range map[string]string{"": "", "-dnstt-compat=false": "", "-dnstt-compat": dnstt,
-		"-clientid-size 4": idSize, "-clientid-size 2 -dnstt-compat": dnstt} {
+		"-clientid-size 4": idSize, "-clientid-size 2 -dnstt-compat": dnstt,
+		"-record-type txt": recordType, "-record-type 65280": recordType, "-record-type a -dnstt-compat": dnstt} {
 		output := runServerProgram(t, "effective MTU", args)
 		if n := strings.Count(output, "deprecated"); n != min(len(expected), 1) || !strings.Contains(output, expected) {
 			t.Errorf("%q: expected only %q, got:\n%s", args, expected, output)

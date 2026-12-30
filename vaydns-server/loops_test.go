@@ -18,14 +18,26 @@ var testDomain = dns.Name{[]byte("t"), []byte("test")}
 // oneDomain returns the domains of a server that has only this one. The sizes are for the present
 // values of maxUDPPayload and recordType.
 func oneDomain(name dns.Name) *domains {
-	only, d := &tunnelDomain{name, newPayloadSizes(name)}, new(domains)
-	d.current.Store(&domainList{[]*tunnelDomain{only}, only})
+	if recordType == allTypes {
+		d, err := newDomains([]dns.Name{name})
+		if err != nil {
+			panic(err)
+		}
+		return d
+	}
+	// This works also if there is too little room.
+	space, form := &answerSpace{name, sizesBelow(name)}, formOf(recordType)
+	d := new(domains)
+	d.current.Store(&domainList{[]*tunnelDomain{{name, map[uint16]*answerSpace{form: space}}}, map[uint16]*answerSpace{sizeGroup(form): space}})
 	return d
 }
 
+// sizesBelow returns the sizes of a server with only the present recordType.
+func sizesBelow(domain dns.Name) *payloadSizes { return newPayloadSizes([]uint16{recordType}, domain) }
+
 // emptyAnswer returns an answer without data to a question below testDomain.
 func emptyAnswer() *answer {
-	return &answer{domain: oneDomain(testDomain).current.Load().longest}
+	return &answer{space: oneDomain(testDomain).current.Load().least[sizeGroup(recordType)]}
 }
 
 // testQuery is a query with payload in a name of the full length.
@@ -105,6 +117,47 @@ func TestRecvLoopTellsSessionsApart(t *testing.T) {
 	}
 }
 
+// A packet that was cut for a type with more room can never go out with this one. It does not hold up those
+// behind it, and does not come with a later query.
+func TestSendLoopDropsTooLarge(t *testing.T) {
+	serveAllTypes(t)
+	const id = turbotunnel.ClientID("abcd")
+	server, client := udpPair(t)
+	ttConn := turbotunnel.NewQueuePacketConn(turbotunnel.DummyAddr{}, 0, 64, "")
+	defer ttConn.Close()
+	ch := make(chan *record, 8)
+	defer close(ch)
+	go sendLoop(server, newClientPaths(nil), ttConn, newSessionTable(time.Minute), ch)
+	spaces := oneDomain(testDomain).current.Load().domains[0].spaces
+	for i, qtype := range []uint16{dns.RRTypeA, dns.RRTypeAAAA, dns.RRTypeCNAME, dns.RRTypeTXT} {
+		space := spaces[qtype]
+		tooLarge := bytes.Repeat([]byte{'l'}, space.sizes[0]-1) // with its length, one byte more than ever fits
+		small := fmt.Sprintf("packet %d", i)
+		ttConn.WriteTo(tooLarge, id)
+		ttConn.WriteTo([]byte(small), id)
+		query, err := dns.MessageFromWireFormat(queryOfType(t, pollOf(id, i), qtype))
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp, _ := responseFor(&query, testDomain)
+		ch <- &record{Resp: resp, Addr: client.LocalAddr(), ClientID: id, Answer: &answer{space: space}, Size: maxUDPPayload}
+		buf := make([]byte, 4096)
+		client.SetReadDeadline(time.Now().Add(20 * time.Second))
+		n, err := client.Read(buf)
+		if err != nil {
+			t.Fatal(err)
+		}
+		m, err := dns.MessageFromWireFormat(buf[:n])
+		if err != nil {
+			t.Fatal(err)
+		}
+		payload, err := payloadOf(&m, testDomain)
+		if expected := string(rune(0)) + string(rune(len(small))) + small; err != nil || string(payload) != expected {
+			t.Errorf("type %d: %.60q, %v, expected %q", qtype, payload, err, expected)
+		}
+	}
+}
+
 // During a handover, every other response starts with the repeated packets, the latest
 // ones that fit. It still holds no more than fits, and nothing else is lost.
 func TestSendLoopRepeats(t *testing.T) {
@@ -114,7 +167,7 @@ func TestSendLoopRepeats(t *testing.T) {
 	defer ttConn.Close()
 	sessions := newSessionTable(time.Minute)
 	repeated := bytes.Repeat([]byte{'r'}, 90)
-	sizes := newPayloadSizes(testDomain)
+	sizes := sizesBelow(testDomain)
 	// The oldest one would fit beside a shorter name.
 	tooLarge := make([]byte, sizes[maxNameLen]-2*(2+len(repeated)))
 	sessions.handovers[id] = &handover{packets: [][]byte{tooLarge, repeated, repeated}, until: time.Now().Add(time.Minute)}

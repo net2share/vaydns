@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"slices"
 	"strings"
@@ -29,8 +30,45 @@ const (
 // tunnelDomain is one of the domains that the server answers for. As long as it is on the list,
 // it stays the same one, so that a query and its repetition get the same answer.
 type tunnelDomain struct {
-	name  dns.Name
-	sizes *payloadSizes // of responses to queries below it
+	name   dns.Name
+	spaces map[uint16]*answerSpace // for each type of servedForms with enough room; the same one for a sizeGroup
+}
+
+// answerSpace is where the data of an answer has to fit: below a domain, and into the types of a
+// sizeGroup.
+type answerSpace struct {
+	domain dns.Name
+	sizes  *payloadSizes
+}
+
+// newTunnelDomain returns a domain, or an error if it has too little room for the only type, or for
+// TXT. The sizes that are in shared are used again: they are the same for all domains, or for those of
+// the same length.
+func newTunnelDomain(name dns.Name, shared map[[2]int]*payloadSizes) (*tunnelDomain, error) {
+	groups := make(map[uint16][]uint16)
+	forms := servedForms()
+	for _, form := range forms {
+		if maxPayload(form, maxUDPPayload, maxNameLen, name)-2 >= minMTU {
+			groups[sizeGroup(form)] = append(groups[sizeGroup(form)], form)
+		} else if form == forms[0] {
+			return nil, tooSmallError(form, name)
+		}
+	}
+	d := &tunnelDomain{name: name, spaces: make(map[uint16]*answerSpace)}
+	for group, forms := range groups {
+		key := [2]int{int(group), 0}
+		if nameBased(group) {
+			key[1] = nameLen(name)
+		}
+		if shared[key] == nil {
+			shared[key] = newPayloadSizes(forms, name)
+		}
+		space := &answerSpace{name, shared[key]}
+		for _, form := range forms {
+			d.spaces[form] = space
+		}
+	}
+	return d, nil
 }
 
 // String returns the name as it was given. Unlike that of dns.Name, it has no other way to write a
@@ -40,7 +78,7 @@ func (d *tunnelDomain) String() string { return string(bytes.Join(d.name, []byte
 // domainList does not change. It has at least one domain, and none is below another.
 type domainList struct {
 	domains []*tunnelDomain
-	longest *tunnelDomain // the names of cname, ns, mx, srv and ptr have the least room below it
+	least   map[uint16]*answerSpace // for each sizeGroup, the one with the least room: that of the longest domain
 }
 
 // newDomainList returns a list of names, which may have repetitions. The domains that are in old,
@@ -49,7 +87,8 @@ func newDomainList(names []dns.Name, old *domainList) (*domainList, error) {
 	if len(names) == 0 {
 		return nil, errors.New("there is no domain")
 	}
-	list := &domainList{}
+	list := &domainList{least: make(map[uint16]*answerSpace)}
+	shared := make(map[[2]int]*payloadSizes)
 	for _, name := range names {
 		if list.has(name) {
 			continue
@@ -67,14 +106,17 @@ func newDomainList(names []dns.Name, old *domainList) (*domainList, error) {
 		}
 		d := old.get(name)
 		if d == nil {
-			d = &tunnelDomain{name: name, sizes: newPayloadSizes(name)}
-		}
-		if d.sizes.mtu(maxNameLen) < minMTU {
-			return nil, tooSmallError(name)
+			var err error
+			if d, err = newTunnelDomain(name, shared); err != nil {
+				return nil, err
+			}
 		}
 		list.domains = append(list.domains, d)
-		if list.longest == nil || nameLen(name) > nameLen(list.longest.name) {
-			list.longest = d
+		for form, space := range d.spaces {
+			group := sizeGroup(form)
+			if least := list.least[group]; least == nil || space.sizes.mtu(maxNameLen) < least.sizes.mtu(maxNameLen) {
+				list.least[group] = space
+			}
 		}
 	}
 	return list, nil
@@ -140,9 +182,62 @@ func newDomains(names []dns.Name) (*domains, error) {
 	return d, nil
 }
 
-// mtu returns the size of the largest packet that fits into the responses to names of so many
-// octets, below each of the domains.
-func (d *domains) mtu(nameLen int) int { return d.current.Load().longest.sizes.mtu(nameLen) }
+// mtu returns the size of the largest packet that fits, beside a filler, into the responses of each of
+// these types to names of so many octets, below each of the domains. It is 0 without types.
+func (d *domains) mtu(types []uint16, nameLen int) (mtu int) {
+	list := d.current.Load()
+	for _, t := range types {
+		if least := list.least[sizeGroup(t)]; least != nil {
+			if n := least.sizes.mtu(nameLen) - roomForFiller(t); mtu == 0 || n < mtu {
+				mtu = n
+			}
+		}
+	}
+	return mtu
+}
+
+// logSizes logs the size of packets for each type.
+func (l *domainList) logSizes() {
+	if recordType != allTypes {
+		form := formOf(recordType)
+		least := l.least[sizeGroup(form)]
+		least.sizes.log([]uint16{form}, least.domain)
+		return
+	}
+	var large, missing []uint16
+	var others []string // with the same size
+	last := 0
+	for _, t := range typeNames {
+		least := l.least[sizeGroup(t.rrType)]
+		if least == nil || !nameBased(t.rrType) && l.domains[0].spaces[t.rrType] == nil {
+			missing = append(missing, t.rrType)
+			continue
+		}
+		if sizeGroup(t.rrType) == dns.RRTypeTXT {
+			large = append(large, t.rrType)
+			continue
+		}
+		if mtu := least.sizes.mtu(maxNameLen); mtu != last {
+			others, last = append(others, fmt.Sprintf("%d with %s", mtu, t.name)), mtu
+		} else {
+			others[len(others)-1] += ", " + t.name
+		}
+	}
+	l.least[dns.RRTypeTXT].sizes.log(large, nil)
+	if len(others) > 0 {
+		log.Infof("effective MTU with other record types: %s", strings.Join(others, "; "))
+	}
+	for _, t := range missing {
+		if !nameBased(t) {
+			log.Infof("clients cannot use the record type %s, which needs a -mtu of at least %d", typeName(t), leastMTU(t))
+		}
+	}
+	for _, d := range l.domains {
+		if d.spaces[dns.RRTypeCNAME] == nil {
+			log.Warnf("%s: the domain is too long for the record types with the data in a name, such as cname: they need one of at most %d characters", d, longestDomain(dns.RRTypeCNAME))
+		}
+	}
+}
 
 // watch looks at the file until done is closed.
 func (d *domains) watch(wireConfig turbotunnel.WireConfig, done <-chan struct{}) {
@@ -204,8 +299,8 @@ func (d *domains) look(wireConfig turbotunnel.WireConfig) {
 	for _, d := range removed {
 		log.Infof("domain removed: %s", d)
 	}
-	if list.longest.sizes.mtu(maxNameLen) != old.longest.sizes.mtu(maxNameLen) {
-		list.longest.sizes.log(list.longest.name)
+	if !maps.EqualFunc(list.least, old.least, func(a, b *answerSpace) bool { return a.sizes.mtu(maxNameLen) == b.sizes.mtu(maxNameLen) }) {
+		list.logSizes()
 	}
 }
 

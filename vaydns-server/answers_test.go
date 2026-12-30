@@ -47,7 +47,7 @@ func TestRecentAnswers(t *testing.T) {
 	}
 
 	// Nothing stays of a domain that has no questions any more.
-	other := new(tunnelDomain)
+	other := new(answerSpace)
 	answers.get(other, []byte("a"), start.Add(4*recentTime))
 	if len(answers.answers) != 1 || len(answers.answers[other]) != 1 {
 		t.Errorf("answers of %d domains", len(answers.answers))

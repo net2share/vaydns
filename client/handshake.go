@@ -16,6 +16,7 @@ import (
 	"github.com/xtaci/kcp-go/v5"
 
 	"github.com/net2share/vaydns/dns"
+	"github.com/net2share/vaydns/internal/recordtype"
 	"github.com/net2share/vaydns/noise"
 )
 
@@ -66,7 +67,8 @@ type ConnectError struct {
 	// if the connection to the resolver did not open.
 	Err error
 
-	reason string // if set, it is instead of a reason from the numbers
+	reason  string // if set, it is instead of a reason from the numbers
+	newType string // the record type, if servers before v0.4.0 do not know it
 }
 
 func (e *ConnectError) Error() string {
@@ -121,12 +123,16 @@ func (e *ConnectError) dnsReason() string {
 		reason string
 	}
 	var counts []string
+	nxdomain := "the domain or the record type is wrong, or the answers are forged"
+	if e.newType != "" {
+		nxdomain = fmt.Sprintf("the server is older than v0.4.0 and does not know the record type %s, the domain is wrong, or the answers are forged", e.newType)
+	}
 	for _, kind := range []struct {
 		n            int
 		name, reason string
 	}{
 		{e.SERVFAIL, "SERVFAIL", "the resolver gets no answer from the tunnel server, which may be down or blocked, or the domain is wrong"},
-		{e.NXDOMAIN, "NXDOMAIN", "the domain or the record type is wrong, or the answers are forged"},
+		{e.NXDOMAIN, "NXDOMAIN", nxdomain},
 		{e.REFUSED, "REFUSED", "the resolver refuses to work for this client or for this domain"},
 		{e.Other, "other", "the answers do not come from the tunnel server: they may be forged, the resolver does not support the record type, or the server is older than v0.3.0, which does not work with the record types a and aaaa"},
 	} {
@@ -248,7 +254,7 @@ func (s *pathStats) failed(err error) {
 	}
 }
 
-func newConnectError(s *pathStats, live *liveness, err error) *ConnectError {
+func newConnectError(s *pathStats, live *liveness, err error, server *TunnelServer) *ConnectError {
 	e := &ConnectError{
 		Answers:      int(s.answers.Load()),
 		Acknowledged: live.reached.Load(),
@@ -261,6 +267,9 @@ func newConnectError(s *pathStats, live *liveness, err error) *ConnectError {
 	}
 	if err := s.err.Load(); err != nil {
 		e.ResolverErr = *err
+	}
+	if t, err := server.rrType(); err == nil && (t == dns.RRTypeHTTPS || t == dns.RRTypePTR || recordtype.IsPrivate(t)) {
+		e.newType = strings.ToLower(strings.TrimSpace(server.RecordType))
 	}
 	return e
 }
@@ -341,7 +350,7 @@ func (t *Tunnel) createSession(ctx context.Context, tr *transport, mtu int, star
 		return err
 	})
 	if err != nil {
-		err = newConnectError(path, live, err)
+		err = newConnectError(path, live, err, &t.TunnelServer)
 		conn.Close()
 		return nil, err
 	}

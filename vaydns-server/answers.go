@@ -26,7 +26,7 @@ const (
 // gets lost or takes long, and may then accept only the answer to the last query.
 // So all of them get the same packets, and KCP drops what the client gets twice.
 type answer struct {
-	domain   *tunnelDomain
+	space    *answerSpace
 	question string
 	time     time.Time // of the first query
 
@@ -38,37 +38,37 @@ type answer struct {
 	before  int // how often the data was sent before, see clientPaths.sent
 }
 
-// recentAnswers finds the answers to recent questions. Each domain has its own, because an answer
-// may not fit below another one.
+// recentAnswers finds the answers to recent questions. Each answerSpace has its own, because an answer
+// may not fit into another one.
 type recentAnswers struct {
 	mu      sync.Mutex
-	answers map[*tunnelDomain]map[string]*answer
+	answers map[*answerSpace]map[string]*answer
 	queue   []*answer // the oldest one first
 }
 
 func newRecentAnswers() *recentAnswers {
-	return &recentAnswers{answers: make(map[*tunnelDomain]map[string]*answer)}
+	return &recentAnswers{answers: make(map[*answerSpace]map[string]*answer)}
 }
 
-// get returns the answer to question, which is the payload of a query below domain with
-// its ClientID, and whether it has been asked recently.
-func (r *recentAnswers) get(domain *tunnelDomain, question []byte, now time.Time) (*answer, bool) {
+// get returns the answer to question, which is the payload of a query in space with its
+// ClientID, and whether it has been asked recently.
+func (r *recentAnswers) get(space *answerSpace, question []byte, now time.Time) (*answer, bool) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	for len(r.queue) > 0 && now.Sub(r.queue[0].time) > recentTime {
 		r.removeOldest()
 	}
-	if a, ok := r.answers[domain][string(question)]; ok {
+	if a, ok := r.answers[space][string(question)]; ok {
 		return a, true
 	}
 	if len(r.queue) >= maxRecent {
 		r.removeOldest()
 	}
-	a := &answer{domain: domain, question: string(question), time: now}
-	answers := r.answers[domain]
+	a := &answer{space: space, question: string(question), time: now}
+	answers := r.answers[space]
 	if answers == nil {
 		answers = make(map[string]*answer)
-		r.answers[domain] = answers
+		r.answers[space] = answers
 	}
 	answers[a.question] = a
 	r.queue = append(r.queue, a)
@@ -76,18 +76,18 @@ func (r *recentAnswers) get(domain *tunnelDomain, question []byte, now time.Time
 }
 
 // has returns whether get has been called for a question recently.
-func (r *recentAnswers) has(domain *tunnelDomain, question []byte) bool {
+func (r *recentAnswers) has(space *answerSpace, question []byte) bool {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	return r.answers[domain][string(question)] != nil
+	return r.answers[space][string(question)] != nil
 }
 
 func (r *recentAnswers) removeOldest() {
 	oldest := r.queue[0]
-	answers := r.answers[oldest.domain]
+	answers := r.answers[oldest.space]
 	delete(answers, oldest.question)
-	if len(answers) == 0 { // the domain may not be on the list any more
-		delete(r.answers, oldest.domain)
+	if len(answers) == 0 { // its domain may not be on the list any more
+		delete(r.answers, oldest.space)
 	}
 	r.queue[0] = nil
 	r.queue = r.queue[1:]

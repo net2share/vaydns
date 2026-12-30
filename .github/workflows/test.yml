@@ -15,7 +15,7 @@ permissions:
 jobs:
   test:
     runs-on: ubuntu-26.04
-    timeout-minutes: 20
+    timeout-minutes: 30
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -41,7 +41,7 @@ jobs:
       - name: Test
         shell: bash # with pipefail
         run: |
-          go test -race -v ./... | tee "$RUNNER_TEMP/race.log"
+          go test -race -v -timeout 15m ./... | tee "$RUNNER_TEMP/race.log"
           again=$(sed -n 's/.*--- SKIP: \(TestPool[A-Za-z0-9_]*\).*/\1/p' "$RUNNER_TEMP/race.log" | sort -u | tr '\n' '|')
           if [ -n "$again" ]; then
             go test -race -v -count=1 -parallel 1 -run "^(${again%|})\$" ./client | tee "$RUNNER_TEMP/again.log"

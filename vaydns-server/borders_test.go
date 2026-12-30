@@ -29,7 +29,7 @@ func sendAgain(t *testing.T, data []byte, sizes *payloadSizes, nameLens ...int) 
 	for i, nameLen := range nameLens {
 		ttConn.WriteTo(packet, id)
 		resp, _ := responseFor(queryWithName(t, nil, nameLen), testDomain)
-		answer, _ := answers.get(&tunnelDomain{testDomain, sizes}, []byte{byte(i)}, time.Now())
+		answer, _ := answers.get(&answerSpace{testDomain, sizes}, []byte{byte(i)}, time.Now())
 		ch := make(chan *record, 1)
 		ch <- &record{Resp: resp, Addr: turbotunnel.DummyAddr{}, ClientID: id, Answer: answer, Size: maxUDPPayload}
 		close(ch)
@@ -69,7 +69,7 @@ func TestOtherBorders(t *testing.T) {
 		{102, 102, 300, 2, 2},
 		{102, 102, 800, 1, 1},
 	} {
-		sizes := newPayloadSizes(testDomain)
+		sizes := sizesBelow(testDomain)
 		data := make([]byte, sizes[test.nameLen]-2-kcp.IKCP_OVERHEAD-test.less)
 		rand.NewChaCha8([32]byte{1}).Read(data)
 		for i := range data {
@@ -107,7 +107,7 @@ func TestOtherBorders(t *testing.T) {
 // A row can also have the length of the strings as its first or last byte, so that a border before
 // or after the other two makes it.
 func TestBordersInRow(t *testing.T) {
-	sizes := newPayloadSizes(testDomain)
+	sizes := sizesBelow(testDomain)
 	for _, size := range []int{100, sizes[102] - 2 - kcp.IKCP_OVERHEAD} {
 		data := make([]byte, size)
 		rand.NewChaCha8([32]byte{2}).Read(data)
@@ -130,12 +130,12 @@ func TestBordersInRow(t *testing.T) {
 
 // The response fits, whatever the resolver accepts and however much data there is.
 func TestOtherBordersFit(t *testing.T) {
-	sizes := newPayloadSizes(testDomain)
+	sizes := sizesBelow(testDomain)
 	for _, limit := range []int{700, 1000, 1100, maxUDPPayload, 4096} {
 		for n := 300; n <= sizes[102]; n++ {
 			for _, before := range []int{1, 2, 3, 4, 6, 7} {
 				resp, _ := responseFor(queryWithName(t, nil, 102), testDomain)
-				rec := &record{Resp: resp, Size: limit, Answer: &answer{domain: &tunnelDomain{testDomain, sizes}, payload: make([]byte, n), before: before}}
+				rec := &record{Resp: resp, Size: limit, Answer: &answer{space: &answerSpace{testDomain, sizes}, payload: make([]byte, n), before: before}}
 				usual, err := rec.response(rec.Answer.payload, testDomain)
 				if err != nil {
 					t.Fatal(err)

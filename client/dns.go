@@ -18,6 +18,7 @@ import (
 	"github.com/net2share/vaydns/dns"
 	"github.com/net2share/vaydns/internal/datagram"
 	"github.com/net2share/vaydns/internal/kcpcheck"
+	"github.com/net2share/vaydns/internal/recordtype"
 	"github.com/net2share/vaydns/internal/survive"
 	"github.com/net2share/vaydns/turbotunnel"
 )
@@ -463,7 +464,7 @@ func tunnelPayload(resp *dns.Message, domain dns.Name, rrType uint16) ([]byte, e
 	var payload []byte
 	var err error
 	switch rrType {
-	case dns.RRTypeNULL, dns.RRTypePRIVATE:
+	case dns.RRTypeNULL:
 		payload, err = dns.DecodeRDataNULL(answer.Data)
 	case dns.RRTypeCAA:
 		payload, err = dns.DecodeRDataCAA(answer.Data)
@@ -478,7 +479,11 @@ func tunnelPayload(resp *dns.Message, domain dns.Name, rrType uint16) ([]byte, e
 	case dns.RRTypeSRV:
 		payload, err = dns.DecodeRDataSRV(answer.Data, domain)
 	default:
-		payload, err = dns.DecodeRDataTXT(answer.Data)
+		if recordtype.IsPrivate(rrType) {
+			payload, err = dns.DecodeRDataNULL(answer.Data)
+		} else {
+			payload, err = dns.DecodeRDataTXT(answer.Data)
+		}
 	}
 	if err != nil {
 		return nil, errNoTunnelAnswer

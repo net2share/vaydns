@@ -107,6 +107,7 @@ If it does not work:
 - When the client has reached the server, both logs say `session … ready`. If not, the log of the client says after about 15 seconds what to check.
 - Try the address of the server instead of a resolver, as in step 3. If that works, the fault is in the DNS zone, port 53 or the resolver.
 - Try another resolver. Some take only [short names](#qname-constraints).
+- Try another [record type](#record-types) on the client, for example `-record-type https`, in case the network filters TXT records.
 - If small requests work, but downloads stop, use a smaller [`-mtu`](#payload-sizes) on the server, for example `512`.
 
 ### Files for OpenWrt
@@ -275,13 +276,13 @@ If your program speaks our message format itself: the description of the new one
 | `-gen-key`           | Generate a new keypair and exit                                   | —          |
 | `-pubkey-file PATH`  | With `-gen-key`, write the public key to this file                | —          |
 | `-force`             | With `-gen-key`, replace key files that exist and are not empty   | `false`    |
-| `-mtu N`             | Largest DNS response in bytes, at most 4096. See [Payload sizes](#payload-sizes). The smallest value depends on the [record type](#record-types). | `1232`     |
+| `-mtu N`             | Largest DNS response in bytes, at most 4096. See [Payload sizes](#payload-sizes). At least `377`; some [record types](#record-types) need more. | `1232`     |
 | `-idle-timeout D`    | Session idle timeout, the same as on the clients                  | `10s`      |
 | `-keepalive D`       | Keepalive ping interval, the same as on the clients. Must be less than `-idle-timeout`. `0` means the default. | `2s`      |
 | `-fallback ADDR`     | UDP endpoint to forward non-DNS packets to (e.g. `127.0.0.1:8888`), for at most 4096 senders at a time: when one more comes, the one that has been silent the longest is dropped | —          |
 | `-dnstt-compat`      | [Deprecated](#moving-to-v05). Use original dnstt wire format (8-byte ClientID, padding prefixes). Also changes some defaults, see [below](#what--dnstt-compat-changes). | `false`    |
 | `-clientid-size N`   | [Deprecated](#moving-to-v05), but works as before in v0.4. Accept only clients with this ClientID size in bytes. Normally, leave it out. With many users, set `4`, see [Client IDs](#client-ids). No effect with `-dnstt-compat`. | `4` and `2` |
-| `-record-type TYPE`  | DNS record type for downstream data: `txt`, `null`, `cname`, `a`, `aaaa`, `mx`, `ns`, `srv`, `caa`, `private`, `https`, `ptr`. Must match the client, see [Record types](#record-types). With `-dnstt-compat`, it is always `txt`. | `txt`      |
+| `-record-type TYPE`  | [Deprecated](#record-types): leave it out, then the server answers all record types, each client with its own. With it, the server answers only this one, and the clients must use the same. With `-dnstt-compat`, it is always `txt`. | all types  |
 | `-queue-size N`      | Packet queue size for transport and DNS layers, at least 32       | `512`      |
 | `-kcp-window-size N` | KCP send/receive window size in packets (0 = queue-size/2). Must be <= queue-size. A smaller one helps small requests beside downloads, see [Queue and KCP tuning](#queue-and-kcp-tuning). | `0`        |
 | `-queue-overflow MODE` | Queue overflow behavior: `drop` (silent discard) or `block` (backpressure) | `drop`     |
@@ -459,7 +460,7 @@ The client logs how much fits into a query as `effective MTU`. It must be at lea
 | `-rps N`           | Rate limit outgoing DNS queries per second (0 = unlimited). After a pause, it can send the queries of one second at once. For resolvers that block clients above a limit, or stop answering for a domain, see *Limits of public resolvers* above. Below 5, even small requests can take many seconds or fail. | `0`             |
 | `-dnstt-compat`    | [Deprecated](#moving-to-v05). Use original dnstt wire format (8-byte ClientID, padding prefixes). Also changes some defaults, see [below](#what--dnstt-compat-changes). | `false`         |
 | `-clientid-size N` | [Deprecated](#moving-to-v05), but works as before in v0.4. ClientID size in bytes. Normally, leave it out: `0` means 4, or 2 if the server does not understand 4, as before v0.3.0 (see [Client IDs](#client-ids)). No effect with `-dnstt-compat`. | `0`             |
-| `-record-type TYPE` | DNS record type for downstream data: `txt`, `null`, `cname`, `a`, `aaaa`, `mx`, `ns`, `srv`, `caa`, `private`, `https`, `ptr`. Must match the server, see [Record types](#record-types). | `txt`           |
+| `-record-type TYPE` | DNS record type for downstream data: `txt`, `null`, `cname`, `a`, `aaaa`, `mx`, `ns`, `srv`, `caa`, `private`, `https`, `ptr`, or a number from `65280` to `65534`. Servers since v0.4.0 answer all of them, older ones only their own `-record-type`, see [Record types](#record-types). | `txt`           |
 | `-utls SPEC`       | TLS fingerprint distribution (see below)                   | weighted random |
 | `-log-level LEVEL` | Log level: debug, info, warning, error                     | `info`          |
 | `-v`               | Print the version and exit                                 | —               |
@@ -492,7 +493,7 @@ The fingerprints `iOS`, `iOS_13`, `iOS_14`, `Safari`, and `Safari_16` do not wor
 - BIND 9.11 mixes up the queries of a connection when it gets more than 23 at a time. With `-tcp`, this disturbs a transfer for some seconds, until the client sends fewer.
 - With `-tcp`, Unbound (1.26) holds back an answer until the one before has arrived, so small requests take one more round trip to the resolver.
 - BIND 9.11 accepts only 512 bytes over UDP at first and after lost packets. Open TCP port 53 of the server for it: without TCP, small requests can then take more than a second.
-- `-record-type ns` behind BIND 9.18 or 9.20 needs `-max-num-labels 1` on the client, which more than halves the upload speed.
+- `-record-type ns` behind BIND 9.18 or 9.20 needs `-max-num-labels 1` on the client if the server is older than v0.4.0 or has a `-record-type` itself. This more than halves the upload speed.
 - `-record-type caa` does not work through CoreDNS and AdGuard dnsproxy, because they remove backslashes from the data. Use `https`, `null` or `private` there.
 - OpenDNS answers about half of the queries for `null` and `private` without data. The client asks again, so these types work there, but slowly. `txt`, `https` and `cname` have no such problem.
 - After the server was down for some minutes, Unbound can take another ten minutes until it asks the server again. BIND does so within seconds, and Knot Resolver too if TCP port 53 of the server is open.
@@ -613,7 +614,7 @@ Downstream (server → client), it depends on the size of the responses, which `
 
 A resolver that accepts less gets the larger responses over TCP, which is slower. If TCP port 53 cannot be opened, use `-mtu 512` for clients behind such resolvers.
 
-Every response repeats the name of its query, and the server leaves room for the longest possible name. So with the default settings, responses have at most about 1080 bytes. With `txt`, data that is sent for the third time or more often can take all of `-mtu`, see [Wire protocol differences](#wire-protocol-differences). With a `-mtu` of `512` or less, the server uses the room that shorter names leave: with the default `-max-qname-len`, a packet then has 367 bytes instead of 215. This is not so for `cname`, `ns`, `mx`, `srv` and `ptr`.
+Every response repeats the name of its query, and the server leaves room for the longest possible name. So with the default settings, responses have at most about 1080 bytes. With `txt`, data that is sent for the third time or more often can take all of `-mtu`, see [Wire protocol differences](#wire-protocol-differences). With a `-mtu` of `512` or less, the server uses the room that shorter names leave: with the default `-max-qname-len`, a packet then has 362 bytes instead of 209. This is not so for `cname`, `ns`, `mx`, `srv` and `ptr`.
 
 ## dnstt compatibility
 
@@ -649,22 +650,31 @@ The record type is always `txt`, because dnstt knows no other. `-clientid-size` 
 
 ### Record types
 
-The server can put its data into different DNS records. Client and server must use the same `-record-type`. The default is `txt`. With `null`, `caa`, `private` and `https`, it has the most room for data, and it is the only one that dnstt and VayDNS before v0.2.4 know. If TXT records do not get through, try `https` first, because browsers ask for it too, then `null` or `private`. Take `ptr` or `cname` only if these fail: they carry much less data.
+The server can put its data into different DNS records. The client chooses the type with `-record-type`, by default `txt`. The server answers all types at the same time, each client with its own. So if a network blocks one type, only the client needs another setting.
+
+If TXT records do not get through, try `https` first, because browsers ask for it too, then `null` or `private`. Take `ptr` or `cname` only if these fail: they carry much less data.
 
 | Type | How the data is stored | Bytes in a packet | Smallest `-mtu` |
 | ---- | ---------------------- | ----------------- | --------------- |
-| `txt` | in one TXT record | 932 | 377 |
-| `null` | in one NULL record, without any encoding. Some resolvers do not pass on NULL records. | 936 | 376 |
+| `txt` | in one TXT record | 929 | 377 |
+| `null` | in one NULL record, without any encoding. Some resolvers do not pass on NULL records. | 929 | 377 |
 | `caa` | in the value of one CAA record with the property `issue` | 929 | 383 |
-| `private` | in one record of the type 65399, one of those for private use, without any encoding. Some resolvers may not pass it on. | 936 | 376 |
+| `private` | in one record of the type 65399, one of those for private use, without any encoding. Some resolvers may not pass it on. | 929 | 377 |
+| a number from `65280` to `65534` | as with `private`, in a record of the type with this number. If a network blocks 65399, another number may work. | 929 | 377 |
 | `https` | in a parameter for private use (`key65280`) of one HTTPS record, the type that browsers ask for before they open a website | 929 | 383 |
 | `aaaa` | in up to 100 numbered AAAA records with 15 bytes each | 491, up to 1496 with a larger `-mtu` | 450 |
 | `a` | in up to 100 numbered A records with 3 bytes each | 173, up to 296 with a larger `-mtu` | 730 |
 | `cname`, `ns`, `mx`, `srv`, `ptr` | in a name below the tunnel domain | 145 with `t.example.com`, less with longer domains | about 400, or 554 if clients set a larger `-max-qname-len` |
 
-The bytes in a packet are those with the default `-mtu`; the server logs them as `effective MTU`. With `cname`, `ns`, `mx`, `srv` and `ptr`, a larger `-mtu` makes no difference, and the tunnel domain can have up to 118 characters. If the server has several domains, the longest one counts for all.
+The bytes in a packet are those with the default `-mtu`; the server logs them as `effective MTU`. Some of the types with 929 have room for up to 7 bytes more. They have the same size so that later clients can use several of them in one session. With `cname`, `ns`, `mx`, `srv` and `ptr`, a larger `-mtu` makes no difference, and the tunnel domain can have up to 118 characters. If the server has several domains, the longest one counts for all.
 
-> **Compatibility:** The types `a` and `aaaa` need v0.3.0 or later on both sides, because resolvers change the order of the records and older versions could not restore it. The types `private`, `https` and `ptr` need v0.4.0 or later on both sides.
+If `-mtu` is too small or the domain too long for a type, the server answers only the others, and logs which ones clients cannot use. Below 377, it does not start.
+
+Connecting with `a` or `ns` takes one to two seconds, and longer when queries get lost. Some resolvers ask for these types by themselves, so the server waits for a few queries until it is sure that they are from a client.
+
+> **Compatibility:** The types `a` and `aaaa` need v0.3.0 or later on both sides, because resolvers change the order of the records and older versions could not restore it. The types `private`, `https` and `ptr`, and the numbers, need v0.4.0 or later on both sides. Servers before v0.4.0 answer only one type, that of their own `-record-type`, by default `txt`. dnstt and VayDNS before v0.2.4 know only `txt`.
+
+> **Deprecated:** `-record-type` on the server still limits it to one type. Leave it out: clients with that type go on working, and others can use another one. Set it only if a type does not work without it. With `a`, `aaaa` and `ns`, that can happen when many queries with other types arrive for the names of a client, for example because its resolver sends them by itself. We know of no resolver that sends so many. All other types keep working.
 
 ### Client IDs
 

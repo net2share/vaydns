@@ -82,8 +82,8 @@ func TestDomainList(t *testing.T) {
 			}
 			continue
 		}
-		if list.String() != test.expected || list.longest.name.String() != test.longest {
-			t.Errorf("%q: %v, the longest is %v, expected %v and %v", test.names, list, list.longest, test.expected, test.longest)
+		if longest := list.least[dns.RRTypeCNAME].domain; list.String() != test.expected || longest.String() != test.longest {
+			t.Errorf("%q: %v, the longest is %v, expected %v and %v", test.names, list, longest, test.expected, test.longest)
 		}
 	}
 
@@ -331,7 +331,7 @@ func TestAnswersBelowDomains(t *testing.T) {
 			question := byte(0)
 			for _, name := range names {
 				// What fits below the longest one fits below all.
-				p := packet(1, d.mtu(maxNameLen))
+				p := packet(1, d.mtu([]uint16{recordType}, maxNameLen))
 				ttConn.WriteTo(p, id)
 				question++
 				if got := ask(name, question); !bytes.Equal(got, withLength(p)) {
@@ -341,7 +341,7 @@ func TestAnswersBelowDomains(t *testing.T) {
 					t.Errorf("below %s: the repeated query has another answer", name)
 				}
 				// Below each one, there is as much as fits there.
-				p = packet(2, d.current.Load().get(name).sizes.mtu(maxNameLen))
+				p = packet(2, d.current.Load().get(name).spaces[recordType].sizes.mtu(maxNameLen))
 				ttConn.WriteTo(p, id)
 				question++
 				if got := ask(name, question); !bytes.Equal(got, withLength(p)) {
@@ -361,7 +361,7 @@ func TestAnswersBelowDomains(t *testing.T) {
 			}
 
 			// A packet from before the longest domain was added cannot go out below it. Those behind it do.
-			if most := d.current.Load().get(names[0]).sizes.mtu(maxNameLen); nameBased(recordType) {
+			if most := d.current.Load().get(names[0]).spaces[recordType].sizes.mtu(maxNameLen); nameBased(recordType) {
 				ttConn.WriteTo(packet(5, most), id)
 				ttConn.WriteTo(second, id)
 				question++
@@ -499,10 +499,10 @@ func TestSessionChangesDomain(t *testing.T) {
 			transfer("at first")
 			use(other)
 			transfer("below the other domain")
-			before := d.mtu(maxNameLen)
+			before := d.mtu([]uint16{recordType}, maxNameLen)
 			f.set(short, other, longest)
 			uses("[" + short + " " + other + " " + longest + "]")
-			if after := d.mtu(maxNameLen); (after < before) != nameBased(recordType) {
+			if after := d.mtu([]uint16{recordType}, maxNameLen); (after < before) != nameBased(recordType) {
 				t.Errorf("packets of %d bytes, before %d", after, before)
 			}
 			transfer("with a longer domain on the list")
@@ -582,7 +582,7 @@ func TestPacketsAfterLongerDomain(t *testing.T) {
 				t.Fatal(err)
 			}
 			mu.Lock()
-			if expected := d.mtu(maxNameLen) - fillerLen; largest != expected {
+			if expected := d.mtu([]uint16{recordType}, maxNameLen); largest != expected {
 				t.Errorf("names of %d octets, %v: the largest packet has %d bytes, expected %d", maxQnameLen, list, largest, expected)
 			}
 			mu.Unlock()

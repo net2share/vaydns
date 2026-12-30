@@ -8,7 +8,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"strconv"
 	"strings"
+
+	"github.com/net2share/vaydns/internal/recordtype"
 )
 
 // The maximum number of DNS name compression pointers we are willing to follow.
@@ -81,7 +84,8 @@ const (
 )
 
 // ParseRecordType converts a record type string ("txt", "cname", "a", etc.)
-// to the corresponding RR type constant. Returns an error for unknown types.
+// to the corresponding RR type constant. A type for private use can also be a
+// number from 65280 to 65534. Returns an error for unknown types.
 func ParseRecordType(s string) (uint16, error) {
 	switch strings.ToLower(s) {
 	case "txt":
@@ -109,7 +113,10 @@ func ParseRecordType(s string) (uint16, error) {
 	case "ptr":
 		return RRTypePTR, nil
 	default:
-		return 0, fmt.Errorf("unknown record type %q: must be one of: txt, cname, null, a, aaaa, mx, ns, srv, caa, private, https, ptr", s)
+		if n, err := strconv.ParseUint(s, 10, 16); err == nil && recordtype.IsPrivate(uint16(n)) {
+			return uint16(n), nil
+		}
+		return 0, fmt.Errorf("unknown record type %q: must be one of: txt, cname, null, a, aaaa, mx, ns, srv, caa, private, https, ptr, or a number for private use from %d to %d", s, recordtype.FirstPrivate, recordtype.LastPrivate)
 	}
 }
 

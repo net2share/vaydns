@@ -382,7 +382,7 @@ func ExampleTunnel_settings() {
 	ts.MaxNumLabels = 2     // label count constraint
 	ts.RPS = 200            // rate limit queries/second
 	ts.MTU = 40             // most data in a query, if less than fits (at least 25)
-	ts.RecordType = "cname" // DNS record type for downstream data: txt, null, cname, a, aaaa, mx, ns, srv, caa, private, https, ptr (default: "txt")
+	ts.RecordType = "cname" // DNS record type for downstream data: txt, null, cname, a, aaaa, mx, ns, srv, caa, private, https, ptr, or 65280 to 65534 (default: "txt")
 
 	// Session options
 	t.IdleTimeout = 10 * time.Second // the same as on the server

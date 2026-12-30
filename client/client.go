@@ -280,7 +280,8 @@ type TunnelServer struct {
 
 	// RecordType selects the DNS record type for downstream data.
 	// Supported values: "txt" (default), "null", "cname", "a", "aaaa", "mx", "ns",
-	// "srv", "caa", "private", "https", "ptr". With DnsttCompat, it is always "txt".
+	// "srv", "caa", "private", "https", "ptr", or the number of a type for private use
+	// from "65280" to "65534"; "private" is 65399. With DnsttCompat, it is always "txt".
 	RecordType string
 }
 
