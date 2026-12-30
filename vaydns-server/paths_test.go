@@ -6,6 +6,7 @@ import (
 	"io"
 	"net"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/net2share/vaydns/dns"
@@ -105,6 +106,7 @@ func TestClientPaths(t *testing.T) {
 		overTCP(1104, 0) // one that was still under way
 		small(id, 1104, false, test.works)
 		paths.clients.Delete(id)
+		paths.recent = [numSendLoops]recentPath{}
 	}
 
 	// Queries that are still under way are not missing.
@@ -124,6 +126,7 @@ func TestClientPaths(t *testing.T) {
 
 	// Those for responses after the end of the count do not make up for others.
 	paths.clients.Delete(id)
+	paths.recent = [numSendLoops]recentPath{}
 	paths.full(id, at(1300))
 	overTCP(1300, 0)
 	for i := range 26 {
@@ -142,6 +145,7 @@ func TestClientPaths(t *testing.T) {
 	// Even if TCP works, repeated queries for smaller responses are late, and new questions as
 	// long as they are only a few.
 	paths.clients.Delete(id)
+	paths.recent = [numSendLoops]recentPath{}
 	paths.full(id, at(1400))
 	overTCP(1400, 0)
 	count := func(n int, isFull, repeated bool) (late int) {
@@ -412,4 +416,27 @@ func TestRoundTrip(t *testing.T) {
 		binary.BigEndian.PutUint16(p, uint16(max(n-2, 0)))
 		paths.sent("cd", p[:max(n, 2)], at(0))
 	}
+}
+
+// get does not look in the table each time, but an active client stays there, and one with the same
+// sendLoop is another one.
+func TestRecentPaths(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const id = turbotunnel.ClientID("ab")
+		other := turbotunnel.ClientID("0")
+		for i := 1; sendLoopOf(other) != sendLoopOf(id); i++ {
+			other = turbotunnel.ClientID(fmt.Sprint(i))
+		}
+		paths := newClientPaths(nil)
+		for start := time.Now(); time.Since(start) < tcpWorksTime+time.Minute; time.Sleep(50 * time.Millisecond) {
+			paths.query(id, 100)
+		}
+		paths.query(other, 50) // also removes those that have left
+		if n := paths.longestName(other); n != 50 {
+			t.Errorf("the longest name of another client has %d bytes", n)
+		}
+		if n := paths.longestName(id); n != 100 {
+			t.Errorf("the longest name of an active client has %d bytes", n)
+		}
+	})
 }
