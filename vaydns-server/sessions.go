@@ -304,6 +304,9 @@ type sessionTable struct {
 	// mtu returns the size of KCP packets that fit into the responses to all queries
 	// of a client so far. If it is nil, sessions keep the size that they start with.
 	mtu func(turbotunnel.ClientID) int
+	// anyName is whether that size is right before the names of the client are known. With cname,
+	// ns, mx and srv, it depends only on the longest domain, which can change at any time.
+	anyName bool
 
 	// The constants of the same names, which tests shorten.
 	sessionEndTimeout, finishedTimeout time.Duration
@@ -642,12 +645,15 @@ func (c *sessionConn) Read(p []byte) (int, error) {
 // Write makes the packets for p as large as the names of the client allow. They get
 // smaller again only if one of its queries has a longer name after all. Packets that are
 // too large by then wait for a query with a shorter name, such as a poll.
+//
+// With cname, ns, mx and srv, they also get smaller when a longer domain is added. Those from
+// before still fit below the domain that the client has used.
 func (c *sessionConn) Write(p []byte) (int, error) {
 	c.writeOnce.Do(func() { c.writeErr = c.sessions.accept(c.UDPSession) })
 	if c.writeErr != nil {
 		return 0, c.writeErr
 	}
-	if addr, ok := c.RemoteAddr().(sessionAddr); ok && c.fullPacket.Load() && c.sessions.mtu != nil {
+	if addr, ok := c.RemoteAddr().(sessionAddr); ok && c.sessions.mtu != nil && (c.fullPacket.Load() || c.sessions.anyName) {
 		if mtu := c.sessions.mtu(addr.clientID); c.mtu == 0 || mtu < c.mtu {
 			c.mtu = mtu
 			c.SetMtu(mtu)

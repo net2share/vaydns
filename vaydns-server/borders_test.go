@@ -29,12 +29,12 @@ func sendAgain(t *testing.T, data []byte, sizes *payloadSizes, nameLens ...int) 
 	for i, nameLen := range nameLens {
 		ttConn.WriteTo(packet, id)
 		resp, _ := responseFor(queryWithName(t, nil, nameLen), testDomain)
-		answer, _ := answers.get([]byte{byte(i)}, time.Now())
+		answer, _ := answers.get(&tunnelDomain{testDomain, sizes}, []byte{byte(i)}, time.Now())
 		ch := make(chan *record, 1)
 		ch <- &record{Resp: resp, Addr: turbotunnel.DummyAddr{}, ClientID: id, Answer: answer, Size: maxUDPPayload}
 		close(ch)
 		var conn messages
-		if err := sendLoop(&conn, paths, ttConn, newSessionTable(time.Minute), ch, sizes, testDomain); err != nil {
+		if err := sendLoop(&conn, paths, ttConn, newSessionTable(time.Minute), ch); err != nil {
 			t.Fatal(err)
 		}
 		message, err := dns.MessageFromWireFormat(conn.sent[0])
@@ -135,7 +135,7 @@ func TestOtherBordersFit(t *testing.T) {
 		for n := 300; n <= sizes[102]; n++ {
 			for _, before := range []int{1, 2, 3, 4, 6, 7} {
 				resp, _ := responseFor(queryWithName(t, nil, 102), testDomain)
-				rec := &record{Resp: resp, Size: limit, Answer: &answer{payload: make([]byte, n), before: before, room: sizes[102]}}
+				rec := &record{Resp: resp, Size: limit, Answer: &answer{domain: &tunnelDomain{testDomain, sizes}, payload: make([]byte, n), before: before}}
 				usual, err := rec.response(rec.Answer.payload, testDomain)
 				if err != nil {
 					t.Fatal(err)

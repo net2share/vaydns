@@ -53,7 +53,7 @@ func newFilteredServer(t *testing.T, privkey []byte, size int, filter *segmentFi
 	}
 	t.Cleanup(func() { dnsConn.Close() })
 	goRun(t, dnsConn, func() {
-		run(privkey, dns.Name{[]byte("t"), []byte("example"), []byte("com")}, upstream.Addr().String(), filteredConn{dnsConn, filter}, nil, nil,
+		run(privkey, oneDomain(dns.Name{[]byte("t"), []byte("example"), []byte("com")}), upstream.Addr().String(), filteredConn{dnsConn, filter}, nil, nil,
 			defaultIdleTimeout, defaultKeepAlive, 100, 100, turbotunnel.QueueOverflowDrop, turbotunnel.WireConfig{ClientIDSize: size})
 	})
 	return dnsConn.LocalAddr().String()

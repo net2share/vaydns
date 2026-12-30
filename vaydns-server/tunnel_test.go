@@ -90,7 +90,7 @@ func startServerWith(t *testing.T, privkey []byte, idleTimeout time.Duration, se
 		t.Fatal(err)
 	}
 	goRun(t, dnsConn, func() {
-		run(privkey, domain, upstream.Addr().String(), dnsConn, nil, nil, idleTimeout, min(defaultKeepAlive, idleTimeout/5),
+		run(privkey, oneDomain(domain), upstream.Addr().String(), dnsConn, nil, nil, idleTimeout, min(defaultKeepAlive, idleTimeout/5),
 			100, 100, turbotunnel.QueueOverflowDrop, turbotunnel.WireConfig{})
 	})
 	return dnsConn.LocalAddr().String()

@@ -39,7 +39,7 @@ func TestStartMemory(t *testing.T) {
 	var before, after runtime.MemStats
 	runtime.ReadMemStats(&before)
 	goRun(t, server, func() {
-		run(make([]byte, 32), testDomain, "127.0.0.1:9", server, nil, nil, defaultIdleTimeout, defaultKeepAlive,
+		run(make([]byte, 32), oneDomain(testDomain), "127.0.0.1:9", server, nil, nil, defaultIdleTimeout, defaultKeepAlive,
 			turbotunnel.QueueSize, turbotunnel.QueueSize/2, turbotunnel.DefaultQueueOverflowMode, turbotunnel.WireConfig{})
 	})
 	if _, err := conn.Write(query); err != nil {

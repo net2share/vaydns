@@ -15,6 +15,19 @@ import (
 
 var testDomain = dns.Name{[]byte("t"), []byte("test")}
 
+// oneDomain returns the domains of a server that has only this one. The sizes are for the present
+// values of maxUDPPayload and recordType.
+func oneDomain(name dns.Name) *domains {
+	only, d := &tunnelDomain{name, newPayloadSizes(name)}, new(domains)
+	d.current.Store(&domainList{[]*tunnelDomain{only}, only})
+	return d
+}
+
+// emptyAnswer returns an answer without data to a question below testDomain.
+func emptyAnswer() *answer {
+	return &answer{domain: oneDomain(testDomain).current.Load().longest}
+}
+
 // testQuery is a query with payload in a name of the full length.
 func testQuery(t *testing.T, payload []byte) []byte {
 	t.Helper()
@@ -73,7 +86,7 @@ func TestRecvLoopTellsSessionsApart(t *testing.T) {
 	defer ttConn.Close()
 	ch := make(chan *record, 8)
 	goRun(t, server, func() {
-		recvLoop(testDomain, server, ttConn, newRecentAnswers(), newClientPaths(nil), newShortNames(), ch, nil, &ServerStats{}, turbotunnel.WireConfig{ClientIDSize: 2})
+		recvLoop(oneDomain(testDomain), server, ttConn, newRecentAnswers(), newClientPaths(nil), newShortNames(), ch, nil, &ServerStats{}, turbotunnel.WireConfig{ClientIDSize: 2})
 	})
 	for _, conv := range []uint32{7, 8} {
 		packet := firstPacket(conv)
@@ -107,7 +120,7 @@ func TestSendLoopRepeats(t *testing.T) {
 	sessions.handovers[id] = &handover{packets: [][]byte{tooLarge, repeated, repeated}, until: time.Now().Add(time.Minute)}
 	ch := make(chan *record, 8)
 	defer close(ch)
-	go sendLoop(server, newClientPaths(nil), ttConn, sessions, ch, sizes, testDomain)
+	go sendLoop(server, newClientPaths(nil), ttConn, sessions, ch)
 
 	// ask returns the packets of one response, and how long it took.
 	ask := func() (packets []string, took time.Duration) {
@@ -118,7 +131,7 @@ func TestSendLoopRepeats(t *testing.T) {
 		}
 		resp, _ := responseFor(&query, testDomain)
 		start := time.Now()
-		ch <- &record{Resp: resp, Addr: client.LocalAddr(), ClientID: id, Answer: &answer{}, Size: maxUDPPayload}
+		ch <- &record{Resp: resp, Addr: client.LocalAddr(), ClientID: id, Answer: emptyAnswer(), Size: maxUDPPayload}
 		buf := make([]byte, 4096)
 		client.SetReadDeadline(time.Now().Add(20 * time.Second))
 		n, err := client.Read(buf)

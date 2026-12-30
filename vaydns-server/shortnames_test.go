@@ -48,7 +48,7 @@ func (r *testResolver) resolve(labels int) bool {
 	for range 4 {
 		r.tries++
 		if r.query(name) {
-			r.names.isWhole(name, r.addr(), *r.now)
+			r.names.isWhole(nil, name, r.addr(), *r.now)
 			*r.now = r.now.Add(r.rtt)
 			if r.number%3 == 0 { // Unbound does that
 				r.query(name)
@@ -72,7 +72,7 @@ func (r *testResolver) query(name dns.Name) bool {
 		if until, ok := r.denied[short.String()]; ok && r.now.Before(until) {
 			continue // Unbound skips what it knows
 		}
-		exists := r.names.exists(short, r.qtype, r.addr(), *r.now)
+		exists := r.names.exists(nil, short, r.qtype, r.addr(), *r.now)
 		*r.now = r.now.Add(r.rtt)
 		if exists {
 			r.nodata++
@@ -93,7 +93,7 @@ func TestShortNamesTwoLabels(t *testing.T) {
 			r.sure = true
 			for i := range 2000 {
 				if i%10 == 9 { // the answer gets lost, and the client gives up
-					r.names.exists(dns.Name{fmt.Appendf(nil, "lost%d", i)}, r.qtype, r.addr(), *r.now)
+					r.names.exists(nil, dns.Name{fmt.Appendf(nil, "lost%d", i)}, r.qtype, r.addr(), *r.now)
 				}
 				if !r.resolve(1+i%2) || r.tries != 1 || len(r.names.denied.names) > 0 {
 					t.Fatalf("strict %v, %v, name %d: %d queries of the client, %d short names do not exist", strict, rtt, i, r.tries, len(r.names.denied.names))
@@ -111,7 +111,7 @@ func TestShortNamesNormalResolver(t *testing.T) {
 			r := newTestResolver(rtt, false)
 			for i := range 1000 {
 				if i%10 == 9 { // the answer gets lost, and the client gives up
-					r.names.exists(dns.Name{fmt.Appendf(nil, "lost%d", i)}, r.qtype, r.addr(), *r.now)
+					r.names.exists(nil, dns.Name{fmt.Appendf(nil, "lost%d", i)}, r.qtype, r.addr(), *r.now)
 				}
 				if !r.resolve(labels) || r.tries != 1 || r.nodata != 0 && labels > 1 && i > 0 {
 					t.Fatalf("%v, name %d with %d labels: %d queries of the client, %d short names exist", rtt, i, labels, r.tries, r.nodata)
@@ -131,7 +131,7 @@ func TestShortNamesStrictResolver(t *testing.T) {
 			slow, later := 0, 0
 			for i := range n {
 				// A client has several queries under way.
-				r.names.exists(dns.Name{fmt.Appendf(nil, "poll%d", i)}, r.qtype, r.addr(), *r.now)
+				r.names.exists(nil, dns.Name{fmt.Appendf(nil, "poll%d", i)}, r.qtype, r.addr(), *r.now)
 				if ok := r.resolve(labels); !ok || r.tries > 1 {
 					slow++
 					if r.now.Sub(start) > 12*time.Second {
@@ -198,7 +198,7 @@ func TestShortNames(t *testing.T) {
 				prefix = append(prefix, []byte(label))
 			}
 		}
-		if got := s.exists(prefix, dns.RRTypeNS, addr, now); got != expected {
+		if got := s.exists(nil, prefix, dns.RRTypeNS, addr, now); got != expected {
 			t.Errorf("%q exists for %v: %v, expected %v", name, addr, got, expected)
 		}
 	}
@@ -207,7 +207,7 @@ func TestShortNames(t *testing.T) {
 		for _, label := range strings.Split(name, ".") {
 			prefix = append(prefix, []byte(label))
 		}
-		s.isWhole(prefix, a, now)
+		s.isWhole(nil, prefix, a, now)
 	}
 	// noWhole lets the resolver ask for the same name again, but not for the whole
 	// one.
@@ -469,7 +469,7 @@ func TestShortNames(t *testing.T) {
 	begin()
 	for i := range 10 {
 		for range 2 {
-			if s.exists(dns.Name{fmt.Append(nil, i)}, dns.RRTypeA, a, now) {
+			if s.exists(nil, dns.Name{fmt.Append(nil, i)}, dns.RRTypeA, a, now) {
 				t.Errorf("name %d exists for type A", i)
 			}
 			now = now.Add(outageTime)
@@ -481,8 +481,8 @@ func TestShortNames(t *testing.T) {
 	begin()
 	for i := range 3 * maxNames {
 		ip := binary.BigEndian.AppendUint32(nil, uint32(i)<<8)
-		s.exists(dns.Name{fmt.Append(nil, i), []byte("x")}, dns.RRTypeNS, &net.UDPAddr{IP: ip}, now)
-		s.isWhole(dns.Name{fmt.Append(nil, i, "w")}, &net.UDPAddr{IP: ip}, now)
+		s.exists(nil, dns.Name{fmt.Append(nil, i), []byte("x")}, dns.RRTypeNS, &net.UDPAddr{IP: ip}, now)
+		s.isWhole(nil, dns.Name{fmt.Append(nil, i, "w")}, &net.UDPAddr{IP: ip}, now)
 	}
 	for _, table := range []*nameTable{&s.denied, &s.whole} {
 		if len(table.names) != maxNames || len(table.queue) != maxNames || s.minimisers.Len() != maxMinimisers {
@@ -507,9 +507,9 @@ func TestShortNamesResponses(t *testing.T) {
 	names.minimisers.Set(networkOf(client.LocalAddr()), &minimiser{strict: true, next: time.Now().Add(time.Hour)}, time.Hour)
 	go func() {
 		defer close(ch)
-		recvLoop(testDomain, server, ttConn, newRecentAnswers(), newClientPaths(nil), names, ch, nil, &stats, turbotunnel.WireConfig{ClientIDSize: 2})
+		recvLoop(oneDomain(testDomain), server, ttConn, newRecentAnswers(), newClientPaths(nil), names, ch, nil, &stats, turbotunnel.WireConfig{ClientIDSize: 2})
 	}()
-	go sendLoops(server, newClientPaths(nil), ttConn, newSessionTable(time.Minute), ch, newPayloadSizes(testDomain), testDomain)
+	go sendLoops(server, newClientPaths(nil), ttConn, newSessionTable(time.Minute), ch)
 	ttConn.WriteTo([]byte("data"), turbotunnel.ClientID("\x00\x00"))
 	for i, test := range []struct {
 		name           string

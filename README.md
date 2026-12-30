@@ -142,6 +142,27 @@ The server acts as an authoritative nameserver, so you need a domain with an NS 
 
 Queries for `*.t.example.com` will now be forwarded to your tunnel server.
 
+### Several domains
+
+One server can have several domains, for example because some networks block one of them. The key is the same for all, and each client uses one of them. Give each domain an NS record; all of them can point to the same `tns`. For domains below the same name, such as `a.t.example.com` and `b.t.example.com`, the one of `t` is enough. Then use `-domain` several times, or a file:
+
+```sh
+./vaydns-server -udp :5300 -privkey-file server.key -upstream 127.0.0.1:8000 \
+  -domain t.example.com -domain t.example.net
+
+./vaydns-server -udp :5300 -privkey-file server.key -upstream 127.0.0.1:8000 \
+  -domain-file domains.txt
+```
+
+The file has one domain in each line, and comments after a `#`. The server looks at it once a second and takes changes without a restart. Write a new file and rename it to the old name (`mv`), so that the server never reads half of it. In a container, mount the directory of the file: if you mount the file itself, the container keeps the old one.
+
+- If the new file has a mistake, or is missing, the server keeps all its domains, and the log says why. At the start, the server ends with an error instead.
+- Users of the other domains notice nothing. Users of a domain that you remove lose their connection.
+- Put a new domain into the file before you add its NS record, so that no resolver remembers that its names do not exist.
+- Domains must be beside each other. If one is below another, such as `a.t.example.com` and `t.example.com`, the server cannot always tell the queries for them apart, so it refuses them. Use only one of them, or domains beside each other, such as `a.t.example.com` and `b.t.example.com`. A second server does not help, because resolvers send the queries for both to the server of `t.example.com`.
+- The server compares each query with all domains. With 10 domains, that takes no time that matters; with 870, a query takes about five times as long as with one. The file can have up to 16 kB.
+- With the record types `cname`, `ns`, `mx` and `srv`, the longest domain decides how much data an answer has, for all users.
+
 ### Port forwarding
 
 The server needs to receive DNS on port 53. Rather than running as root, listen on an unprivileged port and redirect:
@@ -246,7 +267,8 @@ If your program speaks our message format itself: the description of the new one
 | -------------------- | ------------------------------------------ | ---------- |
 | `-udp ADDR`          | Listen address for UDP DNS                                        | (required) |
 | `-tcp ADDR`          | Listen address for DNS over TCP, or `none`                        | same as `-udp` |
-| `-domain NAME`       | Tunnel domain                                                     | (required) |
+| `-domain NAME`       | Tunnel domain. Can be given several times, see [Several domains](#several-domains). | (required) |
+| `-domain-file PATH`  | Read the tunnel domains from this file instead, one in each line. The server takes changes without a restart. | —          |
 | `-upstream ADDR`     | Forward tunnel streams to this TCP address                        | (required) |
 | `-privkey-file PATH` | Server private key file                                           | —          |
 | `-privkey HEX`       | Server private key as hex string. Other users of the machine can see it in the list of processes, so prefer `-privkey-file`. | —          |
@@ -616,7 +638,7 @@ The server can put its data into different DNS records. Client and server must u
 | `a` | in up to 100 numbered A records with 3 bytes each | 173, up to 296 with a larger `-mtu` | 730 |
 | `cname`, `ns`, `mx`, `srv` | in a name below the tunnel domain | 145 with `t.example.com`, less with longer domains | about 400, or 554 if clients set a larger `-max-qname-len` |
 
-The bytes in a packet are those with the default `-mtu`; the server logs them as `effective MTU`. With `cname`, `ns`, `mx` and `srv`, a larger `-mtu` makes no difference, and the tunnel domain can have up to 118 characters.
+The bytes in a packet are those with the default `-mtu`; the server logs them as `effective MTU`. With `cname`, `ns`, `mx` and `srv`, a larger `-mtu` makes no difference, and the tunnel domain can have up to 118 characters. If the server has several domains, the longest one counts for all.
 
 > **Compatibility:** The types `a` and `aaaa` need v0.3.0 or later on both sides, because resolvers change the order of the records and older versions could not restore it.
 

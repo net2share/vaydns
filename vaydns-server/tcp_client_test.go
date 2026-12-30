@@ -503,7 +503,7 @@ func TestTCPToServer(t *testing.T) {
 	addr := dnsConn.LocalAddr().String()
 	done := make(chan error, 1)
 	go func() {
-		done <- run(privkey, domain, upstream.Addr().String(), dnsConn, dnsListener, nil, defaultIdleTimeout, defaultKeepAlive,
+		done <- run(privkey, oneDomain(domain), upstream.Addr().String(), dnsConn, dnsListener, nil, defaultIdleTimeout, defaultKeepAlive,
 			100, 100, turbotunnel.QueueOverflowDrop, turbotunnel.WireConfig{ClientIDSize: turbotunnel.DefaultClientIDSize})
 	}()
 	tunnel := newTCPClient(t, addr, hex.EncodeToString(noise.PubkeyFromPrivkey(privkey)))

@@ -42,7 +42,7 @@ func TestRecvLoopCountsRecords(t *testing.T) {
 	fallback := NewFallbackManager(server, fallbackServer.LocalAddr())
 	t.Cleanup(fallback.sessions.DeleteAll) // ends its forwarders
 	goRun(t, server, func() {
-		recvLoop(testDomain, server, ttConn, newRecentAnswers(), newClientPaths(nil), newShortNames(), ch, fallback, &ServerStats{}, turbotunnel.WireConfig{ClientIDSize: 2})
+		recvLoop(oneDomain(testDomain), server, ttConn, newRecentAnswers(), newClientPaths(nil), newShortNames(), ch, fallback, &ServerStats{}, turbotunnel.WireConfig{ClientIDSize: 2})
 	})
 
 	send := func(buf []byte) {
@@ -83,7 +83,7 @@ func TestRecvLoopDropsManyRecords(t *testing.T) {
 	defer ttConn.Close()
 	ch := make(chan *record, 8)
 	goRun(t, server, func() {
-		recvLoop(testDomain, server, ttConn, newRecentAnswers(), newClientPaths(nil), newShortNames(), ch, nil, &ServerStats{}, turbotunnel.WireConfig{ClientIDSize: 2})
+		recvLoop(oneDomain(testDomain), server, ttConn, newRecentAnswers(), newClientPaths(nil), newShortNames(), ch, nil, &ServerStats{}, turbotunnel.WireConfig{ClientIDSize: 2})
 	})
 
 	// Too short for a header.
@@ -119,7 +119,7 @@ func TestRecvLoopBadVers(t *testing.T) {
 	defer ttConn.Close()
 	ch := make(chan *record, 8)
 	goRun(t, server, func() {
-		recvLoop(testDomain, server, ttConn, newRecentAnswers(), newClientPaths(nil), newShortNames(), ch, nil, &ServerStats{}, turbotunnel.WireConfig{})
+		recvLoop(oneDomain(testDomain), server, ttConn, newRecentAnswers(), newClientPaths(nil), newShortNames(), ch, nil, &ServerStats{}, turbotunnel.WireConfig{})
 	})
 	question := dns.Question{Type: recordType, Class: dns.ClassIN}
 	for name, questions := range map[string]int{"tunnel": -1, "another name": 1, "no question": 0, "two questions": 2} {

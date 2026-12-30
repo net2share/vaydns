@@ -205,7 +205,6 @@ func TestSmallerRepeatedQueries(t *testing.T) {
 	udp := &net.UDPAddr{IP: net.IPv4(192, 0, 2, 1), Port: 53}
 	defer func(saved uint16) { recordType = saved }(recordType)
 	const truncated = 0x0200
-	sizes := newPayloadSizes(testDomain)
 	for _, test := range []struct {
 		name       string
 		recordType uint16
@@ -252,11 +251,12 @@ func TestSmallerRepeatedQueries(t *testing.T) {
 				conn.queries, conn.addrs = append(conn.queries, ask(1, 4096)), append(conn.addrs, udp)
 			}
 			answers := newRecentAnswers()
+			served := oneDomain(testDomain)
 			var stats ServerStats
 			ch := make(chan *record, 4)
 			receive := func() {
 				t.Helper()
-				if err := recvLoop(testDomain, conn, ttConn, answers, paths, newShortNames(), ch, nil, &stats, turbotunnel.WireConfig{ClientIDSize: 2}); err != io.EOF {
+				if err := recvLoop(served, conn, ttConn, answers, paths, newShortNames(), ch, nil, &stats, turbotunnel.WireConfig{ClientIDSize: 2}); err != io.EOF {
 					t.Fatal(err)
 				}
 			}
@@ -268,7 +268,7 @@ func TestSmallerRepeatedQueries(t *testing.T) {
 					t.Fatal(err)
 				}
 				_, question := responseFor(&m, testDomain)
-				a, _ := answers.get(question, time.Now())
+				a, _ := answers.get(served.current.Load().longest, question, time.Now())
 				before := time.Now().Add(-test.delay)
 				a.truncated.Store(&before)
 				a.ready = true
@@ -304,7 +304,7 @@ func TestSmallerRepeatedQueries(t *testing.T) {
 			ch = make(chan *record, 1)
 			ch <- last
 			close(ch)
-			if err := sendLoop(conn, paths, ttConn, newSessionTable(time.Minute), ch, sizes, testDomain); err != nil {
+			if err := sendLoop(conn, paths, ttConn, newSessionTable(time.Minute), ch); err != nil {
 				t.Fatal(err)
 			}
 			ttConn.Close()

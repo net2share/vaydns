@@ -104,7 +104,7 @@ func newShortNames() *shortNames {
 
 // exists returns whether to tell the resolver at addr, which has sent a query of
 // type qtype, that a short name exists. prefix is the name without the tunnel domain.
-func (s *shortNames) exists(prefix dns.Name, qtype uint16, addr net.Addr, now time.Time) bool {
+func (s *shortNames) exists(domain *tunnelDomain, prefix dns.Name, qtype uint16, addr net.Addr, now time.Time) bool {
 	if qtype != dns.RRTypeNS {
 		return false
 	}
@@ -131,7 +131,7 @@ func (s *shortNames) exists(prefix dns.Name, qtype uint16, addr net.Addr, now ti
 	if now.Sub(m.long) > longTime {
 		return true
 	}
-	keys := s.keys(prefix)
+	keys := s.keys(domain, prefix)
 	if n := s.denied.names[keys[0]]; n != nil && !n.isOld() {
 		return false // the same answer as before
 	}
@@ -155,7 +155,7 @@ func (s *shortNames) exists(prefix dns.Name, qtype uint16, addr net.Addr, now ti
 
 // isWhole records a query with the name of a client, which the resolver at addr has
 // sent. prefix is the name without the tunnel domain.
-func (s *shortNames) isWhole(prefix dns.Name, addr net.Addr, now time.Time) {
+func (s *shortNames) isWhole(domain *tunnelDomain, prefix dns.Name, addr net.Addr, now time.Time) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.removeOld(now)
@@ -167,7 +167,7 @@ func (s *shortNames) isWhole(prefix dns.Name, addr net.Addr, now time.Time) {
 	}
 	var last *nameEntry // the longest one, which the resolver has asked for last
 	skipped, others := 0, false
-	for i, k := range s.keys(prefix) { // Unbound asks for the whole name with another type, too
+	for i, k := range s.keys(domain, prefix) { // Unbound asks for the whole name with another type, too
 		s.whole.add(&nameEntry{key: k, time: now})
 		n := s.denied.names[k]
 		if n == nil {
@@ -239,9 +239,9 @@ func (m *minimiser) isStrict(now time.Time) {
 
 // keys returns a hash for each short name of prefix, from the whole one to the last
 // label. Some resolvers change the case.
-func (s *shortNames) keys(prefix dns.Name) []uint64 {
+func (s *shortNames) keys(domain *tunnelDomain, prefix dns.Name) []uint64 {
 	keys := make([]uint64, len(prefix))
-	var k uint64
+	k := maphash.Comparable(s.seed, domain)
 	for i := len(prefix) - 1; i >= 0; i-- {
 		k = maphash.Bytes(s.seed, append(binary.NativeEndian.AppendUint64(nil, k), bytes.ToLower(prefix[i])...))
 		keys[i] = k
