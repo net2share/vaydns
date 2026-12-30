@@ -47,6 +47,7 @@ type UDPPacketConn struct {
 	forgedStats     *ForgedStats
 	numWorkers      int
 	isAnswer        *answerFilter
+	taken           chan struct{}        // for waitUntilTaken
 	perSocket       int                  // queries from one socket, set before the first WriteTo
 	keptTime        time.Duration        // see the constant; the tests change it
 	sockets         atomic.Int32         // that the workers have open
@@ -107,6 +108,7 @@ func newUDPPacketConn(ctx context.Context, remoteAddr net.Addr, open func(contex
 		isAnswer:        o.isAnswer,
 		numWorkers:      numWorkers,
 		idle:            make(map[*keptSocket]bool),
+		taken:           make(chan struct{}, 1),
 		keptTime:        keptTime,
 		late:            make(chan net.PacketConn, 3*max(numWorkers, 0)),
 		QueuePacketConn: turbotunnel.NewQueuePacketConn(remoteAddr, 0, o.queueSize, o.overflowMode),
@@ -157,6 +159,7 @@ func (c *UDPPacketConn) sendLoop() {
 			kept = nil
 			continue
 		case p = <-outgoing:
+			noteTaken(c.taken)
 		}
 		previous, previousInTime := answered, inTime
 		answered = new(atomic.Bool)
@@ -192,6 +195,11 @@ func (c *UDPPacketConn) sendLoop() {
 			backoff = initBackoff
 		}
 	}
+}
+
+// waitUntilTaken waits until no message waits for a worker, see DNSPacketConn.waitForRoom.
+func (c *UDPPacketConn) waitUntilTaken(closed, replaced <-chan struct{}) {
+	waitUntilTaken(c.OutgoingQueue(c.remoteAddr), c.taken, closed, replaced, c.Closed())
 }
 
 // warn logs a network error, but not more often than networkErrorWarnInterval

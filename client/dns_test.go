@@ -66,14 +66,13 @@ func TestRateLimiter(t *testing.T) {
 		t.Fatal("expected non-nil rate limiter")
 	}
 
-	// Should be able to consume the initial burst quickly
+	// A few pass at once, the rest evenly.
 	start := time.Now()
 	for i := 0; i < 50; i++ {
 		rl.Wait()
 	}
-	elapsed := time.Since(start)
-	if elapsed > 200*time.Millisecond {
-		t.Errorf("initial burst of 50 at 100 rps took %v, expected < 200ms", elapsed)
+	if elapsed := time.Since(start); elapsed < 390*time.Millisecond || elapsed > 5*time.Second {
+		t.Errorf("50 queries at 100 rps took %v, expected about 400ms", elapsed)
 	}
 }
 
@@ -98,26 +97,26 @@ func TestRateLimiterBelowOne(t *testing.T) {
 
 // Closing the connection also ends a sendLoop that waits for the rate limiter.
 func TestRateLimiterClosed(t *testing.T) {
-	addr := turbotunnel.DummyAddr{}
-	c := &DNSPacketConn{
-		addr:            addr,
-		current:         new(dnsTransport),
-		rateLimiter:     NewRateLimiter(0.001),
-		QueuePacketConn: turbotunnel.NewQueuePacketConn(addr, 0, 8, ""),
-	}
-	c.rateLimiter.tokens = 0
-	c.WriteTo([]byte{0}, addr)
-	done := make(chan struct{})
-	go func() { c.sendLoop(); close(done) }()
-	for len(c.OutgoingQueue(addr)) > 0 {
-		time.Sleep(time.Millisecond)
-	}
-	c.Close()
-	select {
-	case <-done:
-	case <-time.After(20 * time.Second):
-		t.Error("sendLoop does not return after closing")
-	}
+	synctest.Test(t, func(t *testing.T) {
+		addr := turbotunnel.DummyAddr{}
+		c := &DNSPacketConn{
+			addr:            addr,
+			current:         new(dnsTransport),
+			rateLimiter:     NewRateLimiter(0.001),
+			QueuePacketConn: turbotunnel.NewQueuePacketConn(addr, 0, 8, ""),
+		}
+		c.rateLimiter.Wait() // the next query may pass in 1000 s
+		c.WriteTo([]byte{0}, addr)
+		done := make(chan struct{})
+		go func() { c.sendLoop(); close(done) }()
+		synctest.Wait() // for the rate limiter
+		start := time.Now()
+		c.Close()
+		<-done
+		if d := time.Since(start); d > 0 {
+			t.Errorf("sendLoop returns %v after closing", d)
+		}
+	})
 }
 
 func TestRateLimiterNil(t *testing.T) {

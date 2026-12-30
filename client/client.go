@@ -275,7 +275,8 @@ type TunnelServer struct {
 	// unlimited).
 	MaxNumLabels int
 
-	// RPS limits outgoing DNS queries per second (default: 0 or less = unlimited).
+	// RPS limits outgoing DNS queries per second (default: 0 or less = unlimited). The
+	// queries go out evenly. A fraction is left out, and the most is 100,000.
 	RPS float64
 
 	// RecordType selects the DNS record type for downstream data.
@@ -489,6 +490,7 @@ type Tunnel struct {
 	ctx          context.Context         // until Close, see untilClosed
 	cancel       context.CancelCauseFunc
 
+	queryRate       queryRate                      // of all sessions
 	idMemory        idMemory                       // about the tunnel server
 	lastStuck       atomic.Pointer[time.Time]      // see stuck
 	warned          []string                       // the warnings about settings that have been logged
@@ -942,10 +944,8 @@ func (t *Tunnel) InitiateDNSPacketConn(domain dns.Name) error {
 }
 
 func (t *Tunnel) openDNS(tr *transport, domain dns.Name) {
-	var rateLimiter *RateLimiter
-	if t.TunnelServer.RPS > 0 {
-		rateLimiter = NewRateLimiter(t.TunnelServer.RPS)
-	}
+	// The original has it for all sessions, so that the limit also holds when one follows another.
+	rateLimiter := cmp.Or(t.original, t).queryRate.limiter(t.TunnelServer.RPS)
 	maxQnameLen := t.TunnelServer.effectiveMaxQnameLen()
 	rrType, _ := t.TunnelServer.rrType() // see check
 	isAnswer := func(resp *dns.Message) bool { return isAnswer(resp, domain, rrType) }

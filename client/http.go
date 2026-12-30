@@ -447,6 +447,8 @@ type HTTPPacketConn struct {
 	busy      time.Time // when the first connection that works last had perConn requests
 	connsLock sync.Mutex
 	freed     chan struct{}
+	taken     chan struct{}               // for waitUntilTaken
+	limiter   atomic.Pointer[RateLimiter] // of the DNSPacketConn, for the copies of probe
 
 	// These are for attempts to replace conns that have died, see probe.
 	// connsLock protects them as well.
@@ -549,6 +551,7 @@ func newHTTPPacketConn(rts []http.RoundTripper, limit *dohLimit, numConns, perCo
 		limit:           limit,
 		perConn:         perConn,
 		freed:           make(chan struct{}, 1),
+		taken:           make(chan struct{}, 1),
 		oldConnTime:     10 * time.Second,
 		patience:        time.Duration(answerTimeout.Load()),
 		QueuePacketConn: turbotunnel.NewQueuePacketConn(turbotunnel.DummyAddr{}, 0, queueSize, overflowMode),
@@ -1003,6 +1006,7 @@ func (c *HTTPPacketConn) sendLoop() {
 		case <-closed:
 			return
 		case p = <-outgoing:
+			noteTaken(c.taken)
 		}
 		for {
 			select {
@@ -1025,6 +1029,7 @@ func (c *HTTPPacketConn) sendLoop() {
 				go c.exchange(conn, opens, p)
 			}
 			if attempt := c.probe(conn != nil); attempt != nil {
+				c.limiter.Load().wait(closed) // the copy is one query more
 				attempt.underWay++
 				c.running.Add(1)
 				go c.exchange(attempt, false, p)
@@ -1039,6 +1044,11 @@ func (c *HTTPPacketConn) sendLoop() {
 			}
 		}
 	}
+}
+
+// waitUntilTaken waits until no message waits for a request, see DNSPacketConn.waitForRoom.
+func (c *HTTPPacketConn) waitUntilTaken(closed, replaced <-chan struct{}) {
+	waitUntilTaken(c.OutgoingQueue(turbotunnel.DummyAddr{}), c.taken, closed, replaced, c.Closed())
 }
 
 // parseRetryAfter parses the value of a Retry-After header as an absolute
