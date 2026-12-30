@@ -51,7 +51,7 @@ import (
 const (
 	DefaultIdleTimeout          = 10 * time.Second
 	DefaultKeepAlive            = 2 * time.Second
-	DefaultOpenStreamTimeout    = 10 * time.Second
+	DefaultOpenStreamTimeout    = 30 * time.Second
 	DefaultReconnectDelay       = 1 * time.Second
 	DefaultReconnectMaxDelay    = 30 * time.Second
 	DefaultSessionCheckInterval = 500 * time.Millisecond
@@ -447,7 +447,7 @@ type Tunnel struct {
 	// MaxStreams and the three fields after it.
 	IdleTimeout          time.Duration                 // default: 10s (2m with DnsttCompat)
 	KeepAlive            time.Duration                 // default: 2s (10s with DnsttCompat); at most IdleTimeout
-	OpenStreamTimeout    time.Duration                 // default: 10s
+	OpenStreamTimeout    time.Duration                 // default and at most: 30s
 	MaxStreams           int                           // default: 0 or less (unlimited)
 	ReconnectMinDelay    time.Duration                 // default: 1s; the pause after a failure doubles from here
 	ReconnectMaxDelay    time.Duration                 // default: 30s, at least ReconnectMinDelay

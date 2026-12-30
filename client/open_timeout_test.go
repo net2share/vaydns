@@ -27,6 +27,10 @@ func TestOpenStreamTimeout(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer number.Close()
+	open := func() (*smux.Stream, error) { return nil, smux.ErrTimeout }
+	if _, err := openStream(t.Context(), 1, time.Minute, open); !errors.Is(err, os.ErrDeadlineExceeded) {
+		t.Errorf("the time limit of smux: %v", err)
+	}
 	synctest.Test(t, func(t *testing.T) {
 		clientConn, serverConn := net.Pipe()
 		defer serverConn.Close()
