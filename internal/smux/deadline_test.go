@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -81,13 +80,15 @@ func newPath(t *testing.T, version int) (conn *pathConn, s *Session, streams [2]
 }
 
 // waiting returns the frames of a stream that wait in the queue.
-func waiting(s *Session, stream *Stream) shaperHeap {
+func waiting(s *Session, stream *Stream) (frames []*writeRequest) {
 	s.sq.mu.Lock()
 	defer s.sq.mu.Unlock()
-	if h := s.sq.streams[stream.ID()]; h != nil {
-		return slices.Clone(*h)
+	for _, r := range s.sq.waiting {
+		if r.frame.sid == stream.ID() {
+			frames = append(frames, r)
+		}
 	}
-	return nil
+	return frames
 }
 
 // written is what Write has returned.
@@ -220,6 +221,9 @@ func TestManyDeadlines(t *testing.T) {
 				break
 			}
 		}
+		if n := len(waiting(s, streams[0])); n > 1 {
+			t.Errorf("%d cancelled frames are in the queue", n)
+		}
 		for _, r := range waiting(s, streams[0]) {
 			if r.frame.data != nil {
 				t.Error("the queue still has the data of a write that has ended")
@@ -289,19 +293,21 @@ func TestDeadlinesBesideUploads(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
+			upload.Write(make([]byte, firstBytes)) // what comes after this has no priority
 			go func() {
 				for {
 					select {
 					case <-done:
 						return
 					default:
-						if _, err := upload.Write([]byte("b")); err != nil {
+						if _, err := upload.Write(make([]byte, 100)); err != nil {
 							return // the test has failed, and the session is closed
 						}
 					}
 				}
 			}()
 		}
+		streams[0].Write(make([]byte, firstBytes))
 		start, before, timeouts, sent := time.Now(), conn.writes.Load(), 0, 0
 		for time.Since(start) < turns*(uploads+1)*time.Second {
 			streams[0].SetWriteDeadline(time.Now().Add(2500 * time.Millisecond))
@@ -317,8 +323,8 @@ func TestDeadlinesBesideUploads(t *testing.T) {
 		took, frames := int(time.Since(start)/time.Second), int(conn.writes.Load()-before)
 		close(done)
 		time.Sleep((uploads + 2) * time.Second) // until all is sent
-		if _, data := conn.frames(streams[0]); len(data) != 100*sent || bytes.Contains(data, []byte("X")) {
-			t.Errorf("%d bytes were sent, expected %d unchanged ones", len(data), 100*sent)
+		if _, data := conn.frames(streams[0]); len(data) != firstBytes+100*sent || bytes.Contains(data, []byte("X")) {
+			t.Errorf("%d bytes were sent, expected %d unchanged ones", len(data), firstBytes+100*sent)
 		}
 		if sent < turns-2 || timeouts < turns {
 			t.Errorf("%d writes were sent in %d turns, %d timeouts", sent, turns, timeouts)
@@ -335,15 +341,20 @@ func TestDeadlinesBesideUploads(t *testing.T) {
 func TestUpdateAfterReadDeadline(t *testing.T) {
 	for _, full := range []bool{false, true} {
 		t.Run(fmt.Sprintf("queue full: %v", full), func(t *testing.T) {
-			for range 20 { // select takes any case that is ready
+			repeat := 20 // select takes any case that is ready
+			if full {
+				repeat = 3 // it takes longer
+			}
+			for range repeat {
 				synctest.Test(t, func(t *testing.T) {
 					conn, s, streams, peer := newPath(t, 2)
 					if full {
 						conn.still <- struct{}{}
-						for range 2*maxShaperSize + 10 {
-							streams[1].SetWriteDeadline(time.Now().Add(time.Millisecond))
-							streams[1].Write([]byte("b"))
+						for i := range 2*maxShaperSize + 10 {
+							other := newStream(uint32(1000+i), 1, s)
+							go other.Write([]byte("b"))
 						}
+						synctest.Wait()
 						if len(s.shaper) < maxShaperSize {
 							t.Fatal("the queue is not full")
 						}

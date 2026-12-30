@@ -23,162 +23,107 @@
 package smux
 
 import (
-	"container/heap"
-	"container/list"
+	"slices"
 	"sync"
 )
 
-// _itimediff returns the time difference between two uint32 values.
-// The result is a signed 32-bit integer representing the difference between 'later' and 'earlier'.
-func _itimediff(later, earlier uint32) int32 {
-	return (int32)(later - earlier)
-}
+const (
+	// frameCost is what a frame takes on the path besides its data: headers, and at least two
+	// packets.
+	frameCost = 64
+	// firstBytes is how much of a stream goes first. That is enough for the handshakes and the first
+	// request of most connections, but only for one full frame of an upload. Otherwise, new
+	// connections would have to wait while some uploads begin.
+	firstBytes = 6 * 1024
+)
 
-// shaperHeap is a min-heap of writeRequest.
-// It orders writeRequests by class first, then by sequence number within the same class.
-type shaperHeap []*writeRequest
-
-func (h shaperHeap) Len() int { return len(h) }
-
-// Less determines the ordering of elements in the heap.
-// Requests are ordered by their class first. If two requests have the same class,
-// they are ordered by their sequence numbers.
-func (h shaperHeap) Less(i, j int) bool {
-	if h[i].class != h[j].class {
-		return h[i].class < h[j].class
-	}
-	return _itimediff(h[j].seq, h[i].seq) > 0
-}
-
-func (h shaperHeap) Swap(i, j int) { h[i], h[j] = h[j], h[i] }
-func (h *shaperHeap) Push(x any)   { *h = append(*h, x.(*writeRequest)) }
-
-func (h *shaperHeap) Pop() any {
-	old := *h
-	n := len(old)
-	x := old[n-1]
-	old[n-1] = nil // avoid memory leak
-	*h = old[0 : n-1]
-	return x
-}
-
-// shaperQueue manages multiple streams of writeRequests using a round-robin scheduling algorithm.
+// shaperQueue decides which frame is next. (VayDNS)
+//
+//   - Control frames and the first data of each stream go first, in the order in which they came.
+//   - The other data shares the path equally, by bytes: a frame is due when as many times its size
+//     has been sent as such frames are waiting now, and the first one that is due is next. So a small
+//     frame does not wait for a large one of each upload.
+//   - A frame of this data that has waited three times as long goes before all others. So together,
+//     it gets about 30 % of the path beside any number of new connections (22 % beside 1,000,
+//     because the queue has no room for more), and they get the rest.
+//
+// Within a stream, the order stays, except for window updates.
 type shaperQueue struct {
-	streams map[uint32]*shaperHeap
-	rrList  *list.List    // list of sid (RR queue)
-	next    *list.Element // next node to pop
-	count   int
+	waiting []*writeRequest
+	sent    int64 // bytes, which is the time here
 	mu      sync.Mutex
 }
 
-func NewShaperQueue() *shaperQueue {
-	return &shaperQueue{
-		streams: make(map[uint32]*shaperHeap),
-		rrList:  list.New(),
-	}
-}
+func NewShaperQueue() *shaperQueue { return new(shaperQueue) }
 
 // Push adds a writeRequest to the shaperQueue.
 func (sq *shaperQueue) Push(req *writeRequest) {
 	sq.mu.Lock()
 	defer sq.mu.Unlock()
-
-	// create heap for the stream if not exists.
-	sid := req.frame.sid
-	if _, ok := sq.streams[sid]; !ok {
-		sq.streams[sid] = new(shaperHeap)
-		elem := sq.rrList.PushBack(sid)
-		if sq.next == nil {
-			sq.next = elem
+	req.since = sq.sent
+	req.first = req.class == CLSCTRL || req.frame.cmd == cmdFIN
+	place := len(sq.waiting)
+	for i, r := range sq.waiting {
+		if r.frame.sid != req.frame.sid || r.frame.cmd == cmdUPD || req.frame.cmd == cmdUPD {
+			continue
+		}
+		if r.cancelled() { // if a Write has reached its deadline, the next one takes its place
+			place, req.since = i, r.since
+		} else { // the end of a stream stays behind its data, and counts like it
+			req.since, req.size, req.first = r.since, r.size, r.first
 		}
 	}
-
-	// push the request into the corresponding stream heap.
-	h := sq.streams[sid]
-	heap.Push(h, req)
-	sq.count++
+	if place == len(sq.waiting) {
+		sq.waiting = append(sq.waiting, req)
+	}
+	sq.waiting[place] = req
 }
 
-// Pop uses Round Robin to pop writeRequests from the shaperQueue.
+// Pop returns the next writeRequest.
 func (sq *shaperQueue) Pop() (req *writeRequest, ok bool) {
 	sq.mu.Lock()
 	defer sq.mu.Unlock()
-
-	// if there are no streams, return false
-	if sq.next == nil || sq.count == 0 {
-		return nil, false
-	}
-
-	// get the starting index for round-robin.
-	start := sq.next
-	current := start
-
-	// loop through all streams in a round-robin manner
-	for {
-		sid := current.Value.(uint32)
-		h := sq.streams[sid]
-
-		if h.Len() > 0 {
-			// VayDNS: the turn belongs to the first request that has not been cancelled. If there
-			// is none, sendLoop drops the last one and goes on with the next stream at once.
-			for h.Len() > 1 && (*h)[0].cancelled() {
-				heap.Pop(h)
-				sq.count--
+	for len(sq.waiting) > 0 {
+		others := int64(0) // that do not go first
+		for _, r := range sq.waiting {
+			if !r.first {
+				others++
 			}
-
-			// pop the top request from the heap
-			req := heap.Pop(h).(*writeRequest)
-			sq.count--
-
-			// update next pointer for round-robin
-			next := current.Next()
-			if next == nil {
-				next = sq.rrList.Front()
-			}
-			sq.next = next
-
-			// If the heap is empty after popping, delete it.
-			if h.Len() == 0 {
-				delete(sq.streams, sid)
-				sq.rrList.Remove(current)
-				// if a list has only one element, then current->next will point to itself,
-				// so after removing current, we need to set next to nil.
-				if sq.rrList.Len() == 0 {
-					sq.next = nil
+		}
+		first, next, late := -1, -1, -1
+		due := func(i int) int64 { return sq.waiting[i].since + others*sq.waiting[i].size }
+		for i, r := range sq.waiting {
+			if r.first {
+				if first < 0 {
+					first = i
 				}
-			} else {
-				// VayDNS: this stream lines up again behind the others. Busy
-				// ones are removed and added at the end each time, so next
-				// would never come back to a stream that stays in its place.
-				sq.rrList.MoveToBack(current)
+				continue
 			}
+			if next < 0 || due(i) < due(next) {
+				next = i
+			}
+			if r.since+3*others*r.size <= sq.sent && (late < 0 || due(i) < due(late)) {
+				late = i
+			}
+		}
+		if late >= 0 {
+			next = late
+		} else if first >= 0 {
+			next = first
+		}
+		req := sq.waiting[next]
+		sq.waiting = slices.Delete(sq.waiting, next, next+1) // the others stay in their order
+		if !req.cancelled() {
+			sq.sent += req.size
 			return req, true
 		}
-
-		// move to next
-		current = current.Next()
-		if current == nil {
-			current = sq.rrList.Front()
-		}
-		if current == start { // full loop: no packets
-			break
-		}
 	}
-
-	// no requests found in any stream
 	return nil, false
-}
-
-// IsEmpty checks if the shaperQueue is empty.
-func (sq *shaperQueue) IsEmpty() bool {
-	sq.mu.Lock()
-	defer sq.mu.Unlock()
-	return sq.count == 0
 }
 
 // Len returns the total number of writeRequests in the shaperQueue.
 func (sq *shaperQueue) Len() int {
 	sq.mu.Lock()
 	defer sq.mu.Unlock()
-	return sq.count
+	return len(sq.waiting)
 }
