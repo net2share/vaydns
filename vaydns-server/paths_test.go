@@ -36,7 +36,7 @@ func TestClientPaths(t *testing.T) {
 	small(id, 0, false, true)
 
 	// Otherwise, a query of this client must have come over TCP in time.
-	paths.full(id, at(1))
+	paths.full(id, addr, at(1))
 	small("cd", 2, false, true)
 	always = false
 	small(id, 2.9, true, false)
@@ -70,12 +70,12 @@ func TestClientPaths(t *testing.T) {
 	try(183, false)
 	try(184, true)
 	paths.overTCP(id, at(184), nil)
-	paths.full(id, at(700))
+	paths.full(id, addr, at(700))
 	small(id, 783.9, false, true)
 	small(id, 784, false, false)
 
 	// It does not work any more when no query comes. A single one can get lost.
-	paths.full(id, at(900))
+	paths.full(id, addr, at(900))
 	overTCP(900, maxTCPDelay)
 	paths.toldToUseTCP(id, at(901))
 	small(id, 910, false, true)
@@ -94,7 +94,7 @@ func TestClientPaths(t *testing.T) {
 		inTime int
 		works  bool
 	}{{8, true}, {7, false}} {
-		paths.full(id, at(1100))
+		paths.full(id, addr, at(1100))
 		overTCP(1100, 0)
 		for i := range 40 {
 			paths.toldToUseTCP(id, at(1100+0.1*float64(i)))
@@ -110,7 +110,7 @@ func TestClientPaths(t *testing.T) {
 	}
 
 	// Queries that are still under way are not missing.
-	paths.full(id, at(1200))
+	paths.full(id, addr, at(1200))
 	overTCP(1200, 0)
 	for i := range 20 {
 		paths.toldToUseTCP(id, at(1200+0.01*float64(i)))
@@ -127,7 +127,7 @@ func TestClientPaths(t *testing.T) {
 	// Those for responses after the end of the count do not make up for others.
 	paths.clients.Delete(id)
 	paths.recent = [numSendLoops]recentPath{}
-	paths.full(id, at(1300))
+	paths.full(id, addr, at(1300))
 	overTCP(1300, 0)
 	for i := range 26 {
 		paths.toldToUseTCP(id, at(1300+0.1*float64(i)))
@@ -146,12 +146,12 @@ func TestClientPaths(t *testing.T) {
 	// long as they are only a few.
 	paths.clients.Delete(id)
 	paths.recent = [numSendLoops]recentPath{}
-	paths.full(id, at(1400))
+	paths.full(id, addr, at(1400))
 	overTCP(1400, 0)
 	count := func(n int, isFull, repeated bool) (late int) {
 		for range n {
 			if isFull {
-				paths.full(id, at(1400))
+				paths.full(id, addr, at(1400))
 			} else if isLate, _, canUseTCP := paths.small(id, addr, repeated, at(1400)); isLate {
 				late++
 			} else if !canUseTCP {
@@ -194,11 +194,56 @@ func TestClientPaths(t *testing.T) {
 	}
 
 	for i := range 2 * maxPaths {
-		paths.full(turbotunnel.ClientID(fmt.Sprint(i)), at(2000))
+		paths.full(turbotunnel.ClientID(fmt.Sprint(i)), addr, at(2000))
 	}
 	if n := paths.clients.Len(); n != maxPaths {
 		t.Errorf("%d clients", n)
 	}
+}
+
+// A client can use several resolvers at the same time. What one of them accepts says nothing about
+// another one, but repeated queries of the same one are still late.
+func TestClientPathsOfSeveralResolvers(t *testing.T) {
+	const id = turbotunnel.ClientID("ab")
+	now := time.Unix(1e9, 0)
+	neighbour := &net.UDPAddr{IP: net.IPv4(192, 0, 1, 200), Port: 53} // of the first one
+	paths := newClientPaths(nil)
+	small := func(what string, addr net.Addr, repeated, late, always bool) {
+		t.Helper()
+		if isLate, isSmall, _ := paths.small(id, addr, repeated, now); isLate != late || isSmall != always {
+			t.Errorf("%s: late %v, always small %v, expected %v and %v", what, isLate, isSmall, late, always)
+		}
+	}
+	paths.full(id, addrIn(1), now)
+	for _, repeated := range []bool{false, true} { // also a query that the client has sent through both
+		small("another resolver", addrIn(2), repeated, false, true)
+		small("the same one", addrIn(1), repeated, true, false)
+		small("one in the same network", neighbour, repeated, true, false)
+	}
+	paths.full(id, addrIn(2), now)
+	small("both have asked for full-size responses", addrIn(2), true, true, false)
+
+	// Only so many networks are remembered, those with the latest queries.
+	for i := range 2 * maxNetworks {
+		paths.full(id, addrIn(1), now)
+		paths.full(id, addrIn(10+i), now)
+	}
+	small("the one that asks all the time", addrIn(1), true, true, false)
+	small("the last one", addrIn(9+2*maxNetworks), true, true, false)
+	small("one that has not asked for long", addrIn(10), true, false, true)
+	paths = newClientPaths(nil)
+	for i := range maxNetworks {
+		paths.full(id, addrIn(i), now)
+	}
+	paths.full(id, addrIn(0), now)
+	paths.full(id, addrIn(maxNetworks), now) // takes the place of the oldest one
+	small("the first one, which has asked again", addrIn(0), true, true, false)
+	small("the second one", addrIn(1), true, false, true)
+	paths.get(id, func(path *clientPath) {
+		if n := len(path.networks); n != maxNetworks {
+			t.Errorf("%d networks", n)
+		}
+	})
 }
 
 // A resolver that usually accepts full-size responses gets no small one with data
@@ -439,4 +484,134 @@ func TestRecentPaths(t *testing.T) {
 			t.Errorf("the longest name of an active client has %d bytes", n)
 		}
 	})
+}
+
+// The time counts for each network, and one that asks all the time takes only one place.
+func TestClientPathsTimesOfNetworks(t *testing.T) {
+	const id = turbotunnel.ClientID("ab")
+	now := time.Unix(1e9, 0)
+	first, second := addrIn(1), addrIn(2)
+	paths := newClientPaths(nil)
+	paths.full(id, first, now)
+	paths.full(id, second, now.Add(3*time.Second))
+	now = now.Add(4 * time.Second)
+	for addr, expected := range map[net.Addr]bool{first: false, second: true} {
+		if isLate, isSmall, _ := paths.small(id, addr, true, now); isLate != expected || isSmall {
+			t.Errorf("%v: late %v, always small %v", addr, isLate, isSmall)
+		}
+	}
+	for range 2 * maxNetworks {
+		paths.full(id, second, now)
+	}
+	if _, isSmall, _ := paths.small(id, first, true, now); isSmall {
+		t.Error("the queries of one network have taken the place of another one")
+	}
+}
+
+// addrIn returns an address in a network with this number.
+func addrIn(network int) net.Addr {
+	return &net.UDPAddr{IP: net.IPv4(192, 0, byte(network), 1), Port: 53}
+}
+
+// If another network of the client asks for full-size responses, and no query comes over TCP after truncated
+// ones to a network that asks only for small ones, that one is not told to use TCP for a minute. The data can
+// go through the other one. Without another one, all data needs TCP, so it is used again and again.
+func TestClientPathsTCPStops(t *testing.T) {
+	const id, other = turbotunnel.ClientID("ab"), turbotunnel.ClientID("cd")
+	queries, _ := newTestTCPQueries(t, 10, time.Minute)
+	paths := newClientPaths(queries)
+	now := time.Unix(1e9, 0)
+	works := func(what string, id turbotunnel.ClientID, network int, expected bool) {
+		t.Helper()
+		if _, isSmall, canUseTCP := paths.small(id, addrIn(network), false, now); !isSmall || canUseTCP != expected {
+			t.Errorf("%s: always small %v, can use TCP %v", what, isSmall, canUseTCP)
+		}
+	}
+	tell := func(id turbotunnel.ClientID, network int) {
+		paths.toldToUseTCP(id, now)
+		paths.toldNetwork(id, addrIn(network), now)
+	}
+	arrives := func(network int) { // as in tcpQueries.receive and recvLoop
+		queries.networks.Set(networkOf(addrIn(network)), true, tcpWorksTime)
+		paths.arrived(id, addrIn(network))
+		paths.overTCP(id, now, nil)
+	}
+	arrives(1)
+	arrives(2)
+	for range 5 {
+		tell(id, 1)
+		tell(id, 1)
+		now = now.Add(2 * noTCPDelay)
+		works("without another network", id, 1, true)
+	}
+	arrives(1)
+
+	paths.full(id, addrIn(3), now)
+	for range 5 {
+		tell(id, 1)
+		tell(id, 1)
+		now = now.Add(noTCPDelay * 9 / 10)
+		works("just after the truncated responses", id, 1, true)
+		arrives(1)
+		now = now.Add(time.Second)
+	}
+	tell(id, 1)
+	now = now.Add(10 * time.Second)
+	works("after a single one", id, 1, true) // it may have got lost
+	tell(id, 1)
+	works("without a query over TCP", id, 1, false)
+	works("another network", id, 2, true)
+	works("another client", other, 1, true)
+	now = now.Add(clientTryTime - time.Second)
+	works("almost a minute later", id, 1, false)
+	now = now.Add(time.Second)
+	works("a minute later", id, 1, true)
+	tell(id, 1)
+	tell(id, 1)
+	now = now.Add(2 * noTCPDelay)
+	works("again without a query over TCP", id, 1, false)
+	arrives(1)
+	works("after a late query over TCP", id, 1, true)
+
+	// It is not the only one any more as soon as the other one has been silent for long.
+	tell(id, 1)
+	tell(id, 1)
+	now = now.Add(2 * noTCPDelay)
+	works("no query over TCP", id, 1, false)
+	paths.get(id, func(path *clientPath) { path.of(addrIn(3)).fullSize = now.Add(-tcpWorksTime) })
+	works("the other network is not in use any more", id, 1, true)
+}
+
+// If a network of the client asks for full-size responses, all others that have not used TCP yet are
+// tried once a minute together, and not once for each of them. If it works, the next network tries it at
+// once. Without such a network, each is tried once a minute.
+func TestClientPathsTryNew(t *testing.T) {
+	const id, other = turbotunnel.ClientID("ab"), turbotunnel.ClientID("cd")
+	queries, _ := newTestTCPQueries(t, 10, time.Minute)
+	paths := newClientPaths(queries)
+	now := time.Unix(1e9, 0)
+	try := func(what string, id turbotunnel.ClientID, network int, expected bool) {
+		t.Helper()
+		if try := paths.tryNew(id, addrIn(network), now); try != expected {
+			t.Errorf("%s: %v", what, try)
+		}
+	}
+	try("the first network", id, 1, true)
+	try("it again", id, 1, false)
+	try("the second network", id, 2, true)
+
+	paths.full(id, addrIn(20), now)
+	now = now.Add(clientTryTime)
+	try("with one that asks for full size", id, 3, true)
+	try("another one after it", id, 4, false)
+	try("one of another client", other, 5, true)
+	now = now.Add(clientTryTime - time.Second)
+	try("almost a minute later", id, 4, false)
+	now = now.Add(time.Second)
+	try("a minute later", id, 4, true)
+	try("another one after that", id, 6, false)
+	paths.arrived(id, addrIn(4))
+	try("after a query over TCP", id, 6, true)
+	paths = newClientPaths(nil)
+	try("the server does not listen for TCP", id, 1, false)
 }

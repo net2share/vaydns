@@ -1,0 +1,219 @@
+package main
+
+import (
+	"encoding/binary"
+	"encoding/hex"
+	"io"
+	"net"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/net2share/vaydns/client"
+	"github.com/net2share/vaydns/dns"
+	"github.com/net2share/vaydns/noise"
+	"github.com/net2share/vaydns/turbotunnel"
+)
+
+// smallNetwork is where the queries of smallResolver seem to come from in the next test.
+var smallNetwork = net.IPv4(192, 0, 2, 1)
+
+// twoNetworks is the UDP socket of a server. Queries for responses of 512 bytes seem to come from
+// smallNetwork. On all systems, tests have only one network.
+type twoNetworks struct {
+	net.PacketConn
+	refused, answered atomic.Int32 // responses to smallNetwork with an error, and without one
+	truncated         atomic.Int32 // of the latter
+}
+
+func (c *twoNetworks) ReadFrom(p []byte) (int, net.Addr, error) {
+	n, addr, err := c.PacketConn.ReadFrom(p)
+	if err == nil && n > 12 && binary.BigEndian.Uint16(p[n-8:]) == 512 {
+		addr = &net.UDPAddr{IP: smallNetwork, Port: addr.(*net.UDPAddr).Port}
+	}
+	return n, addr, err
+}
+
+func (c *twoNetworks) WriteTo(p []byte, addr net.Addr) (int, error) {
+	udp := addr.(*net.UDPAddr)
+	if !udp.IP.Equal(smallNetwork) {
+		return c.PacketConn.WriteTo(p, addr)
+	}
+	if p[3]&0xf != dns.RcodeNoError {
+		c.refused.Add(1)
+	} else {
+		c.answered.Add(1)
+		if p[2]&0x02 != 0 {
+			c.truncated.Add(1)
+		}
+	}
+	return c.PacketConn.WriteTo(p, &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: udp.Port})
+}
+
+// smallNetworkListener is the same for TCP, which only smallResolver uses. When isBlocked is set, nothing
+// arrives any more, as behind a firewall.
+type smallNetworkListener struct {
+	net.Listener
+	isBlocked *atomic.Bool
+}
+
+func (l smallNetworkListener) Accept() (net.Conn, error) {
+	conn, err := l.Listener.Accept()
+	if err != nil {
+		return nil, err
+	}
+	return smallNetworkConn{conn, l.isBlocked}, nil
+}
+
+type smallNetworkConn struct {
+	net.Conn
+	isBlocked *atomic.Bool
+}
+
+func (c smallNetworkConn) Read(p []byte) (int, error) {
+	for {
+		n, err := c.Conn.Read(p)
+		if err != nil || !c.isBlocked.Load() {
+			return n, err
+		}
+	}
+}
+
+func (c smallNetworkConn) RemoteAddr() net.Addr {
+	return &net.TCPAddr{IP: smallNetwork, Port: c.Conn.RemoteAddr().(*net.TCPAddr).Port}
+}
+
+// A client uses two resolvers at the same time, and one of them accepts only small responses. The
+// server must not take its queries for late repeats of the other one: neither while both work, nor when
+// the other one stops.
+func TestSmallResolverBesideLarge(t *testing.T) {
+	for _, test := range []struct {
+		name        string
+		tcp         bool // whether the server can be asked over TCP
+		size, times int  // of the messages, which must be small without TCP
+	}{{"TCP", true, 20000, 1}, {"no TCP", false, 50, 20}} {
+		t.Run(test.name, func(t *testing.T) {
+			conn, stream, isStopped, _ := newSmallBesideLarge(t, test.tcp)
+			for _, what := range []string{"with both resolvers", "after the end of the other one"} {
+				refused, answered := conn.refused.Load(), conn.answered.Load()
+				for range test.times {
+					if err := roundTrip(stream, test.size); err != nil {
+						t.Fatalf("%s: %v", what, err)
+					}
+				}
+				if n := conn.refused.Load() - refused; n > 0 {
+					t.Errorf("%s: the server has refused %d queries of the resolver for small responses", what, n)
+				}
+				if conn.answered.Load() == answered {
+					t.Errorf("%s: that resolver has got no answer", what)
+				}
+				isStopped.Store(true)
+			}
+		})
+	}
+}
+
+// As long as queries come over TCP, the resolver is told to use it again and again.
+func TestSmallResolverWhileTCPWorks(t *testing.T) {
+	conn, stream, _, _ := newSmallBesideLarge(t, true)
+	for start := time.Now(); time.Since(start) < noTCPDelay+500*time.Millisecond; {
+		if err := roundTrip(stream, 2000); err != nil {
+			t.Fatal(err)
+		}
+	}
+	truncated := conn.truncated.Load()
+	for range 5 {
+		if err := roundTrip(stream, 20000); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if n := conn.truncated.Load() - truncated; n < 5 {
+		t.Errorf("only %d responses were truncated", n)
+	}
+}
+
+// When TCP stops after it has worked, the data must not go into truncated responses any more, because
+// nobody can fetch it.
+func TestSmallResolverWhenTCPStops(t *testing.T) {
+	conn, stream, _, isBlocked := newSmallBesideLarge(t, true)
+	isBlocked.Store(true)
+	for start := time.Now(); time.Since(start) < noTCPDelay+500*time.Millisecond; {
+		if err := roundTrip(stream, 2000); err != nil {
+			t.Fatal(err)
+		}
+	}
+	truncated, answered := conn.truncated.Load(), conn.answered.Load()
+	for range 5 {
+		if err := roundTrip(stream, 20000); err != nil {
+			t.Fatal(err)
+		}
+	}
+	truncated, answered = conn.truncated.Load()-truncated, conn.answered.Load()-answered
+	if truncated > 3 || answered < 20 {
+		t.Errorf("%d of %d responses were truncated", truncated, answered)
+	}
+}
+
+// newSmallBesideLarge returns the socket of a server, a stream of a client that uses it through both
+// resolvers, and what stops the large one and TCP.
+func newSmallBesideLarge(t *testing.T, withTCP bool) (conn *twoNetworks, stream net.Conn, isStopped, isBlocked *atomic.Bool) {
+	t.Helper()
+	isStopped, isBlocked = new(atomic.Bool), new(atomic.Bool)
+	upstream, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { upstream.Close() })
+	go func() {
+		for {
+			conn, err := upstream.Accept()
+			if err != nil {
+				return
+			}
+			go func() { defer conn.Close(); io.Copy(conn, conn) }()
+		}
+	}()
+	udp, tcp := listenUDPAndTCP(t)
+	addr := udp.LocalAddr().String()
+	conn = &twoNetworks{PacketConn: udp}
+	var listener net.Listener
+	if withTCP {
+		listener = smallNetworkListener{tcp, isBlocked}
+	}
+	privkey, err := noise.GeneratePrivkey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	domain, err := dns.ParseName("t.example.com")
+	if err != nil {
+		t.Fatal(err)
+	}
+	goRun(t, conn, func() {
+		run(privkey, oneDomain(domain), upstream.Addr().String(), conn, listener, nil, defaultIdleTimeout, defaultKeepAlive,
+			100, 100, turbotunnel.QueueOverflowDrop, turbotunnel.WireConfig{ClientIDSize: turbotunnel.DefaultClientIDSize})
+	})
+
+	var overTCP, tooLarge atomic.Int32
+	large := newRelay(t, addr, func(answer []byte) []byte {
+		if isStopped.Load() {
+			return nil
+		}
+		return answer
+	})
+	tunnel, _ := newOpenTunnel(t, hex.EncodeToString(noise.PubkeyFromPrivkey(privkey)), []client.Resolver{
+		{ResolverType: client.ResolverTypeUDP, ResolverAddr: large},
+		{ResolverType: client.ResolverTypeUDP, ResolverAddr: smallResolver(t, addr, &overTCP, &tooLarge)},
+	})
+	stream = connectTunnel(t, tunnel)
+	// Before the first query over TCP, the server does not know that it can use that.
+	for range 100 {
+		if !withTCP || overTCP.Load() > 0 {
+			break
+		}
+		if err := roundTrip(stream, 5000); err != nil {
+			t.Fatal(err)
+		}
+	}
+	time.Sleep(100 * time.Millisecond) // for the answers to what was under way then
+	return conn, stream, isStopped, isBlocked
+}
