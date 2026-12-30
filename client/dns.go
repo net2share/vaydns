@@ -322,7 +322,7 @@ func (c *DNSPacketConn) receive(tr *dnsTransport) {
 	onPanic := func(v any) { logAnswerPanic(c.forgedStats.logger(), v) }
 	err := survive.Loop(tr, onPanic, func(transport survive.Reader) error { return c.recvLoop(transport, tr, c.addr) })
 	if err != nil {
-		c.failed(tr, "recvLoop", err)
+		c.failed(tr, "cannot read from the resolver", err)
 	}
 }
 
@@ -949,7 +949,7 @@ func (c *DNSPacketConn) sendLoop() {
 		err := c.send(tr, p, tr.addr)
 		if err != nil {
 			if !isNetworkError(err) {
-				c.failed(tr, "sendLoop", err)
+				c.failed(tr, "cannot send to the resolver", err)
 				select { // the end, unless there is another transport
 				case <-closed:
 					return

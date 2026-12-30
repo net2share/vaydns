@@ -973,6 +973,8 @@ func multiRROctet(i int) byte {
 
 // MultiRRCapacity returns how many bytes of payload fit into n records of chunkSize
 // bytes.
+//
+// Deprecated: Only the server needs it. It goes away in v0.5.
 func MultiRRCapacity(n, chunkSize int) int {
 	return max(min(n, maxMultiRR)*(chunkSize-1)-2, 0)
 }

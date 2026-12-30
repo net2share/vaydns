@@ -407,8 +407,8 @@ func TestDoHProxy(t *testing.T) {
 	through := "DoH goes through the proxy http://" + proxy.Addr().String()
 	for _, test := range []struct{ args, expected string }{
 		{"-utls none", through},
-		{"-utls Firefox", "sendLoop: "}, // there is no such host
-		{"", "sendLoop: "},
+		{"-utls Firefox", "cannot send to the resolver: "}, // there is no such host
+		{"", "cannot send to the resolver: "},
 	} {
 		args := append([]string{"-udp=", "-doh", "https://resolver.example/dns-query", "-log-level", "debug"}, strings.Fields(test.args)...)
 		output, _ := runUntil(t, test.expected, args...)

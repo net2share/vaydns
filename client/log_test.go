@@ -1,6 +1,7 @@
 package client
 
 import (
+	"context"
 	"errors"
 	"net"
 	"regexp"
@@ -68,6 +69,46 @@ func TestLogWithoutServer(t *testing.T) {
 		if n := logLines(hook, text); n != want {
 			t.Errorf("%d messages with %q, expected %d", n, text, want)
 		}
+	}
+}
+
+// Without a network, each attempt over DoH says why it has failed, and the error of the requests
+// is logged only once in a while, as a warning.
+func TestLogDoHWithoutNetwork(t *testing.T) {
+	const failure, reason = "session creation failed", "no network in this test"
+	tunnel := dohTunnel(t, "http://192.0.2.1", nil)
+	tunnel.Resolver.DialContext = func(context.Context, string, string) (net.Conn, error) {
+		return nil, errors.New(reason)
+	}
+	tunnel.HandshakeTimeout = 100 * time.Millisecond
+	tunnel.ReconnectMinDelay = 10 * time.Millisecond
+	tunnel.ReconnectMaxDelay = 10 * time.Millisecond
+	failures := 0
+	hook := logtest.NewGlobal()
+	log.AddHook(hookFunc(func(message string) {
+		if strings.Contains(message, failure) && strings.Contains(message, reason) {
+			if failures++; failures == 5 {
+				go tunnel.Close()
+			}
+		}
+	}))
+	done := make(chan error, 1)
+	go func() { done <- tunnel.ListenAndServe("127.0.0.1:0") }()
+	mustEndWith(t, done, net.ErrClosed)
+	requests := 0
+	for _, entry := range hook.AllEntries() {
+		if !strings.Contains(entry.Message, reason) {
+			continue
+		}
+		if entry.Level < log.WarnLevel {
+			t.Errorf("level %v: %s", entry.Level, entry.Message)
+		}
+		if strings.HasPrefix(entry.Message, "cannot send to the resolver") {
+			requests++
+		}
+	}
+	if requests != 1 {
+		t.Errorf("%d lines about requests that failed, expected 1", requests)
 	}
 }
 

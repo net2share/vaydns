@@ -102,7 +102,7 @@ var errPaused = errors.New("the client waits for the DoH resolver, which has ref
 
 // errorLogInterval is how often an error of a request may be logged. Often, many
 // requests get the same error at the same time.
-const errorLogInterval = 10 * time.Second
+const errorLogInterval = networkErrorWarnInterval
 
 // maxHeaderBytes limits the header of an HTTP response. It is what Chrome accepts, and far
 // more than a resolver sends.
@@ -126,6 +126,7 @@ type dohLimit struct {
 	urlString string // the resolver
 
 	warnings kindLimit // about its responses
+	errors   rarely    // about requests that failed
 
 	lock     sync.Mutex
 	refusals backOff
@@ -452,8 +453,6 @@ type HTTPPacketConn struct {
 	probing  *dohConn      // the last attempt while its request is under way, or nil
 	probed   time.Time     // when it began
 	warned   time.Time     // when that was logged last
-
-	lastError atomic.Int64 // UnixNano of the last error that was logged
 
 	// newTransport returns a new transport for one of conns. It is nil if
 	// somebody else may use those that conns have. Otherwise their
@@ -947,13 +946,12 @@ func (c *HTTPPacketConn) exchange(conn *dohConn, opens bool, p []byte) {
 		var timeout net.Error
 		known := errors.As(err, &timeout) && timeout.Timeout() && !slices.Contains(c.conns, conn) || c.retired.Load()
 		c.connsLock.Unlock()
-		now, last := time.Now().UnixNano(), c.lastError.Load()
 		select {
 		case <-c.Closed(): // that may be the reason
 		default:
 			c.stats.pathStats().failed(err)
-			if !known && now-last >= int64(errorLogInterval) && c.lastError.CompareAndSwap(last, now) {
-				c.stats.logger().Errorf("sendLoop: %v", err)
+			if !known && c.limit.errors.ok() {
+				c.stats.logger().Warnf("cannot send to the resolver: %v", err)
 			}
 		}
 		c.connsLock.Lock()

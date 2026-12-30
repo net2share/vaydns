@@ -277,7 +277,7 @@ If your program speaks our message format itself: the description of the new one
 | `-force`             | With `-gen-key`, replace key files that exist and are not empty   | `false`    |
 | `-mtu N`             | Largest DNS response in bytes, at most 4096. See [Payload sizes](#payload-sizes). The smallest value depends on the [record type](#record-types). | `1232`     |
 | `-idle-timeout D`    | Session idle timeout, the same as on the clients                  | `10s`      |
-| `-keepalive D`       | Keepalive ping interval, the same as on the clients. Must be less than `-idle-timeout`. | `2s`      |
+| `-keepalive D`       | Keepalive ping interval, the same as on the clients. Must be less than `-idle-timeout`. `0` means the default. | `2s`      |
 | `-fallback ADDR`     | UDP endpoint to forward non-DNS packets to (e.g. `127.0.0.1:8888`), for at most 4096 senders at a time: when one more comes, the one that has been silent the longest is dropped | —          |
 | `-dnstt-compat`      | [Deprecated](#moving-to-v05). Use original dnstt wire format (8-byte ClientID, padding prefixes). Also changes some defaults, see [below](#what--dnstt-compat-changes). | `false`    |
 | `-clientid-size N`   | [Deprecated](#moving-to-v05), but works as before in v0.4. Accept only clients with this ClientID size in bytes. Normally, leave it out. With many users, set `4`, see [Client IDs](#client-ids). No effect with `-dnstt-compat`. | `4` and `2` |
@@ -327,7 +327,7 @@ using up to 4 connections to the resolver at 1.1.1.1:53, because it answers only
 | Flag                        | Description                                        | Default |
 | --------------------------- | -------------------------------------------------- | ------- |
 | `-idle-timeout D`           | Session idle timeout, the same as on the server                                             | `10s`   |
-| `-keepalive D`              | Keepalive ping interval, the same as on the server. Must be less than `-idle-timeout`.      | `2s`    |
+| `-keepalive D`              | Keepalive ping interval, the same as on the server. Must be less than `-idle-timeout`. `0` means the default. | `2s`    |
 | `-max-streams N`            | Max connections at the same time (0 = unlimited). More have to wait.                        | `0`     |
 | `-open-stream-timeout D`    | Timeout for opening an smux stream                                                          | `10s`   |
 | `-reconnect-min D`          | Initial backoff delay for session reconnect                                                  | `1s`    |

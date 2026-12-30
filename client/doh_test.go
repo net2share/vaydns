@@ -1857,7 +1857,7 @@ func TestNewHTTPPacketConnSenders(t *testing.T) {
 type errorLog struct{ lines atomic.Int32 }
 
 func (l *errorLog) Write(p []byte) (int, error) {
-	if bytes.Contains(p, []byte("sendLoop:")) {
+	if bytes.Contains(p, []byte("cannot send to the resolver:")) {
 		l.lines.Add(1)
 	}
 	return len(p), nil

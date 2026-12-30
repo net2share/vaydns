@@ -25,9 +25,10 @@ import (
 // A pool of worker goroutines dequeues packets from the embedded
 // QueuePacketConn, sends each as a DNS query, and reads the
 // response back into the incoming queue. When ignoreErrors is true (default),
-// workers skip non-NOERROR responses, and those that are not from the tunnel
-// server, and keep reading until a valid response arrives or the per-query
-// timeout expires — this defeats forged responses injected by censors. After a
+// workers skip non-NOERROR responses, and in a Tunnel or with Resolver.PacketConn
+// also those that are not from the tunnel server. They keep reading until a valid
+// response arrives or the per-query timeout expires — this defeats forged
+// responses injected by censors. After a
 // response that was probably forged, the worker already goes on with the next
 // query meanwhile, if there were enough real ones, see mayGoOn.
 //
@@ -71,6 +72,9 @@ var errForged = errors.New("forged answer")
 // each send one query at a time on a fresh UDP socket. The returned
 // ForgedStats pointer is shared with the caller so DNSPacketConn can
 // include per-query forged counts in its reporting.
+//
+// With ignoreErrors, it skips only responses with an error. Resolver.PacketConn
+// also skips forged ones without an error, such as empty ones.
 func NewUDPPacketConn(remoteAddr net.Addr, dialerControl func(network, address string, c syscall.RawConn) error, numWorkers int, responseTimeout time.Duration, ignoreErrors bool, queueSize int, overflowMode turbotunnel.QueueOverflowMode) (*UDPPacketConn, *ForgedStats, error) {
 	stats := &ForgedStats{}
 	return newUDPPacketConn(context.Background(), remoteAddr, packetListener(dialerControl), false, numWorkers, responseTimeout, ignoreErrors,

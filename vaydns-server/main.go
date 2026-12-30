@@ -2137,6 +2137,10 @@ Example:
 		flag.Visit(func(f *flag.Flag) {
 			explicitFlags[f.Name] = true
 		})
+		if keepAlive == 0 { // the default, as in the client
+			keepAlive = defaultKeepAlive
+			explicitFlags["keepalive"] = false
+		}
 		if compatDnstt {
 			// Override vaydns defaults with dnstt-compatible values unless
 			// the user explicitly set them.
@@ -2147,8 +2151,8 @@ Example:
 				keepAlive = 10 * time.Second
 			}
 		}
-		if keepAlive <= 0 {
-			fmt.Fprintf(os.Stderr, "-keepalive (%s) must be positive\n", keepAlive)
+		if keepAlive < 0 {
+			fmt.Fprintf(os.Stderr, "-keepalive (%s) must not be negative\n", keepAlive)
 			os.Exit(1)
 		}
 		if keepAlive >= idleTimeout {

@@ -133,13 +133,13 @@ func TestDNSPacketConnTransportError(t *testing.T) {
 	for _, test := range []struct {
 		name          string
 		reads, writes int32
-	}{{"read", 1, 0}, {"write", 0, 1}} {
+	}{{"read from", 1, 0}, {"send to", 0, 1}} {
 		t.Run(test.name, func(t *testing.T) {
 			conn, _, resolver := newFailingDNSConn(t, broken, test.reads, test.writes)
 			conn.WriteTo([]byte("message"), resolver.LocalAddr())
 			select {
 			case err := <-conn.TransportErrors():
-				if !errors.Is(err, broken) {
+				if !errors.Is(err, broken) || err.Error() != "cannot "+test.name+" the resolver: broken" {
 					t.Error(err)
 				}
 			case <-time.After(20 * time.Second):

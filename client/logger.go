@@ -53,15 +53,6 @@ func (l slogLogger) log(level slog.Level, format string, args []any) {
 	logger.Handler().Handle(ctx, record)
 }
 
-// connectionLogf returns the function for errors of single local connections, such as a
-// download that the user has cancelled. In logrus, they have always been warnings.
-func connectionLogf(l logger) func(format string, args ...any) {
-	if _, ok := l.(slogLogger); ok {
-		return l.Debugf
-	}
-	return l.Warnf
-}
-
 // logPanic logs that a function of the program, or another part, has panicked with v.
 func logPanic(l logger, name string, v any, stack string) {
 	const format = "panic in %s: %v\n%s"

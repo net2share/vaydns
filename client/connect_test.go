@@ -24,7 +24,6 @@ import (
 	"testing/synctest"
 	"time"
 
-	log "github.com/sirupsen/logrus"
 	logtest "github.com/sirupsen/logrus/hooks/test"
 	"github.com/xtaci/kcp-go/v5"
 
@@ -729,16 +728,9 @@ func TestAddressInError(t *testing.T) {
 	}
 }
 
-// Errors of single local connections are nothing that a user has to know. ListenAndServe goes
-// on to log them as warnings.
-func TestLogLevelOfConnections(t *testing.T) {
+// An error that the tunnel gets over by itself is only a warning.
+func TestLogLevelOfErrors(t *testing.T) {
 	logger, messages := recordSlog(slog.LevelDebug)
-	hook := logtest.NewGlobal()
-	connectionLogf(slogLogger{logger, "t"})("cancelled")
-	connectionLogf(logrusLogger)("cancelled")
-	if !strings.Contains(messages(), "level=DEBUG") || hook.LastEntry().Level != log.WarnLevel {
-		t.Errorf("logged as %s and %s", messages(), hook.LastEntry().Level)
-	}
 	slogLogger{logger, "t"}.Errorf("retry")
 	if !strings.Contains(messages(), "level=WARN") {
 		t.Errorf("logged as %s", messages())

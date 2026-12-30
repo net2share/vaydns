@@ -240,7 +240,7 @@ func TestDoHSilentConnections(t *testing.T) {
 				}
 				p.lock.Unlock()
 				p.end(t)
-				if warnings, errors := logLines(hook, "s, trying a new connection"), logLines(hook, "sendLoop"); warnings != 1 || errors > 0 && test.interval == whenBusy {
+				if warnings, errors := logLines(hook, "s, trying a new connection"), logLines(hook, "cannot send to the resolver"); warnings != 1 || errors > 0 && test.interval == whenBusy {
 					t.Errorf("%d warnings and %d errors in the log", warnings, errors)
 				}
 				if p.stats.path.err.Load() == nil {
