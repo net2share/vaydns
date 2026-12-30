@@ -1474,6 +1474,7 @@ func sendLoop(dnsConn net.PacketConn, paths *clientPaths, ttConn *turbotunnel.Qu
 			timer.Stop()
 			rec.Answer.payload = bytes.Clone(payload.Bytes()) // without spare capacity
 			rec.Answer.ready = !tooSmall
+			paths.sentAs(rec.ClientID, rec.Resp.Question[0].Type, rec.Answer.payload)
 			rec.Answer.before = paths.sent(rec.ClientID, rec.Answer.payload, time.Now())
 			if rec.Answer.before%2 != 0 && nameBased(rec.Resp.Question[0].Type) {
 				// See fillers in the client: some networks drop messages with certain
