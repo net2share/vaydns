@@ -253,21 +253,16 @@ logs a warning when such a resolver is used, and
 makes it work.
 Between 513 and about 660, there is less room for data than with 512.
 Values above 4096 count as 4096, the largest response that clients accept.
-The smallest value depends on
-.Fl record-type :
-.Cm 730
-for
-.Cm a ,
-.Cm 450
-for
-.Cm aaaa ,
-and about 380 for
-.Cm txt ,
-.Cm null ,
-.Cm caa ,
-.Cm private
+The smallest value is 377.
+Some record types need more, otherwise clients cannot use them, which the log says:
+.Cm a
+needs 730,
+.Cm aaaa
+450, and
+.Cm caa
 and
-.Cm https .
+.Cm https
+383.
 The types
 .Cm cname ,
 .Cm ns ,
@@ -368,7 +363,9 @@ Ignored when
 is set.
 .
 .It Fl record-type Ar TYPE
-DNS record type for downstream data:
+Deprecated: leave it out.
+Then the server answers all record types at the same time, each client with the one that it uses.
+With this option, the server answers only this type, and the clients must use the same:
 .Cm txt ,
 .Cm null ,
 .Cm cname ,
@@ -380,26 +377,13 @@ DNS record type for downstream data:
 .Cm caa ,
 .Cm private ,
 .Cm https ,
-or
-.Cm ptr .
-Must match the client's
-.Fl record-type .
-The types
-.Cm a
-and
-.Cm aaaa
-need v0.3.0 or later on both sides, and
-.Cm private ,
-.Cm https
-and
-.Cm ptr
-v0.4.0 or later.
+.Cm ptr ,
+or a number from 65280 to 65534.
 With
 .Fl dnstt-compat ,
 the type is always
 .Cm txt .
-Default:
-.Cm txt .
+Default: all types.
 .
 .It Fl queue-size Ar N
 Packet queue size for the transport and DNS layers, at least 32.
@@ -518,17 +502,23 @@ At startup,
 logs the effective MTU, which is the amount of useful payload capacity
 in each DNS response after accounting for encoding overhead.
 This number depends on
-.Fl record-type
-and
-.Fl mtu ,
-and with
+.Fl mtu
+and on the record type that a client uses.
+The first line is for
+.Cm txt ,
+.Cm null ,
+.Cm caa ,
+.Cm private ,
+.Cm https
+and the numbers, the second one for the others.
+With
 .Cm cname ,
 .Cm ns ,
 .Cm mx ,
 .Cm srv
 and
-.Cm ptr
-on the length of the longest domain instead of
+.Cm ptr ,
+it depends on the length of the longest domain instead of
 .Fl mtu .
 It is for queries with the longest possible name.
 The responses to shorter names stay smaller than
@@ -540,7 +530,10 @@ Only if
 is 512 or less,
 clients with shorter names get larger packets.
 .
-.Dl effective MTU 932
+.Bd -literal -offset indent
+effective MTU 929
+effective MTU with other record types: 491 with aaaa; 173 with a; 145 with cname, ns, mx, srv, ptr
+.Ed
 .
 .Pp
 If a response is larger than the recursive resolver's stated maximum

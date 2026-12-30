@@ -12,15 +12,20 @@ import (
 func TestParseRecordType(t *testing.T) {
 	for name, expected := range map[string]uint16{
 		"txt": 16, "NULL": 10, "cname": 5, "a": 1, "aaaa": 28, "mx": 15, "ns": 2, "srv": 33, "caa": 257,
-		"private": 65399, "https": 65, "Ptr": 12,
+		"private": 65399, "https": 65, "Ptr": 12, "65280": 65280, "65400": 65400, "65534": 65534,
 	} {
 		if got, err := ParseRecordType(name); got != expected || err != nil {
 			t.Errorf("%s: %d, %v", name, got, err)
 		}
 	}
-	const expected = `unknown record type "svcb": must be one of: txt, cname, null, a, aaaa, mx, ns, srv, caa, private, https, ptr`
+	const expected = `unknown record type "svcb": must be one of: txt, cname, null, a, aaaa, mx, ns, srv, caa, private, https, ptr, or a number for private use from 65280 to 65534`
 	if got, err := ParseRecordType("svcb"); err == nil || err.Error() != expected {
 		t.Errorf("svcb: %d, %v", got, err)
+	}
+	for _, s := range []string{"", "0", "16", "65279", "65535", "65536", "130936", "-65400", "0xff78", "65400.0", " 65400"} {
+		if got, err := ParseRecordType(s); err == nil {
+			t.Errorf("%q: %d", s, got)
+		}
 	}
 }
 

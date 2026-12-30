@@ -33,7 +33,7 @@ func TestMultiRRSize(t *testing.T) {
 		if test.qtype == dns.RRTypeAAAA {
 			encode = dns.EncodeRDataAAAA
 		}
-		n := maxPayload(test.limit, maxNameLen, nil)
+		n := maxPayload(recordType, test.limit, maxNameLen, nil)
 		if n != test.bytes {
 			t.Errorf("type %d, %d bytes: room for %d bytes, expected %d", test.qtype, test.limit, n, test.bytes)
 		}

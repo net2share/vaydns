@@ -209,7 +209,7 @@ func TestServerLeavesRoom(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	most := maxPayload(0, 0, domain)
+	most := maxPayload(recordType, 0, 0, domain)
 	resolverAddr, pubkey := newServer(t, func(conn net.Conn) { conn.Write(make([]byte, size)) })
 	// With the longest names, the handshake of the client is not a full packet. So the server does not
 	// know how long its names are.
@@ -297,15 +297,15 @@ func TestRepeatedAnswers(t *testing.T) {
 		}
 		ttConn := turbotunnel.NewQueuePacketConn(turbotunnel.DummyAddr{}, 0, 8, "")
 		defer ttConn.Close()
-		paths, answers, sizes := newClientPaths(nil), newRecentAnswers(), newPayloadSizes(testDomain)
+		paths, answers, sizes := newClientPaths(nil), newRecentAnswers(), sizesBelow(testDomain)
 		var before []byte
 		for i, number := range []uint32{0, 0, 0, 1, 0, 256, 256} {
 			hasFiller := nameBased(recordType) && (i == 1 || i == 4 || i == 6)
-			packet := kcpSegment(1, kcp.IKCP_CMD_PUSH, number, 0, min(sizes.mtu(105)-roomForFiller(), 140)-kcp.IKCP_OVERHEAD)
+			packet := kcpSegment(1, kcp.IKCP_CMD_PUSH, number, 0, min(sizes.mtu(105)-roomForFiller(recordType), 140)-kcp.IKCP_OVERHEAD)
 			rand.NewChaCha8([32]byte{byte(number)}).Read(packet[kcp.IKCP_OVERHEAD:])
 			ttConn.WriteTo(packet, id)
 			question := dns.Question{Name: queryWithName(t, nil, 105).Question[0].Name, Type: recordType, Class: dns.ClassIN}
-			answer, _ := answers.get(&tunnelDomain{testDomain, sizes}, []byte{byte(i)}, time.Now())
+			answer, _ := answers.get(&answerSpace{testDomain, sizes}, []byte{byte(i)}, time.Now())
 			ch := make(chan *record, 1)
 			ch <- &record{Resp: &dns.Message{Flags: 0x8400, Question: []dns.Question{question}}, Addr: turbotunnel.DummyAddr{}, ClientID: id, Answer: answer, Size: maxUDPPayload}
 			close(ch)
@@ -350,7 +350,7 @@ func TestNoRoomForFiller(t *testing.T) {
 	const id = turbotunnel.ClientID("ab")
 	defer func(saved uint16) { recordType = saved }(recordType)
 	recordType = dns.RRTypeCNAME
-	sizes := newPayloadSizes(testDomain)
+	sizes := sizesBelow(testDomain)
 	for _, size := range []int{maxUDPPayload, math.MaxUint16} {
 		for less := range fillerLen + 1 {
 			ttConn := turbotunnel.NewQueuePacketConn(turbotunnel.DummyAddr{}, 0, 8, "")
@@ -360,7 +360,7 @@ func TestNoRoomForFiller(t *testing.T) {
 			for i := range 2 {
 				ttConn.WriteTo(packet, id)
 				question := dns.Question{Name: queryWithName(t, nil, 105).Question[0].Name, Type: recordType, Class: dns.ClassIN}
-				answer, _ := answers.get(&tunnelDomain{testDomain, sizes}, []byte{byte(i)}, time.Now())
+				answer, _ := answers.get(&answerSpace{testDomain, sizes}, []byte{byte(i)}, time.Now())
 				ch := make(chan *record, 1)
 				ch <- &record{Resp: &dns.Message{Flags: 0x8400, Question: []dns.Question{question}}, Addr: turbotunnel.DummyAddr{}, ClientID: id, Answer: answer, Size: size}
 				close(ch)

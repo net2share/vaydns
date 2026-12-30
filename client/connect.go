@@ -666,7 +666,7 @@ func (l *link) get(ctx context.Context, now bool) (*session, error) {
 	if path == nil {
 		return nil, &ConnectError{Err: context.Cause(ctx), reason: "connecting to the resolver"}
 	}
-	return nil, newConnectError(path, live, context.Cause(ctx))
+	return nil, newConnectError(path, live, context.Cause(ctx), &l.settings.TunnelServer)
 }
 
 // nextAttempt returns when the pause after a failure is over. The caller holds l.mu.

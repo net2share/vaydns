@@ -268,7 +268,7 @@ func TestSmallerRepeatedQueries(t *testing.T) {
 					t.Fatal(err)
 				}
 				_, question := responseFor(&m, testDomain)
-				a, _ := answers.get(served.current.Load().longest, question, time.Now())
+				a, _ := answers.get(served.current.Load().least[sizeGroup(recordType)], question, time.Now())
 				before := time.Now().Add(-test.delay)
 				a.truncated.Store(&before)
 				a.ready = true

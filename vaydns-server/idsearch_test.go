@@ -177,6 +177,59 @@ func TestFindIDSize(t *testing.T) {
 	}
 }
 
+// On a server for all types, that works with each of them: a query with a wrong size gets an answer without
+// data, and not an error, which would say nothing about the size.
+func TestFindIDSizeWithAllTypes(t *testing.T) {
+	serveAllTypes(t)
+	hook := recordLog(t, log.InfoLevel)
+	otherDefaultInfo.reset()
+	privkey, pubkey := newKey(t)
+	addr := newSizedServer(t, privkey, 2)
+	t.Run("tunnels", func(t *testing.T) {
+		for _, name := range []string{"txt", "null", "https", "65400", "aaaa", "cname", "ptr", "ns", "a"} {
+			t.Run(name, func(t *testing.T) {
+				t.Parallel()
+				tunnel := newClient(t, addr, pubkey)
+				defer tunnel.Close()
+				tunnel.TunnelServer.RecordType = name
+				if err := roundTrip(connectTunnel(t, tunnel), 10_000); err != nil {
+					t.Error(err)
+				}
+			})
+		}
+	})
+	if n := logged(hook, "a client uses client IDs of 4 bytes, but the server accepts only 2"); n != 1 {
+		t.Errorf("%d messages about the size", n)
+	}
+}
+
+// If the client cannot find the size, both sides say what is wrong, with each type.
+func TestWrongIDSizeWithAllTypes(t *testing.T) {
+	serveAllTypes(t)
+	hook := recordLog(t, log.InfoLevel)
+	privkey, pubkey := newKey(t)
+	addr := newSizedServer(t, privkey, 0)
+	for _, name := range []string{"txt", "https", "cname", "aaaa", "a"} {
+		var err error
+		for err == nil { // one in 256 IDs of 8 bytes works
+			hook.Reset()
+			idSizeWarning.reset()
+			tunnel := newClient(t, addr, pubkey)
+			tunnel.TunnelServer.RecordType = name
+			tunnel.TunnelServer.ClientIDSize = 8
+			tunnel.HandshakeTimeout = 3 * time.Second // the server believes type a only after a while
+			err = tunnel.Connect(t.Context())
+			tunnel.Close()
+		}
+		if !strings.Contains(err.Error(), "it uses another client ID size") {
+			t.Errorf("%s: %v", name, err)
+		}
+		if logged(hook, "a client with client IDs of 8 bytes cannot connect: the server accepts 4 or 2 bytes") == 0 {
+			t.Errorf("%s: no warning", name)
+		}
+	}
+}
+
 // A server that uses another size answers, but never completes a handshake. The log says why.
 func TestFindNoIDSize(t *testing.T) {
 	hook := recordLog(t, log.InfoLevel)

@@ -81,6 +81,11 @@ var Settings = []Setting{
 
 	{fields{"RecordType": "cnmae"}, args("-record-type cnmae"), `unknown record type "cnmae"`, Everywhere},
 	{fields{"RecordType": "CNAME"}, args("-record-type CNAME"), "", Everywhere},
+	{fields{"RecordType": "65280"}, args("-record-type 65280"), "", Everywhere},
+	{fields{"RecordType": "65534"}, args("-record-type 65534"), "", Everywhere},
+	{fields{"RecordType": "65279"}, args("-record-type 65279"), "a number for private use from 65280 to 65534", Everywhere},
+	{fields{"RecordType": "65535"}, args("-record-type 65535"), "a number for private use from 65280 to 65534", Everywhere},
+	{fields{"RecordType": "16"}, args("-record-type 16"), "a number for private use from 65280 to 65534", Everywhere},
 	{fields{"RecordType": "txt\n"}, []string{"-record-type", "txt\n"}, `-record-type: unknown record type "txt\n"`, ProgramOnly},
 	// The type has no effect with DnsttCompat, which the log says.
 	{fields{"RecordType": "cnmae", "DnsttCompat": true}, args("-record-type cnmae -dnstt-compat"), `-record-type: unknown record type "cnmae"`, ProgramOnly},

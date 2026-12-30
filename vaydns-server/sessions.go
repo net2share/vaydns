@@ -302,11 +302,10 @@ type sessionTable struct {
 	streamsWarning   limitedWarning // for streams above maxStreams
 
 	// mtu returns the size of KCP packets that fit into the responses to all queries
-	// of a client so far. If it is nil, sessions keep the size that they start with.
-	mtu func(turbotunnel.ClientID) int
-	// anyName is whether that size is right before the names of the client are known. With cname,
-	// ns, mx and srv, it depends only on the longest domain, which can change at any time.
-	anyName bool
+	// of a client, or 0 to leave it as it is, and a number for what this is based on: with
+	// another one than before, packets can also get larger. namesAreKnown is whether the client
+	// has sent a name of its full length. If mtu is nil, sessions keep the size that they start with.
+	mtu func(id turbotunnel.ClientID, namesAreKnown bool) (mtu, basis int)
 
 	// The constants of the same names, which tests shorten.
 	sessionEndTimeout, finishedTimeout time.Duration
@@ -627,7 +626,7 @@ type sessionConn struct {
 	// Whether the client has sent a full packet. Its queries have hardly longer
 	// names than the one with that packet: a filler can add two letters.
 	fullPacket atomic.Bool
-	mtu        int // what Write has set, or 0
+	mtu, basis int // what Write has set, or 0, and what it was based on
 }
 
 // Read finds out whether the client has sent a full packet. The Noise channel reads
@@ -642,22 +641,24 @@ func (c *sessionConn) Read(p []byte) (int, error) {
 	return n, err
 }
 
-// Write makes the packets for p as large as the names of the client allow. They get
-// smaller again only if one of its queries has a longer name after all. Packets that are
-// too large by then wait for a query with a shorter name, such as a poll.
-//
-// With cname, ns, mx, srv and ptr, they also get smaller when a longer domain is added. Those from
-// before still fit below the domain that the client has used.
+// Write makes the packets for p as large as the names of the client and its record type allow. They
+// get smaller if one of its queries has a longer name after all, or another type with less room, and
+// with the types that have the data in a name also when a longer domain is added. They get larger only
+// when the names become known, or when the client uses other types than before. Packets that are too large by then wait for a query with a
+// shorter name, such as a poll.
 func (c *sessionConn) Write(p []byte) (int, error) {
 	c.writeOnce.Do(func() { c.writeErr = c.sessions.accept(c.UDPSession) })
 	if c.writeErr != nil {
 		return 0, c.writeErr
 	}
-	if addr, ok := c.RemoteAddr().(sessionAddr); ok && c.sessions.mtu != nil && (c.fullPacket.Load() || c.sessions.anyName) {
-		if mtu := c.sessions.mtu(addr.clientID); c.mtu == 0 || mtu < c.mtu {
-			c.mtu = mtu
-			c.SetMtu(mtu)
-			log.Debugf("session %08x: MTU %d", addr.conv, mtu)
+	if addr, ok := c.RemoteAddr().(sessionAddr); ok && c.sessions.mtu != nil {
+		mtu, basis := c.sessions.mtu(addr.clientID, c.fullPacket.Load())
+		if mtu > 0 && (c.mtu == 0 || mtu < c.mtu || basis != c.basis) {
+			if mtu != c.mtu {
+				c.SetMtu(mtu)
+				log.Debugf("session %08x: MTU %d", addr.conv, mtu)
+			}
+			c.mtu, c.basis = mtu, basis
 		}
 	}
 	return c.UDPSession.Write(p)

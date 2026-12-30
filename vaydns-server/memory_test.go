@@ -17,7 +17,7 @@ func TestStartMemory(t *testing.T) {
 	const typeName = "VAYDNS_TEST_START_MEMORY"
 	name := os.Getenv(typeName)
 	if name == "" {
-		for _, name := range []string{"txt", "a", "cname"} {
+		for _, name := range []string{"txt", "a", "cname", "all"} {
 			// In a process of its own, the memory of other tests does not count.
 			cmd := exec.Command(os.Args[0], "-test.run=^TestStartMemory$", "-test.v")
 			cmd.Env = append(os.Environ(), typeName+"="+name)
@@ -31,7 +31,9 @@ func TestStartMemory(t *testing.T) {
 	}
 
 	var err error
-	if recordType, err = dns.ParseRecordType(name); err != nil {
+	if name == "all" {
+		recordType = allTypes
+	} else if recordType, err = dns.ParseRecordType(name); err != nil {
 		t.Fatal(err)
 	}
 	server, conn := udpPair(t)

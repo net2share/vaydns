@@ -312,7 +312,7 @@ func TestResponseSizes(t *testing.T) {
 	defer func(saved uint16) { recordType = saved }(recordType)
 	for name, qtype := range map[string]uint16{"txt": dns.RRTypeTXT, "aaaa": dns.RRTypeAAAA, "cname": dns.RRTypeCNAME} {
 		recordType = qtype
-		sizes := newPayloadSizes(testDomain)
+		sizes := sizesBelow(testDomain)
 		capacity := sizes[maxNameLen]
 		for _, dataSize := range []int{0, 60, capacity - 2} {
 			for _, size := range []uint16{0, 512, 600, 1231, 1232, 4096} {
@@ -402,7 +402,7 @@ func TestResponseSizesLater(t *testing.T) {
 	defer ttConn.Close()
 	ch := make(chan *record)
 	defer close(ch)
-	sizes := newPayloadSizes(testDomain)
+	sizes := sizesBelow(testDomain)
 	capacity := sizes[maxNameLen]
 	go sendLoop(server, newClientPaths(nil), ttConn, newSessionTable(time.Minute), ch)
 	large := &tcpConn{Conn: fakeTCPConn{}, responses: make(chan []byte, 1)}

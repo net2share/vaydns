@@ -161,7 +161,7 @@ var (
 	// of 1232. Cloudflare's was 1452, and Google's was 4096.
 	maxUDPPayload = 1280 - 40 - 8
 
-	// recordType is the DNS record type used for downstream data encoding.
+	// recordType is the only DNS record type that the server answers, or allTypes.
 	// Set from the -record-type command-line flag.
 	recordType uint16 = dns.RRTypeTXT
 )
@@ -786,8 +786,8 @@ func responseFor(query *dns.Message, domain dns.Name) (*dns.Message, []byte) {
 		return resp, nil
 	}
 
-	if question.Type != recordType {
-		// We only support the configured QTYPE.
+	if !isServed(question.Type) {
+		// We only support the types that can carry data, or the configured one.
 		resp.Flags |= dns.RcodeNameError
 		// No log message here; it's common for recursive resolvers to
 		// send NS or A queries when the client only asked for a TXT. I
@@ -832,7 +832,7 @@ type record struct {
 	Resp     *dns.Message
 	Addr     net.Addr
 	ClientID turbotunnel.ClientID
-	Answer   *answer   // nil in a response without data, such as an error; it has the domain
+	Answer   *answer   // nil in a response without data, such as an error; it has the domain and the sizes
 	Size     int       // the maximum size of the response, or 0 to refuse the query
 	TCP      bool      // whether the resolver can ask again over TCP
 	OnlyTCP  bool      // whether it must do that to get more
@@ -1073,11 +1073,28 @@ func recvLoop(domains *domains, dnsConn survive.Reader, ttConn *turbotunnel.Queu
 		if idSize == 0 {
 			idSize = idSizeOf(payload)
 		}
+		var space *answerSpace
+		// Whether the query has the whole name of a client, but is not from it: many resolvers ask for
+		// each name with another type first, by themselves, and anybody who sees it can repeat it.
+		isForeign := false
+		if len(payload) >= idSize {
+			qtype := query.Question[0].Type
+			if space = domain.spaces[formOf(qtype)]; space == nil {
+				payload = nil // there is too little room for this type
+			} else if recordType == allTypes {
+				if who := paths.whoAsks(payload, idSize, qtype, time.Now()); who != fromClient {
+					isForeign, payload = who == fromOther, nil
+				}
+			}
+		}
 		// Extract the ClientID from the payload.
 		var clientID turbotunnel.ClientID
 		var ans *answer
 		var isSmall, canUseTCP, repeated bool
-		if len(payload) < idSize {
+		if isForeign {
+			// The answer has no error and no data. After it, a resolver goes on with the query of
+			// the client, whose packets come again with it.
+		} else if len(payload) < idSize {
 			// Payload is not long enough to contain a ClientID.
 			if resp != nil && resp.Rcode() == dns.RcodeNoError && !isBadVers(resp) {
 				resp.Flags |= dns.RcodeNameError
@@ -1102,11 +1119,11 @@ func recvLoop(domains *domains, dnsConn survive.Reader, ttConn *turbotunnel.Queu
 			now := time.Now()
 			var isLate bool
 			if size < maxUDPPayload {
-				isLate, isSmall, canUseTCP = paths.small(clientID, addr, answers.has(domain, question), now)
+				isLate, isSmall, canUseTCP = paths.small(clientID, addr, answers.has(space, question), now)
 			} else if !overTCP {
 				paths.full(clientID, now)
 			}
-			if isLate && !nameBased(recordType) {
+			if isLate && !nameBased(query.Question[0].Type) {
 				// The client may not wait for the answer any more, and
 				// would lose the packets in it. Those in the query are
 				// old, and an old ACK would tell KCP that the round
@@ -1115,7 +1132,7 @@ func recvLoop(domains *domains, dnsConn survive.Reader, ttConn *turbotunnel.Queu
 				// not repeat the query again and again.
 				size, payload = 0, nil
 				canUseTCP = paths.try(clientID, addr, now)
-			} else if ans, repeated = answers.get(domain, question, now); repeated {
+			} else if ans, repeated = answers.get(space, question, now); repeated {
 				payload = nil // KCP has these packets already
 			}
 			paths.query(clientID, nameLen(name))
@@ -1159,8 +1176,8 @@ const fillerLen = 2
 
 // roomForFiller returns how many bytes shorter the packets of KCP must be, so that there is room
 // for a filler if answers of the record type can get one.
-func roomForFiller() int {
-	if nameBased(recordType) {
+func roomForFiller(rrType uint16) int {
+	if nameBased(rrType) {
 		return fillerLen
 	}
 	return 0
@@ -1170,7 +1187,7 @@ func roomForFiller() int {
 // Answer section using the record type from the query's Question.
 func encodeResponsePayload(rec *record, data []byte, domain dns.Name) error {
 	qtype := rec.Resp.Question[0].Type
-	switch qtype {
+	switch formOf(qtype) {
 	case dns.RRTypeA, dns.RRTypeAAAA:
 		chunkSize, encode := 4, dns.EncodeRDataA
 		if qtype == dns.RRTypeAAAA {
@@ -1398,11 +1415,11 @@ func sendLoop(dnsConn net.PacketConn, paths *clientPaths, ttConn *turbotunnel.Qu
 						}
 					}
 				}
-				if nameBased(rec.Resp.Question[0].Type) && 2+len(p) > room {
-					// It is from before this domain was added, which is longer than
-					// the others. It can never go out below it, and must not hold up
-					// the packets behind it. If the client still needs it, KCP sends it
-					// again, perhaps for a query below another domain.
+				if 2+len(p) > rec.Answer.space.sizes[0] {
+					// It is for a type with more room, or from before this domain was
+					// added, which is longer than the others. It can never go out here,
+					// and must not hold up the packets behind it. If the client still
+					// needs it, KCP sends it again, perhaps for another query.
 					continue
 				}
 				// We wait for the first packet in a bundle
@@ -1461,7 +1478,7 @@ func sendLoop(dnsConn net.PacketConn, paths *clientPaths, ttConn *turbotunnel.Qu
 // room returns how much data the largest usual response to the query has. Only a query with an
 // Answer has room.
 func (rec *record) room() int {
-	return rec.Answer.domain.sizes[nameLen(rec.Resp.Question[0].Name)]
+	return rec.Answer.space.sizes[nameLen(rec.Resp.Question[0].Name)]
 }
 
 // isFullSize returns whether a response over UDP may be as large as any.
@@ -1482,7 +1499,7 @@ func fits(data []byte, room int, recs []*record) bool {
 	if size == maxUDPPayload {
 		return false
 	}
-	buf, err := recs[0].response(data, recs[0].Answer.domain.name)
+	buf, err := recs[0].response(data, recs[0].Answer.space.domain)
 	return err == nil && len(buf) <= size
 }
 
@@ -1556,7 +1573,7 @@ func sendResponse(dnsConn net.PacketConn, paths *clientPaths, rec *record) error
 	if rec.Answer == nil {
 		buf, err = rec.Resp.WireFormat()
 	} else if rec.Answer.ready {
-		buf, err = rec.response(rec.Answer.payload, rec.Answer.domain.name)
+		buf, err = rec.response(rec.Answer.payload, rec.Answer.space.domain)
 		if err == nil && rec.Answer.before > 0 && rec.Resp.Question[0].Type == dns.RRTypeTXT {
 			buf, err = rec.otherBorders(buf)
 		}
@@ -1630,17 +1647,17 @@ func nameOf(n int) dns.Name {
 	return name
 }
 
-// maxPayload returns how many bytes of data fit into a response of at most limit
-// bytes to a query with a name of so many octets. It counts them, because building
+// maxPayload returns how many bytes of data fit into a response of this type and of at
+// most limit bytes to a query with a name of so many octets. It counts them, because building
 // responses for all lengths of a name takes up to 100 MB of memory. The tests compare
 // it with responses like those that clients get.
-func maxPayload(limit, octets int, domain dns.Name) int {
+func maxPayload(rrType uint16, limit, octets int, domain dns.Name) int {
 	// The header, the question and the OPT record always take the same. Each answer
 	// has a pointer to the name and 10 bytes before its data.
 	room := limit - 12 - (octets + 4) - (1 + 10)
 	const answer = 2 + 10
 	size := 0
-	switch recordType {
+	switch formOf(rrType) {
 	case dns.RRTypeA:
 		size = dns.MultiRRCapacity(room/(answer+4), 4)
 	case dns.RRTypeAAAA:
@@ -1676,16 +1693,26 @@ func maxPayload(limit, octets int, domain dns.Name) int {
 // name would take half of that.
 type payloadSizes [maxNameLen + 1]int
 
-func newPayloadSizes(domain dns.Name) *payloadSizes {
+// There are the same sizes for all of the types, those of the one with the least room.
+func newPayloadSizes(types []uint16, domain dns.Name) *payloadSizes {
 	var sizes payloadSizes
 	for n := range sizes {
 		longest := maxNameLen
 		if maxUDPPayload <= classicSize {
 			longest = n
 		}
-		sizes[n] = maxPayload(maxUDPPayload, longest, domain)
+		sizes[n] = leastPayload(types, maxUDPPayload, longest, domain)
 	}
 	return &sizes
+}
+
+// leastPayload returns the least maxPayload of these types.
+func leastPayload(types []uint16, limit, octets int, domain dns.Name) int {
+	least := math.MaxInt
+	for _, t := range types {
+		least = min(least, maxPayload(t, limit, octets, domain))
+	}
+	return least
 }
 
 // mtu returns the size of the largest packet that fits, with its length in 2 bytes, into
@@ -1696,14 +1723,14 @@ func (s *payloadSizes) mtu(nameLen int) int { return s[nameLen] - 2 }
 const usualNameLen = 102
 
 // log logs the size of packets, and warns if there would be more room with a smaller -mtu.
-func (s *payloadSizes) log(domain dns.Name) {
+func (s *payloadSizes) log(types []uint16, domain dns.Name) {
 	mtu, usual := s.mtu(maxNameLen), s.mtu(usualNameLen)
 	if usual == mtu {
 		log.Infof("effective MTU %d", mtu)
 	} else {
 		log.Infof("effective MTU %d, and %d for clients with the default -max-qname-len", mtu, usual)
 	}
-	classic := func(nameLen int) int { return maxPayload(classicSize, nameLen, domain) - 2 }
+	classic := func(nameLen int) int { return leastPayload(types, classicSize, nameLen, domain) - 2 }
 	if maxUDPPayload > classicSize && classic(maxNameLen) >= minMTU && classic(usualNameLen) > usual {
 		log.Warnf("there is more room for data with -mtu %d (%d bytes for clients with the default -max-qname-len) than with -mtu %d (%d)",
 			classicSize, classic(usualNameLen), maxUDPPayload, usual)
@@ -1714,24 +1741,32 @@ func (s *payloadSizes) log(domain dns.Name) {
 const minMTU = 80
 
 // tooSmallError says what has to change when responses are too small.
-func tooSmallError(domain dns.Name) error {
-	name := "txt"
-	for _, s := range []string{"null", "caa", "a", "aaaa", "cname", "ns", "mx", "srv", "private", "https", "ptr"} {
-		if t, err := dns.ParseRecordType(s); err == nil && t == recordType {
-			name = s
-		}
+func tooSmallError(rrType uint16, domain dns.Name) error {
+	switch {
+	case recordType == allTypes:
+		return fmt.Errorf("-mtu must be at least %d, but is %d", leastMTU(rrType), maxUDPPayload)
+	case !nameBased(rrType):
+		return fmt.Errorf("-mtu must be at least %d with -record-type %s, but is %d", leastMTU(rrType), typeName(recordType), maxUDPPayload)
 	}
-	for limit := max(maxUDPPayload, 0); limit <= maxClientPayload; limit++ {
-		if maxPayload(limit, maxNameLen, domain)-2 >= minMTU {
-			return fmt.Errorf("-mtu must be at least %d with -record-type %s, but is %d", limit, name, maxUDPPayload)
-		}
+	return fmt.Errorf("%s: the domain is too long for -record-type %s: it can have at most %d characters", domain, typeName(recordType), longestDomain(rrType))
+}
+
+// leastMTU returns the smallest -mtu for a type that has its data not in a name.
+func leastMTU(rrType uint16) int {
+	limit := 0
+	for maxPayload(rrType, limit, maxNameLen, nil)-2 < minMTU {
+		limit++
 	}
-	// The data is in one name, below the domain, so -mtu does not matter.
-	longest := 0
-	for maxPayload(0, maxNameLen, nameOf(longest+1+2))-2 >= minMTU {
-		longest++
+	return limit
+}
+
+// longestDomain returns how many characters a domain can have at most for a type that has its data in
+// a name below it, so that -mtu does not matter.
+func longestDomain(rrType uint16) (characters int) {
+	for maxPayload(rrType, 0, maxNameLen, nameOf(characters+1+2))-2 >= minMTU {
+		characters++
 	}
-	return fmt.Errorf("%s: the domain is too long for -record-type %s: it can have at most %d characters", domain, name, longest)
+	return characters
 }
 
 // longDomain returns a warning if clients with the default settings cannot use the domain. They
@@ -1786,9 +1821,8 @@ func run(privkey []byte, domains *domains, upstream string, dnsConn net.PacketCo
 	// starts with packets that fit even in the worst case of a maximum-length
 	// name. With a small -mtu, they get larger once we know the longest name that
 	// its client sends, see payloadSizes. A client can use each of the domains, so
-	// packets fit below the longest one.
-	longest := domains.current.Load().longest
-	longest.sizes.log(longest.name)
+	// packets fit below the longest one. And they fit into the types that it uses.
+	domains.current.Load().logSizes()
 	if domains.file != "" {
 		done, ended := make(chan struct{}), make(chan struct{})
 		defer func() { close(done); <-ended }()
@@ -1811,11 +1845,23 @@ func run(privkey []byte, domains *domains, upstream string, dnsConn net.PacketCo
 		tcp = newTCPQueries(dnsListener, maxTCPConns, tcpTimeout)
 	}
 	answers, paths, names := newRecentAnswers(), newClientPaths(tcp), newShortNames()
-	filler := roomForFiller()
-	sessions.anyName = nameBased(recordType)
-	sessions.mtu = func(id turbotunnel.ClientID) int { return domains.mtu(paths.longestName(id)) - filler }
+	served := servedForms()
+	sessions.mtu = func(id turbotunnel.ClientID, namesAreKnown bool) (mtu, basis int) {
+		nameLen := maxNameLen
+		if namesAreKnown {
+			nameLen, basis = paths.longestName(id), 1
+		}
+		groups := served
+		if len(served) > 1 {
+			var number int
+			groups, number = paths.typesOf(id, time.Now())
+			basis += 2 * number
+		}
+		return domains.mtu(groups, nameLen), basis
+	}
 	go func() {
-		err := acceptSessions(ln, sessions, privkey, domains.mtu(maxNameLen)-filler, upstream, keepAlive, kcpWindowSize)
+		// Before the first data of a session is cut, its size becomes that for its client.
+		err := acceptSessions(ln, sessions, privkey, domains.mtu(served, maxNameLen), upstream, keepAlive, kcpWindowSize)
 		if err != nil {
 			log.Warnf("accept sessions: %v", err)
 		}
@@ -1930,7 +1976,7 @@ Example:
 	flag.StringVar(&keepAliveStr, "keepalive", defaultKeepAlive.String(), "keepalive ping interval (e.g. 2s, 500ms); must be less than idle-timeout")
 	flag.BoolVar(&compatDnstt, "dnstt-compat", false, "deprecated, goes away in v0.5: use original dnstt wire format (8-byte ClientID, padding prefixes)")
 	flag.IntVar(&clientIDSize, "clientid-size", 0, "deprecated, but works as before in v0.4; v0.5 ignores it: accept only clients with this client ID size in bytes (default 4 and 2, the defaults of clients since v0.3.0 and before). With many clients, 4 is better, because those with 2 bytes can get the same ID and interrupt each other; then clients before v0.3.0 can only connect if they set 4 too. Ignored when -dnstt-compat is set")
-	flag.StringVar(&recordTypeStr, "record-type", "txt", "DNS record type for downstream data (txt, null, cname, a, aaaa, mx, ns, srv, caa, private, https, ptr)")
+	flag.StringVar(&recordTypeStr, "record-type", "", "deprecated: without it, the server answers every record type, each client with the one that it uses. With it, only this one: txt, null, cname, a, aaaa, mx, ns, srv, caa, private, https, ptr, or a number from 65280 to 65534")
 	flag.IntVar(&queueSize, "queue-size", turbotunnel.QueueSize, "packet queue size for DNS tunnel transport, at least 32")
 	flag.IntVar(&kcpWindowSize, "kcp-window-size", 0, "KCP send/receive window size in packets (0 = queue-size/2)")
 	flag.StringVar(&queueOverflowStr, "queue-overflow", string(turbotunnel.DefaultQueueOverflowMode), "queue overflow behavior: drop or block")
@@ -1953,12 +1999,14 @@ Example:
 	log.SetLevel(level)
 	log.SetFormatter(&log.TextFormatter{FullTimestamp: true, TimestampFormat: "2006-01-02 15:04:05"})
 
-	rt, err := dns.ParseRecordType(recordTypeStr)
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "%v\n", err)
-		os.Exit(1)
+	recordType = allTypes
+	if recordTypeStr != "" {
+		recordType, err = dns.ParseRecordType(recordTypeStr)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "%v\n", err)
+			os.Exit(1)
+		}
 	}
-	recordType = rt
 
 	if genKey {
 		// -gen-key mode.
@@ -2199,10 +2247,10 @@ Example:
 		var wireConfig turbotunnel.WireConfig
 		if compatDnstt {
 			log.Warnf("-dnstt-compat is deprecated and goes away in v0.5. If your clients are VayDNS, leave it out on both sides. For dnstt clients, use the original dnstt-server with the same key file.")
-			if recordType != dns.RRTypeTXT {
+			if recordType != dns.RRTypeTXT && recordType != allTypes {
 				log.Warnf("-dnstt-compat forces record-type to txt; ignoring -record-type %s", recordTypeStr)
-				recordType = dns.RRTypeTXT
 			}
+			recordType = dns.RRTypeTXT
 			wireConfig = turbotunnel.WireConfig{ClientIDSize: 8, Compat: true}
 		} else {
 			if clientIDSize <= 0 && explicitFlags["clientid-size"] {
@@ -2213,6 +2261,9 @@ Example:
 				log.Warnf("-clientid-size is deprecated, but works as before in v0.4, so keep it if you need it; v0.5 will ignore it")
 			}
 			wireConfig = turbotunnel.WireConfig{ClientIDSize: clientIDSize}
+		}
+		if recordTypeStr != "" && !compatDnstt {
+			log.Warnf("-record-type is deprecated: leave it out, then each client can use the record type that works for it")
 		}
 		log.Infof("wire config: clientid-size=%s compat=%v", idSizes(wireConfig), wireConfig.Compat)
 		served, err := newDomains(names)

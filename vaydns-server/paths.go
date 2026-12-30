@@ -80,6 +80,7 @@ type clientPath struct {
 	since     time.Time // the start of the last measurement
 
 	longestName int // of the client's queries, in octets
+	types       usedTypes
 
 	repeated [256]uint8 // how often each of the last segments was sent again, by its number
 }
