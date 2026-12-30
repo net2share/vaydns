@@ -636,6 +636,7 @@ func TestDomainOptions(t *testing.T) {
 	const started = "effective MTU"
 	file := newDomainFile(t, "t.example.com", "u.example.com")
 	wrong := newDomainFile(t, "t.example.com", "a.t.example.com")
+	empty := newDomainFile(t)
 	const both = "level=info msg=\"serving domain: t.example.com\"\n TIME level=info msg=\"serving domain: u.example.com\"\n"
 	for _, test := range []struct {
 		args     string
@@ -657,6 +658,9 @@ func TestDomainOptions(t *testing.T) {
 		{"-domain t.example.com -domain a.t.example.com", "a.t.example.com is below t.example.com", false},
 		{"-domain-file " + wrong.name, "a.t.example.com is below t.example.com", false},
 		{"-domain-file " + file.name + ".missing", "cannot read the domains: ", false},
+		{"-domain-file " + empty.name, "cannot read the domains: " + empty.name + ": there is no domain", false},
+		{"-domain t.example.com -upstream unix:app.sock", "for a Unix socket, the path must have a slash", true},
+		{"-domain t.example.com -upstream unix:8000", "for a Unix socket, the path must have a slash", true},
 	} {
 		output := regexp.MustCompile(`time="[^"]*"`).ReplaceAllString(runServerProgram(t, started, test.args), " TIME")
 		if !strings.Contains(output, test.expected) || strings.Contains(output, started) != test.starts {

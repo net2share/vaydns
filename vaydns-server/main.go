@@ -2060,6 +2060,10 @@ Example:
 				fmt.Fprintf(os.Stderr, "cannot read the domains: %s: %v\n", domainFile, err)
 				os.Exit(1)
 			}
+			if len(names) == 0 {
+				fmt.Fprintf(os.Stderr, "cannot read the domains: %s: there is no domain\n", domainFile)
+				os.Exit(1)
+			}
 		}
 		// We keep upstream as a string in order to eventually pass it
 		// to net.Dial in handleStream. But for the sake of displaying
@@ -2085,7 +2089,11 @@ Example:
 				// Failure to resolve the host portion is only a
 				// warning. The name will be re-resolved on each
 				// net.Dial in handleStream.
-				log.Warnf("cannot resolve upstream host %+q: %v", upstreamHost, err)
+				hint := ""
+				if upstreamHost == "unix" {
+					hint = "; for a Unix socket, the path must have a slash, as in unix:./app.sock"
+				}
+				log.Warnf("cannot resolve upstream host %+q: %v%s", upstreamHost, err, hint)
 			} else if upstreamIPAddr.IP == nil {
 				// Handle the special case of an empty string
 				// for the host portion, which resolves to a nil
