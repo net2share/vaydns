@@ -119,6 +119,10 @@ const (
 	// data may be on its way to them, and the round trip is taken off.
 	ownResponseDelay = 400 * time.Millisecond
 
+	// udpReadBuffer is how much the kernel may hold of the queries that arrive while the server
+	// is busy. The default of Linux is full after about 0.2 MB, and then queries are lost.
+	udpReadBuffer = 4 << 20
+
 	// How many copies of sendLoop there are. Clients that share one end the
 	// wait of each other's queries.
 	numSendLoops = 256
@@ -861,6 +865,18 @@ func NewAddrKey(addr *net.UDPAddr) UDPAddrKey {
 	key.Port = addr.Port
 	key.Zone = addr.Zone
 	return key
+}
+
+// listenDNS opens the socket for DNS over UDP.
+func listenDNS(addr string) (net.PacketConn, error) {
+	conn, err := net.ListenPacket("udp", addr)
+	if err != nil {
+		return nil, err
+	}
+	if c, ok := conn.(*net.UDPConn); ok {
+		c.SetReadBuffer(udpReadBuffer) // the kernel may allow less, which is no error
+	}
+	return conn, nil
 }
 
 // isListenAddr returns whether packets sent to addr come to the server itself,
@@ -2024,7 +2040,7 @@ Example:
 			fmt.Fprintf(os.Stderr, "the -udp option is required\n")
 			os.Exit(1)
 		}
-		dnsConn, err := net.ListenPacket("udp", udpAddr)
+		dnsConn, err := listenDNS(udpAddr)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "opening UDP listener: %v\n", err)
 			os.Exit(1)
