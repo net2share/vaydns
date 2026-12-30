@@ -367,7 +367,7 @@ r.Fingerprints = "Firefox"            // TLS fingerprints for DoT and DoH, see "
 r.RoundTripper = customTransport      // custom HTTP transport for DoH (then Fingerprints has no effect)
 r.DialerControl = socketControl       // called for every socket to the resolver (SO_MARK, SO_BINDTODEVICE, etc.)
 r.DialContext = dialFunction          // opens every connection to the resolver, instead of DialerControl
-r.UDPWorkers = 50                     // concurrent UDP workers (0 = 100), see "Speed and traffic"
+r.UDPWorkers = 50                     // concurrent UDP workers (0 = 100), see "Speed, traffic and memory"
 r.UDPSharedSocket = true              // single socket mode
 r.UDPQueriesPerSocket = 10            // queries from one socket and source port (0 = 5, -1 = keep the socket)
 r.UDPTimeout = 500 * time.Millisecond // per-query timeout
@@ -398,6 +398,10 @@ t.Logger = logger                               // see "Logging"
 t.PacketQueueSize = 512                             // queue capacity
 t.KCPWindowSize = 256                               // KCP window, at most PacketQueueSize (0 = half of it)
 t.QueueOverflowMode = turbotunnel.QueueOverflowDrop // "drop" or "block"
+
+// Memory for programs that do not read, see "Speed, traffic and memory"
+t.MaxSessionBuffer = 4 << 20  // bytes of all connections together
+t.MaxStreamBuffer = 256 << 10 // bytes of each
 ```
 
 The defaults are constants, such as `client.DefaultUDPWorkers`, `client.DefaultMaxQnameLen` and `client.DefaultKeepAlive`. Do not copy the numbers: they can change with a new version.
@@ -691,6 +695,8 @@ func (p *Phone) Start(resolver, domain, publicKey string, app Callbacks) error {
 				return nil
 			},
 		},
+		MaxSessionBuffer: 4 << 20, // a phone gives a VPN app only little memory
+
 		Logger: slog.New(slog.NewTextHandler(logLines{app}, nil)),
 		OnState: func(state client.State, err error) {
 			reason := ""
@@ -765,17 +771,35 @@ An app has to say when the network has changed, or connections stay dead for a w
 - **Android after a sleep:** the network can be the same as before, so `onAvailable` is not called, but the old connections may be dead. Register a receiver for `PowerManager.ACTION_DEVICE_IDLE_MODE_CHANGED`, and call `NetworkChanged` when `isDeviceIdleMode` is false.
 - **iOS:** in `pathUpdateHandler` of an `NWPathMonitor` when `status` is `.satisfied`, and in `wake()` of a packet tunnel provider.
 
+### Memory
+
+A phone often gives a VPN app only little memory, so the example sets `MaxSessionBuffer` to 4 MB: see [Speed, traffic and memory](#speed-traffic-and-memory). A memory limit for Go, such as `debug.SetMemoryLimit`, helps as well.
+
 ### Sockets outside of the VPN
 
 After `Stop`, `Protect` and `Log` can still get a few calls, `Protect` up to about a hundred over UDP. So do not release what they need in the same moment. `State` gets at most one.
 
 The only connections are those to the resolver, and `Protect` keeps them out of the VPN. Use an IP address for the resolver, because the system looks up a name without protection.
 
-## Speed and traffic
+## Speed, traffic and memory
 
 **UDP workers.** Over UDP, a worker waits for the answer to its query before it sends the next one, so `UDPWorkers` limits the speed. More of them can make a tunnel faster when the resolver is far away, but public resolvers limit the number of queries, and may then stop answering for a while. In our tests, Google (`8.8.8.8`) went silent for a domain for about 15 minutes after about a minute with around 1,000 queries per second, from all users of the domain together. With `TunnelServer.RPS = 700` and one client, it kept answering in a test of 4 minutes. `RPS` counts for each tunnel, so several busy ones need a smaller number.
 
 **An idle tunnel.** With the defaults, an open tunnel that nobody uses needs about 70 MB a day over UDP. With a `KeepAlive` of 5 s on both sides (`-keepalive 5s` on the server), it is about 30 MB. In return, messages that the server sends by itself arrive later.
+
+**Paused downloads.** When a program stops reading, for example because the user has paused a video, what is on its way waits in the memory of your app: up to `MaxStreamBuffer` for each connection and `MaxSessionBuffer` for all together. When that is full, every connection has to wait, also new ones, until one of the paused goes on or is closed. A VPN app on a phone often has little memory. There, set `MaxSessionBuffer = 4 << 20` (4 MB); `MaxStreamBuffer` is then smaller, too:
+
+| `MaxSessionBuffer` | `MaxStreamBuffer`, if you do not set it | So many paused downloads leave room for others | The process grows by at most about |
+|---|---|---|---|
+| 16 MB (the default) | 1 MB | 15 | 37 MB |
+| 8 MB | 512 KB | 15 | 21 MB |
+| 4 MB | 256 KB | 15 | 13 MB |
+| 1 MB | 256 KB | 3 | 6 MB |
+
+- The process grows by about twice the limit and 3 to 5 MB more, because the garbage collector of Go does not run all the time. It needs more if the program behind the server writes many very small pieces: with 16 bytes each, about 5 times as much.
+- When a session is lost, its paused connections keep their data until your program closes them, in addition to those of the next session.
+- With 4 MB or less, a single download was 3 to 7 % slower in our tests with a round trip of 80 ms, and 5 to 15 % with 300 ms. With 8 MB, or with four downloads at the same time, there was no difference.
+- 256 KB for each connection and 512 KB for all are the least that is allowed.
 
 ## From the old functions to the new ones
 

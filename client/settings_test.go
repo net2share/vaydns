@@ -64,7 +64,7 @@ var stepOf = map[string]int{
 	"Addr": 2, "RecordType": 2,
 	"MTU": 3, "ClientIDSize": 3, "MaxQnameLen": 3,
 	"PubKey": 4, "HandshakeTimeout": 4,
-	"KeepAlive": 5, "IdleTimeout": 5,
+	"KeepAlive": 5, "IdleTimeout": 5, "MaxSessionBuffer": 5, "MaxStreamBuffer": 5,
 }
 
 // ListenAndServe refuses what cannot work before it opens a socket or a port, and each step

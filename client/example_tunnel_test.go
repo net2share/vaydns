@@ -284,6 +284,8 @@ func (p *Phone) Start(resolver, domain, publicKey string, app Callbacks) error {
 				return nil
 			},
 		},
+		MaxSessionBuffer: 4 << 20, // a phone gives a VPN app only little memory
+
 		Logger: slog.New(slog.NewTextHandler(logLines{app}, nil)),
 		OnState: func(state client.State, err error) {
 			reason := ""
@@ -367,7 +369,7 @@ func ExampleTunnel_settings() {
 	r.RoundTripper = customTransport      // custom HTTP transport for DoH (then Fingerprints has no effect)
 	r.DialerControl = socketControl       // called for every socket to the resolver (SO_MARK, SO_BINDTODEVICE, etc.)
 	r.DialContext = dialFunction          // opens every connection to the resolver, instead of DialerControl
-	r.UDPWorkers = 50                     // concurrent UDP workers (0 = 100), see "Speed and traffic"
+	r.UDPWorkers = 50                     // concurrent UDP workers (0 = 100), see "Speed, traffic and memory"
 	r.UDPSharedSocket = true              // single socket mode
 	r.UDPQueriesPerSocket = 10            // queries from one socket and source port (0 = 5, -1 = keep the socket)
 	r.UDPTimeout = 500 * time.Millisecond // per-query timeout
@@ -398,6 +400,10 @@ func ExampleTunnel_settings() {
 	t.PacketQueueSize = 512                             // queue capacity
 	t.KCPWindowSize = 256                               // KCP window, at most PacketQueueSize (0 = half of it)
 	t.QueueOverflowMode = turbotunnel.QueueOverflowDrop // "drop" or "block"
+
+	// Memory for programs that do not read, see "Speed, traffic and memory"
+	t.MaxSessionBuffer = 4 << 20  // bytes of all connections together
+	t.MaxStreamBuffer = 256 << 10 // bytes of each
 
 	t.Resolver, t.TunnelServer = r, ts
 }

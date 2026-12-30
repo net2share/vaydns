@@ -3,9 +3,14 @@ package client
 import (
 	"context"
 	"encoding/binary"
+	"fmt"
 	"io"
+	"math"
 	"net"
+	"strings"
+	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/net2share/vaydns/internal/smux"
@@ -87,8 +92,119 @@ func TestSmuxFrameSize(t *testing.T) {
 	}
 }
 
+func TestEffectiveBuffers(t *testing.T) {
+	const kb, mb = 1 << 10, 1 << 20
+	for _, test := range []struct{ session, stream, expectedSession, expectedStream int }{
+		{0, 0, 16 * mb, 1 * mb},
+		{0, 256 * kb, 16 * mb, 256 * kb},
+		{64 * mb, 0, 64 * mb, 1 * mb},
+		{8 * mb, 0, 8 * mb, 512 * kb},
+		{4 * mb, 0, 4 * mb, 256 * kb},
+		{1 * mb, 0, 1 * mb, 256 * kb},
+		{4 * mb, 2 * mb, 4 * mb, 2 * mb},
+	} {
+		config := (&Tunnel{MaxSessionBuffer: test.session, MaxStreamBuffer: test.stream}).smuxConfig()
+		if config.MaxReceiveBuffer != test.expectedSession || config.MaxStreamBuffer != test.expectedStream {
+			t.Errorf("%+v: got %d and %d", test, config.MaxReceiveBuffer, config.MaxStreamBuffer)
+		}
+	}
+	for session, expected := range map[int]bool{0: false, 4 * mb: true} {
+		tunnel := withSettings(&Tunnel{MaxSessionBuffer: session})
+		if logged := logs(t, tunnel, " MaxSessionBuffer=4194304 MaxStreamBuffer=262144"); logged != expected {
+			t.Errorf("MaxSessionBuffer %d is logged with the settings: %v", session, logged)
+		}
+	}
+	if math.MaxInt > math.MaxInt32 { // smux would refuse it in every attempt to connect
+		tunnel := withSettings(&Tunnel{MaxSessionBuffer: math.MaxInt})
+		if err := tunnel.Check(); err == nil || !strings.Contains(err.Error(), "must be at most 2147483647") {
+			t.Errorf("a very large MaxSessionBuffer: %v", err)
+		}
+	}
+}
+
+// Of paused downloads, no more than the limits is in memory. When the session is full, new
+// streams get no answer until another one is closed.
+func TestBufferLimits(t *testing.T) {
+	const kb, mb = 1 << 10, 1 << 20
+	for _, test := range []struct {
+		session, stream, downloads int
+		expected                   int // bytes in memory
+	}{
+		{0, 0, 1, 1 * mb},
+		{0, 256 * kb, 1, 256 * kb},
+		{1 * mb, 0, 3, 3 * 256 * kb},
+		{1 * mb, 0, 6, 1 * mb},
+	} {
+		t.Run(fmt.Sprintf("%+v", test), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				clientConn, serverConn := net.Pipe()
+				server, err := smux.Server(serverConn, new(Tunnel).smuxConfig())
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer server.Close()
+				var sent atomic.Int64
+				go func() {
+					for {
+						stream, err := server.AcceptStream()
+						if err != nil {
+							return
+						}
+						go func() {
+							defer stream.Close() // or its finalizer does that, which synctest does not allow
+							_, err := stream.Read(make([]byte, 1))
+							for err == nil {
+								var n int
+								n, err = stream.Write(make([]byte, 1000))
+								sent.Add(int64(n))
+							}
+						}()
+					}
+				}()
+				sess, err := smux.Client(clientConn, (&Tunnel{MaxSessionBuffer: test.session, MaxStreamBuffer: test.stream}).smuxConfig())
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer sess.Close()
+				open := func() (stream *smux.Stream, answers bool) {
+					stream, err := sess.OpenStream()
+					if err != nil {
+						t.Fatal(err)
+					}
+					stream.Write([]byte{1})
+					stream.SetReadDeadline(time.Now().Add(time.Second))
+					_, err = stream.Read(make([]byte, 1))
+					return stream, err == nil
+				}
+				streams := make([]*smux.Stream, test.downloads)
+				for i := range streams {
+					streams[i], _ = open()
+				}
+				synctest.Wait()
+				if n, most := int(sent.Load()), test.expected+test.downloads*1000+4096; n < test.expected-test.downloads*1000 || n > most {
+					t.Errorf("%d bytes are in memory, expected about %d", n, test.expected)
+				}
+				_, answers := open()
+				if isFull := test.expected == test.session; answers == isFull {
+					t.Errorf("a new stream gets an answer: %v", answers)
+				}
+				streams[0].Close()
+				if _, answers := open(); !answers {
+					t.Error("a new stream gets no answer after another one was closed")
+				}
+			})
+		})
+	}
+}
+
 // Streams that nobody reads from must not block the others.
 func TestStalledStreams(t *testing.T) {
+	for _, test := range []struct{ session, stalled int }{{0, 15}, {4 << 20, 15}, {1 << 20, 3}} {
+		t.Run(fmt.Sprint(test), func(t *testing.T) { testStalledStreams(t, test.session, test.stalled) })
+	}
+}
+
+func testStalledStreams(t *testing.T, session, stalled int) {
 	clientConn, serverConn := net.Pipe()
 	server, err := smux.Server(serverConn, (&Tunnel{KeepAlive: time.Second, IdleTimeout: time.Minute}).smuxConfig())
 	if err != nil {
@@ -112,7 +228,7 @@ func TestStalledStreams(t *testing.T) {
 		}
 	}()
 
-	tunnel := withSettings(&Tunnel{noiseChannel: clientConn, live: newLiveness()})
+	tunnel := withSettings(&Tunnel{noiseChannel: clientConn, live: newLiveness(), MaxSessionBuffer: session})
 	defer tunnel.Close()
 	if err := tunnel.InitiateSmuxSession(); err != nil {
 		t.Fatal(err)
@@ -130,7 +246,6 @@ func TestStalledStreams(t *testing.T) {
 		return err
 	}
 	// After the first byte, the server may send a full MaxStreamBuffer.
-	const stalled = 15
 	for i := 0; i < stalled; i++ {
 		if err := read(1); err != nil {
 			t.Fatalf("with %d stalled streams: %v", i, err)

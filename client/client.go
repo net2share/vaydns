@@ -457,6 +457,18 @@ type Tunnel struct {
 	KCPWindowSize        int                           // default: PacketQueueSize/2
 	QueueOverflowMode    turbotunnel.QueueOverflowMode // default: drop
 
+	// MaxSessionBuffer and MaxStreamBuffer limit how many bytes wait in memory for programs that
+	// do not read them, such as a paused download: of all streams of a session together, and of
+	// each. A stream that is full waits. When the session is full, all of its streams wait,
+	// also new ones, until one of them is read or closed.
+	//
+	// MaxSessionBuffer must be at least twice MaxStreamBuffer. The memory of the process grows by
+	// about twice as much as waits, because the garbage collector of Go does not run all the time.
+	// The streams of a lost session keep their data until they are read or closed, in addition to
+	// those of the next session.
+	MaxSessionBuffer int // default: 16 MB
+	MaxStreamBuffer  int // default: 1 MB, but at most 1/16 of MaxSessionBuffer; at least 256 KB
+
 	log      logger     // nil means that of logrus
 	original *Tunnel    // of a copy, see copySettings
 	states   stateQueue // of all links
@@ -584,6 +596,27 @@ func (t *Tunnel) effectiveKCPWindowSize() int {
 		ws = 1
 	}
 	return ws
+}
+
+const (
+	// Data for a program that has stopped reading, such as a paused download, stays in the
+	// buffer of the session, up to the limit for each stream. When the buffer is full, all
+	// streams are blocked, so there must be room for more than a few of them. The memory is
+	// only used while they wait.
+	defaultSessionBuffer = 16 << 20
+	defaultStreamBuffer  = 1 << 20
+
+	// minStreamBuffer is what smux sends in a stream before it hears of the limit of the other
+	// side, so a smaller one would not hold.
+	minStreamBuffer = 256 << 10
+)
+
+// effectiveBuffers returns MaxSessionBuffer and MaxStreamBuffer, or their defaults. With a small
+// session, as many streams as usual can be paused.
+func (t *Tunnel) effectiveBuffers() (session, stream int) {
+	session = cmp.Or(t.MaxSessionBuffer, defaultSessionBuffer)
+	stream = cmp.Or(t.MaxStreamBuffer, max(min(session/16, defaultStreamBuffer), minStreamBuffer))
+	return session, stream
 }
 
 // InitiateResolverConnection creates the underlying transport connection
@@ -1040,12 +1073,7 @@ func (t *Tunnel) smuxConfig() *smux.Config {
 	config.Version = 2
 	config.KeepAliveInterval = t.effectiveKeepAlive()
 	config.KeepAliveTimeout = math.MaxInt64 // liveness.watch ends it instead
-	config.MaxStreamBuffer = 1 * 1024 * 1024
-	// Data for a program that has stopped reading, such as a paused download,
-	// stays in the receive buffer, up to MaxStreamBuffer for each stream. When
-	// the buffer is full, all streams are blocked, so there must be room for
-	// more than a few of them. The memory is only used while they wait.
-	config.MaxReceiveBuffer = 16 * 1024 * 1024
+	config.MaxReceiveBuffer, config.MaxStreamBuffer = t.effectiveBuffers()
 	// Other streams have to wait until a frame is sent. With the default of 32
 	// KB, an upload would make every small request wait for seconds. With its
 	// header of 8 bytes, a full frame fits into one Noise message of 4096.
