@@ -227,6 +227,8 @@ func TestNameTrimSuffix(t *testing.T) {
 		{"example.com", "example", ".", false},
 		{"example.com", "COM", "example", true},
 		{"EXAMPLE.COM", "com", "EXAMPLE", true},
+		{"example.co", "com", ".", false},
+		{"example.comm", "com", ".", false},
 	} {
 		tmp, ok := mustParseName(test.name).TrimSuffix(mustParseName(test.suffix))
 		trimmed := tmp.String()
@@ -234,6 +236,38 @@ func TestNameTrimSuffix(t *testing.T) {
 			t.Errorf("TrimSuffix %+q %+q returned (%+q, %v), expected (%+q, %v)",
 				test.name, test.suffix, trimmed, ok, test.trimmed, test.ok)
 			continue
+		}
+	}
+}
+
+// Only ASCII letters are the same in both cases, and all other bytes differ.
+func TestTrimSuffixBytes(t *testing.T) {
+	for a := range 256 {
+		for b := range 256 {
+			_, ok := Name{[]byte("x"), {byte(a)}}.TrimSuffix(Name{{byte(b)}})
+			letters := bytes.EqualFold([]byte{byte(a)}, []byte{byte(b)}) && a < 0x80 && b < 0x80
+			if ok != (a == b || letters) {
+				t.Errorf("%#x and %#x are the same: %t", a, b, ok)
+			}
+		}
+	}
+}
+
+// The labels of a name share an array, but none can grow into the next one.
+func TestReadNameLabels(t *testing.T) {
+	name, err := readName(bytes.NewReader([]byte("\x01a\x02bc\x03def\x00")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := range name {
+		_ = append(name[i], "xyz"...)
+	}
+	if name.String() != "a.bc.def" {
+		t.Errorf("got %v", name)
+	}
+	for n := range len("\x01a\x02bc\x03def") {
+		if _, err := readName(bytes.NewReader([]byte("\x01a\x02bc\x03def")[:n])); err == nil {
+			t.Errorf("no error after %d bytes", n)
 		}
 	}
 }
@@ -522,6 +556,11 @@ func TestMessageWireFormatRoundTrip(t *testing.T) {
 		if !messagesEqual(&message, &message2) {
 			t.Errorf("messages unequal\nbefore: %+v\n after: %+v", message, message2)
 			continue
+		}
+		for n := range buf { // cut anywhere, also inside of a number
+			if _, err := MessageFromWireFormat(buf[:n]); err != io.ErrUnexpectedEOF {
+				t.Errorf("the first %d bytes: %v", n, err)
+			}
 		}
 	}
 }

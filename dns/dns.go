@@ -204,23 +204,53 @@ func (name Name) TrimSuffix(suffix Name) (Name, bool) {
 	split := len(name) - len(suffix)
 	fore, aft := name[:split], name[split:]
 	for i := 0; i < len(aft); i++ {
-		if !bytes.Equal(bytes.ToLower(aft[i]), bytes.ToLower(suffix[i])) {
+		if !equalLabels(aft[i], suffix[i]) {
 			return nil, false
 		}
 	}
 	return fore, true
 }
 
+// equalLabels compares two labels. The case of ASCII letters does not matter.
+func equalLabels(a, b []byte) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if lower(a[i]) != lower(b[i]) {
+			return false
+		}
+	}
+	return true
+}
+
+func lower(c byte) byte {
+	if 'A' <= c && c <= 'Z' {
+		c += 'a' - 'A'
+	}
+	return c
+}
+
 // WireFormat serializes a Name to uncompressed DNS wire format: a sequence of
 // length-prefixed labels followed by a zero-length root label.
 func (name Name) WireFormat() []byte {
 	var buf bytes.Buffer
+	buf.Grow(name.wireLen())
 	for _, label := range name {
 		buf.WriteByte(byte(len(label)))
 		buf.Write(label)
 	}
 	buf.WriteByte(0)
 	return buf.Bytes()
+}
+
+// wireLen returns the length of the uncompressed wire format.
+func (name Name) wireLen() int {
+	n := 1
+	for _, label := range name {
+		n += 1 + len(label)
+	}
+	return n
 }
 
 // NameFromWireFormat parses an uncompressed DNS name from raw bytes. It does not
@@ -296,10 +326,25 @@ type RR struct {
 	Data  []byte
 }
 
+// readUint16 reads a number of 2 bytes. binary.Read would need memory for it.
+func readUint16(r *bytes.Reader, v *uint16) error {
+	hi, err := r.ReadByte()
+	if err != nil {
+		return err
+	}
+	lo, err := r.ReadByte()
+	if err != nil {
+		return io.ErrUnexpectedEOF
+	}
+	*v = uint16(hi)<<8 | uint16(lo)
+	return nil
+}
+
 // readName parses a DNS name from r. It leaves r positioned just after the
 // parsed name.
-func readName(r io.ReadSeeker) (Name, error) {
+func readName(r *bytes.Reader) (Name, error) {
 	var labels [][]byte
+	var space []byte
 	length := 1 // the root label
 	// We limit the number of compression pointers we are willing to follow.
 	numPointers := 0
@@ -308,8 +353,7 @@ func readName(r io.ReadSeeker) (Name, error) {
 	var seekTo int64
 loop:
 	for {
-		var labelType byte
-		err := binary.Read(r, binary.BigEndian, &labelType)
+		labelType, err := r.ReadByte()
 		if err != nil {
 			return nil, err
 		}
@@ -328,18 +372,23 @@ loop:
 			if length > 255 {
 				return nil, ErrNameTooLong
 			}
-			label := make([]byte, n)
-			_, err := io.ReadFull(r, label)
-			if err != nil {
+			// The labels share an array, which is enough for most names.
+			if len(space) < n {
+				space = make([]byte, max(n, min(r.Len(), 255)))
+			}
+			label := space[:n:n]
+			space = space[n:]
+			if m, err := r.Read(label); err != nil {
 				return nil, err
+			} else if m < n {
+				return nil, io.ErrUnexpectedEOF
 			}
 			labels = append(labels, label)
 		case 0xc0:
 			// This is a compression pointer.
 			// https://tools.ietf.org/html/rfc1035#section-4.1.4
 			upper := labelType & 0x3f
-			var lower byte
-			err := binary.Read(r, binary.BigEndian, &lower)
+			lower, err := r.ReadByte()
 			if err != nil {
 				return nil, err
 			}
@@ -385,7 +434,7 @@ loop:
 // positioned just after the parsed entry.
 //
 // https://tools.ietf.org/html/rfc1035#section-4.1.2
-func readQuestion(r io.ReadSeeker) (Question, error) {
+func readQuestion(r *bytes.Reader) (Question, error) {
 	var question Question
 	var err error
 	question.Name, err = readName(r)
@@ -393,7 +442,7 @@ func readQuestion(r io.ReadSeeker) (Question, error) {
 		return question, err
 	}
 	for _, ptr := range []*uint16{&question.Type, &question.Class} {
-		err := binary.Read(r, binary.BigEndian, ptr)
+		err := readUint16(r, ptr)
 		if err != nil {
 			return question, err
 		}
@@ -406,7 +455,7 @@ func readQuestion(r io.ReadSeeker) (Question, error) {
 // parsed resource record.
 //
 // https://tools.ietf.org/html/rfc1035#section-4.1.3
-func readRR(r io.ReadSeeker) (RR, error) {
+func readRR(r *bytes.Reader) (RR, error) {
 	var rr RR
 	var err error
 	rr.Name, err = readName(r)
@@ -414,17 +463,20 @@ func readRR(r io.ReadSeeker) (RR, error) {
 		return rr, err
 	}
 	for _, ptr := range []*uint16{&rr.Type, &rr.Class} {
-		err := binary.Read(r, binary.BigEndian, ptr)
+		err := readUint16(r, ptr)
 		if err != nil {
 			return rr, err
 		}
 	}
-	err = binary.Read(r, binary.BigEndian, &rr.TTL)
-	if err != nil {
-		return rr, err
+	var ttl [2]uint16
+	for i := range ttl {
+		if err := readUint16(r, &ttl[i]); err != nil {
+			return rr, err
+		}
 	}
+	rr.TTL = uint32(ttl[0])<<16 | uint32(ttl[1])
 	var rdLength uint16
-	err = binary.Read(r, binary.BigEndian, &rdLength)
+	err = readUint16(r, &rdLength)
 	if err != nil {
 		return rr, err
 	}
@@ -488,7 +540,7 @@ func readRR(r io.ReadSeeker) (RR, error) {
 
 // readMessage parses a complete DNS message. It leaves r positioned just after
 // the parsed message.
-func readMessage(r io.ReadSeeker) (Message, error) {
+func readMessage(r *bytes.Reader) (Message, error) {
 	var message Message
 
 	// Header section
@@ -498,7 +550,7 @@ func readMessage(r io.ReadSeeker) (Message, error) {
 		&message.ID, &message.Flags,
 		&qdCount, &anCount, &nsCount, &arCount,
 	} {
-		err := binary.Read(r, binary.BigEndian, ptr)
+		err := readUint16(r, ptr)
 		if err != nil {
 			return message, err
 		}
@@ -576,6 +628,11 @@ func (builder *messageBuilder) Bytes() []byte {
 	return builder.w.Bytes()
 }
 
+func (builder *messageBuilder) writeUint16(v uint16) {
+	builder.w.WriteByte(byte(v >> 8))
+	builder.w.WriteByte(byte(v))
+}
+
 // WriteName appends name to the in-progress messageBuilder, employing
 // compression pointers to previously written names if possible.
 func (builder *messageBuilder) WriteName(name Name) {
@@ -590,7 +647,7 @@ func (builder *messageBuilder) WriteName(name Name) {
 		// Has this suffix already been encoded in the message?
 		if ptr, ok := builder.nameCache[suffix]; ok && ptr&0x3fff == ptr {
 			// If so, we can write a compression pointer.
-			binary.Write(&builder.w, binary.BigEndian, uint16(0xc000|ptr))
+			builder.writeUint16(uint16(0xc000 | ptr))
 			return
 		}
 		// Not cached; we must encode this label verbatim. Store a cache
@@ -612,8 +669,8 @@ func (builder *messageBuilder) WriteName(name Name) {
 func (builder *messageBuilder) WriteQuestion(question *Question) {
 	// https://tools.ietf.org/html/rfc1035#section-4.1.2
 	builder.WriteName(question.Name)
-	binary.Write(&builder.w, binary.BigEndian, question.Type)
-	binary.Write(&builder.w, binary.BigEndian, question.Class)
+	builder.writeUint16(question.Type)
+	builder.writeUint16(question.Class)
 }
 
 // WriteRR appends a resource record to the in-progress messageBuilder. It
@@ -621,14 +678,15 @@ func (builder *messageBuilder) WriteQuestion(question *Question) {
 func (builder *messageBuilder) WriteRR(rr *RR) error {
 	// https://tools.ietf.org/html/rfc1035#section-4.1.3
 	builder.WriteName(rr.Name)
-	binary.Write(&builder.w, binary.BigEndian, rr.Type)
-	binary.Write(&builder.w, binary.BigEndian, rr.Class)
-	binary.Write(&builder.w, binary.BigEndian, rr.TTL)
+	builder.writeUint16(rr.Type)
+	builder.writeUint16(rr.Class)
+	builder.writeUint16(uint16(rr.TTL >> 16))
+	builder.writeUint16(uint16(rr.TTL))
 	rdLength := uint16(len(rr.Data))
 	if int(rdLength) != len(rr.Data) {
 		return ErrIntegerOverflow
 	}
-	binary.Write(&builder.w, binary.BigEndian, rdLength)
+	builder.writeUint16(rdLength)
 	builder.w.Write(rr.Data)
 	return nil
 }
@@ -640,8 +698,8 @@ func (builder *messageBuilder) WriteRR(rr *RR) error {
 func (builder *messageBuilder) WriteMessage(message *Message) error {
 	// Header section
 	// https://tools.ietf.org/html/rfc1035#section-4.1.1
-	binary.Write(&builder.w, binary.BigEndian, message.ID)
-	binary.Write(&builder.w, binary.BigEndian, message.Flags)
+	builder.writeUint16(message.ID)
+	builder.writeUint16(message.Flags)
 	for _, count := range []int{
 		len(message.Question),
 		len(message.Answer),
@@ -652,7 +710,7 @@ func (builder *messageBuilder) WriteMessage(message *Message) error {
 		if int(count16) != count {
 			return ErrIntegerOverflow
 		}
-		binary.Write(&builder.w, binary.BigEndian, count16)
+		builder.writeUint16(count16)
 	}
 
 	// Question section
@@ -680,6 +738,16 @@ func (builder *messageBuilder) WriteMessage(message *Message) error {
 // length of the data in any resource record, does not fit in 16 bits.
 func (message *Message) WireFormat() ([]byte, error) {
 	builder := newMessageBuilder()
+	size := 12
+	for _, question := range message.Question {
+		size += question.Name.wireLen() + 4
+	}
+	for _, rrs := range [][]RR{message.Answer, message.Authority, message.Additional} {
+		for _, rr := range rrs {
+			size += 2 + 10 + len(rr.Data) // most names are only a pointer to that in the question
+		}
+	}
+	builder.w.Grow(size)
 	err := builder.WriteMessage(message)
 	if err != nil {
 		return nil, err
@@ -724,6 +792,7 @@ func EncodeRDataTXT(p []byte) []byte {
 	// <character-string> is a length octet followed by that number of
 	// octets.
 	var buf bytes.Buffer
+	buf.Grow(len(p)/255 + 1 + len(p))
 	for len(p) > 255 {
 		buf.WriteByte(255)
 		buf.Write(p[:255])

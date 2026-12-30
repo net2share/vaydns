@@ -117,6 +117,41 @@ func TestRecvLoopTellsSessionsApart(t *testing.T) {
 	}
 }
 
+// recvLoop reads all queries into the same buffer. Those that wait for their answer keep nothing of it.
+func TestQueriesKeepTheirBytes(t *testing.T) {
+	server, client := udpPair(t)
+	ttConn := turbotunnel.NewQueuePacketConn(turbotunnel.DummyAddr{}, 0, 8, "")
+	defer ttConn.Close()
+	ch := make(chan *record, 8)
+	goRun(t, server, func() {
+		recvLoop(oneDomain(testDomain), server, ttConn, newRecentAnswers(), newClientPaths(nil), newShortNames(), ch, nil, &ServerStats{}, turbotunnel.WireConfig{ClientIDSize: 2})
+	})
+	var queries [][]byte
+	var records []*record
+	for conv := range uint32(3) {
+		packet := firstPacket(conv + 7)
+		packet[len(packet)-1] = byte('x' + conv)
+		query := testQuery(t, append([]byte{'a', byte('b' + conv), byte(len(packet))}, packet...))
+		if _, err := client.Write(query); err != nil {
+			t.Fatal(err)
+		}
+		queries, records = append(queries, query), append(records, <-ch)
+	}
+	for i, rec := range records {
+		sent, err := dns.MessageFromWireFormat(queries[i])
+		if err != nil {
+			t.Fatal(err)
+		}
+		if name := rec.Resp.Question[0].Name.String(); name != sent.Question[0].Name.String() || rec.ClientID != turbotunnel.ClientID([]byte{'a', byte('b' + i)}) {
+			t.Errorf("query %d: %v from %q", i, name, rec.ClientID)
+		}
+		p := make([]byte, 100)
+		if n, _, err := ttConn.ReadFrom(p); err != nil || p[n-1] != byte('x'+i) {
+			t.Errorf("packet %d: %x, %v", i, p[:n], err)
+		}
+	}
+}
+
 // A packet that was cut for a type with more room can never go out with this one. It does not hold up those
 // behind it, and does not come with a later query.
 func TestSendLoopDropsTooLarge(t *testing.T) {
