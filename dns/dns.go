@@ -1029,16 +1029,24 @@ func decodeRDataMultiRR(chunks [][]byte, chunkSize int) ([]byte, error) {
 
 // EncodeRDataA encodes a payload as multiple A record RDATA chunks (4 bytes each).
 // The payload must not be longer than MultiRRCapacity(100, 4).
+//
+// Deprecated: Only the old message format needs it. It goes away in v0.5.
 func EncodeRDataA(p []byte) [][]byte { return encodeRDataMultiRR(p, 4) }
 
 // DecodeRDataA decodes multiple A record RDATA chunks back to the original payload.
+//
+// Deprecated: Only the old message format needs it. It goes away in v0.5.
 func DecodeRDataA(chunks [][]byte) ([]byte, error) { return decodeRDataMultiRR(chunks, 4) }
 
 // EncodeRDataAAAA encodes a payload as multiple AAAA record RDATA chunks (16 bytes
 // each). The payload must not be longer than MultiRRCapacity(100, 16).
+//
+// Deprecated: Only the old message format needs it. It goes away in v0.5.
 func EncodeRDataAAAA(p []byte) [][]byte { return encodeRDataMultiRR(p, 16) }
 
 // DecodeRDataAAAA decodes multiple AAAA record RDATA chunks back to the original payload.
+//
+// Deprecated: Only the old message format needs it. It goes away in v0.5.
 func DecodeRDataAAAA(chunks [][]byte) ([]byte, error) { return decodeRDataMultiRR(chunks, 16) }
 
 // UnnumberedMultiRR returns whether chunks hold data in the format before v0.3.0.

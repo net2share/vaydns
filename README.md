@@ -224,6 +224,7 @@ Replace the program files and start them again. No setting has to change, and v0
 - **`-record-type` on the server** is not needed any more: the server answers each client with the type that it uses, see [Record types](#record-types).
 - With the types `a` and `ns`, connecting takes one to two seconds, longer than before.
 - A session can have at most 2048 connections at a time. The log says so if somebody reaches that.
+- **A program with the client library** needs no change. Two defaults are new: `OpenStreamTimeout` is 30 instead of 10 seconds, and a UDP worker sends 5 queries from each socket instead of 1 (`UDPQueriesPerSocket`), so `DialerControl` and `DialContext` are called less often.
 - **Google (`8.8.8.8`) and a high `-udp-workers`:** take it out again, see *Limits of public resolvers* in [UDP transport tuning](#udp-transport-tuning).
 
 ## Updating to v0.3.0
@@ -509,7 +510,7 @@ The fingerprints `iOS`, `iOS_13`, `iOS_14`, `Safari`, and `Safari_16` do not wor
 - `-record-type ns` behind BIND 9.18 or 9.20 needs `-max-num-labels 1` on the client if the server is older than v0.4.0 or has a `-record-type` itself. This more than halves the upload speed.
 - `-record-type caa` does not work through CoreDNS and AdGuard dnsproxy, because they remove backslashes from the data. Use `https`, `null` or `private` there.
 - OpenDNS answers about half of the queries for `null` and `private` without data. The client asks again, so these types work there, but slowly. `txt`, `https` and `cname` have no such problem.
-- Unbound with `qname-minimisation-strict: yes`, which is not its default, needs v0.4.0 on the server and `-max-num-labels 1` on the client. Otherwise, uploads fail or are very slow. Who already uses `-record-type a` on both sides there can also keep it like that.
+- Unbound with `qname-minimisation-strict: yes`, which is not its default, needs v0.4.0 on the server and `-max-num-labels 1` on the client. Otherwise, the client cannot connect, or uploads fail. Who already uses `-record-type a` on both sides there can also keep it like that.
 - After the server was down for some minutes, Unbound can take another ten minutes until it asks the server again. BIND does so within seconds, and Knot Resolver too if TCP port 53 of the server is open.
 
 ## Proxy examples

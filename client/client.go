@@ -145,7 +145,7 @@ type Resolver struct {
 
 	// UDP transport settings (only apply to ResolverTypeUDP).
 	UDPWorkers      int           // concurrent UDP workers (0 or less = DefaultUDPWorkers)
-	UDPSharedSocket bool          // use single shared socket instead of per-query
+	UDPSharedSocket bool          // use one socket for all queries, see UDPQueriesPerSocket
 	UDPTimeout      time.Duration // per-query response timeout (0 or less = DefaultUDPResponseTimeout)
 	UDPAcceptErrors bool          // accept the first response, also an error or an empty one (default: filter)
 
@@ -1218,6 +1218,8 @@ func (t *Tunnel) resetTransport(ctx context.Context, tr *transport) error {
 
 // DNSNameCapacity returns the number of raw bytes that can be encoded in a DNS
 // query name, given the domain suffix and encoding constraints.
+//
+// Deprecated: Only the old message format needs it. It goes away in v0.5.
 func DNSNameCapacity(domain dns.Name, maxQnameLen int, maxNumLabels int) int {
 	const labelLen = 63
 
