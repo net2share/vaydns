@@ -275,7 +275,7 @@ func (p *clientPaths) roundTrip(id turbotunnel.ClientID) (rtt time.Duration) {
 // much larger than a small response.
 func nameBased(recordType uint16) bool {
 	switch recordType {
-	case dns.RRTypeCNAME, dns.RRTypeNS, dns.RRTypeMX, dns.RRTypeSRV:
+	case dns.RRTypeCNAME, dns.RRTypeNS, dns.RRTypeMX, dns.RRTypeSRV, dns.RRTypePTR:
 		return true
 	}
 	return false

@@ -211,8 +211,8 @@ type DNSPacketConn struct {
 	search     *idSearch // for the size of the ClientID, or nil
 	wireConfig turbotunnel.WireConfig
 	domain     dns.Name
-	// rrType is the DNS record type used for downstream data (TXT, NULL, CNAME,
-	// A, AAAA, MX, NS, SRV, or CAA).
+	// rrType is the DNS record type used for downstream data, one of those that
+	// dns.ParseRecordType knows.
 	rrType uint16
 	// Sending on pollChan permits sendLoop to send an empty polling query.
 	// sendLoop also does its own polling according to a time schedule.
@@ -463,11 +463,13 @@ func tunnelPayload(resp *dns.Message, domain dns.Name, rrType uint16) ([]byte, e
 	var payload []byte
 	var err error
 	switch rrType {
-	case dns.RRTypeNULL:
+	case dns.RRTypeNULL, dns.RRTypePRIVATE:
 		payload, err = dns.DecodeRDataNULL(answer.Data)
 	case dns.RRTypeCAA:
 		payload, err = dns.DecodeRDataCAA(answer.Data)
-	case dns.RRTypeCNAME:
+	case dns.RRTypeHTTPS:
+		payload, err = dns.DecodeRDataHTTPS(answer.Data)
+	case dns.RRTypeCNAME, dns.RRTypePTR:
 		payload, err = dns.DecodeRDataCNAME(answer.Data, domain)
 	case dns.RRTypeNS:
 		payload, err = dns.DecodeRDataNS(answer.Data, domain)

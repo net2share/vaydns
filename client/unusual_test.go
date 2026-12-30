@@ -28,6 +28,7 @@ func answersWith(t *testing.T, id turbotunnel.ClientID, domain dns.Name, payload
 		dns.RRTypeTXT: {dns.EncodeRDataTXT(payload)}, dns.RRTypeNULL: {dns.EncodeRDataNULL(payload)}, dns.RRTypeCAA: {dns.EncodeRDataCAA(payload)},
 		dns.RRTypeA: dns.EncodeRDataA(payload), dns.RRTypeAAAA: dns.EncodeRDataAAAA(payload),
 		dns.RRTypeCNAME: inName(dns.EncodeRDataCNAME), dns.RRTypeNS: inName(dns.EncodeRDataNS), dns.RRTypeMX: inName(dns.EncodeRDataMX), dns.RRTypeSRV: inName(dns.EncodeRDataSRV),
+		dns.RRTypePRIVATE: {dns.EncodeRDataNULL(payload)}, dns.RRTypeHTTPS: {dns.EncodeRDataHTTPS(payload)}, dns.RRTypePTR: inName(dns.EncodeRDataCNAME),
 	} {
 		answer := *answerTo(id, nil)
 		answer.Question[0].Type, answer.Question[0].Class = rrType, dns.ClassIN

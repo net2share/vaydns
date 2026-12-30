@@ -1188,11 +1188,13 @@ func encodeResponsePayload(rec *record, data []byte, domain dns.Name) error {
 				Data:  chunk,
 			}
 		}
-	case dns.RRTypeNULL:
+	case dns.RRTypeNULL, dns.RRTypePRIVATE:
 		rec.Resp.Answer[0].Data = dns.EncodeRDataNULL(data)
 	case dns.RRTypeCAA:
 		rec.Resp.Answer[0].Data = dns.EncodeRDataCAA(data)
-	case dns.RRTypeCNAME:
+	case dns.RRTypeHTTPS:
+		rec.Resp.Answer[0].Data = dns.EncodeRDataHTTPS(data)
+	case dns.RRTypeCNAME, dns.RRTypePTR:
 		rdata, err := dns.EncodeRDataCNAME(data, domain)
 		if err != nil {
 			return fmt.Errorf("EncodeRDataCNAME: %w", err)
@@ -1641,11 +1643,13 @@ func maxPayload(limit, octets int, domain dns.Name) int {
 		size = dns.MultiRRCapacity(room/(answer+4), 4)
 	case dns.RRTypeAAAA:
 		size = dns.MultiRRCapacity(room/(answer+16), 16)
-	case dns.RRTypeNULL:
+	case dns.RRTypeNULL, dns.RRTypePRIVATE:
 		size = room - answer
 	case dns.RRTypeCAA:
 		size = room - answer - 2 - len("issue") // the flags, the length of the tag and the tag
-	case dns.RRTypeCNAME, dns.RRTypeNS, dns.RRTypeMX, dns.RRTypeSRV:
+	case dns.RRTypeHTTPS:
+		size = room - answer - len(dns.EncodeRDataHTTPS(nil))
+	case dns.RRTypeCNAME, dns.RRTypeNS, dns.RRTypeMX, dns.RRTypeSRV, dns.RRTypePTR:
 		// The longest name for the data is reached first. It has the data in base32,
 		// with a length before each 63 characters, and then the domain.
 		room = maxNameLen - nameLen(domain)
@@ -1710,7 +1714,7 @@ const minMTU = 80
 // tooSmallError says what has to change when responses are too small.
 func tooSmallError(domain dns.Name) error {
 	name := "txt"
-	for _, s := range []string{"null", "caa", "a", "aaaa", "cname", "ns", "mx", "srv"} {
+	for _, s := range []string{"null", "caa", "a", "aaaa", "cname", "ns", "mx", "srv", "private", "https", "ptr"} {
 		if t, err := dns.ParseRecordType(s); err == nil && t == recordType {
 			name = s
 		}
@@ -1924,7 +1928,7 @@ Example:
 	flag.StringVar(&keepAliveStr, "keepalive", defaultKeepAlive.String(), "keepalive ping interval (e.g. 2s, 500ms); must be less than idle-timeout")
 	flag.BoolVar(&compatDnstt, "dnstt-compat", false, "deprecated, goes away in v0.5: use original dnstt wire format (8-byte ClientID, padding prefixes)")
 	flag.IntVar(&clientIDSize, "clientid-size", 0, "deprecated, but works as before in v0.4; v0.5 ignores it: accept only clients with this client ID size in bytes (default 4 and 2, the defaults of clients since v0.3.0 and before). With many clients, 4 is better, because those with 2 bytes can get the same ID and interrupt each other; then clients before v0.3.0 can only connect if they set 4 too. Ignored when -dnstt-compat is set")
-	flag.StringVar(&recordTypeStr, "record-type", "txt", "DNS record type for downstream data (txt, null, cname, a, aaaa, mx, ns, srv, caa)")
+	flag.StringVar(&recordTypeStr, "record-type", "txt", "DNS record type for downstream data (txt, null, cname, a, aaaa, mx, ns, srv, caa, private, https, ptr)")
 	flag.IntVar(&queueSize, "queue-size", turbotunnel.QueueSize, "packet queue size for DNS tunnel transport, at least 32")
 	flag.IntVar(&kcpWindowSize, "kcp-window-size", 0, "KCP send/receive window size in packets (0 = queue-size/2)")
 	flag.StringVar(&queueOverflowStr, "queue-overflow", string(turbotunnel.DefaultQueueOverflowMode), "queue overflow behavior: drop or block")

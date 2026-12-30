@@ -646,7 +646,7 @@ func (c *sessionConn) Read(p []byte) (int, error) {
 // smaller again only if one of its queries has a longer name after all. Packets that are
 // too large by then wait for a query with a shorter name, such as a poll.
 //
-// With cname, ns, mx and srv, they also get smaller when a longer domain is added. Those from
+// With cname, ns, mx, srv and ptr, they also get smaller when a longer domain is added. Those from
 // before still fit below the domain that the client has used.
 func (c *sessionConn) Write(p []byte) (int, error) {
 	c.writeOnce.Do(func() { c.writeErr = c.sessions.accept(c.UDPSession) })

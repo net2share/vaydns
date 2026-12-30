@@ -75,6 +75,9 @@ func TestStart(t *testing.T) {
 		{"-record-type cname -domain " + strings.Repeat("abcdefg.", 14) + "abcdef", started, true}, // 118 characters
 		{"-record-type cname -domain " + strings.Repeat("abcdefg.", 14) + "abcdefg", "too long", false},
 		{"-mtu 382 -record-type caa", "-mtu must be at least 383 with -record-type caa", false},
+		{"-mtu 382 -record-type https", "-mtu must be at least 383 with -record-type https", false},
+		{"-mtu 375 -record-type private", "-mtu must be at least 376 with -record-type private", false},
+		{"-record-type ptr -domain " + strings.Repeat("abcdefg.", 14) + "abcdefg", "too long for -record-type ptr", false},
 		{"-mtu -1000000000 -record-type null", "-mtu must be at least 376 with -record-type null", false},
 		{"-queue-size 31", "-queue-size (31) must be at least 32", false},
 		{"-queue-size 32", started, true},

@@ -58,6 +58,9 @@ var recordTypes = []struct {
 	{"ns", func(rr []dns.RR) ([]byte, error) { return dns.DecodeRDataNS(rr[0].Data, testDomain) }},
 	{"mx", func(rr []dns.RR) ([]byte, error) { return dns.DecodeRDataMX(rr[0].Data, testDomain) }},
 	{"srv", func(rr []dns.RR) ([]byte, error) { return dns.DecodeRDataSRV(rr[0].Data, testDomain) }},
+	{"private", func(rr []dns.RR) ([]byte, error) { return dns.DecodeRDataNULL(rr[0].Data) }},
+	{"https", func(rr []dns.RR) ([]byte, error) { return dns.DecodeRDataHTTPS(rr[0].Data) }},
+	{"ptr", func(rr []dns.RR) ([]byte, error) { return dns.DecodeRDataCNAME(rr[0].Data, testDomain) }},
 }
 
 // The log says how much room for data there is, and warns if a smaller -mtu has more.
@@ -142,7 +145,7 @@ func TestPayloadSizes(t *testing.T) {
 // With the types that hold the data in a name, the length of the domain decides.
 func TestPayloadSizesOfDomains(t *testing.T) {
 	defer func(saved uint16) { recordType = saved }(recordType)
-	for _, recordType = range []uint16{dns.RRTypeCNAME, dns.RRTypeNS, dns.RRTypeMX, dns.RRTypeSRV} {
+	for _, recordType = range []uint16{dns.RRTypeCNAME, dns.RRTypeNS, dns.RRTypeMX, dns.RRTypeSRV, dns.RRTypePTR} {
 		rec := &record{Resp: &dns.Message{Question: []dns.Question{{Name: testDomain, Type: recordType, Class: dns.ClassIN}}}}
 		for n := 3; n <= maxNameLen; n++ {
 			domain := nameOf(n)
@@ -259,7 +262,7 @@ func TestLateQuerySize(t *testing.T) {
 	const id = turbotunnel.ClientID("ab")
 	udp := &net.UDPAddr{IP: net.IPv4(192, 0, 2, 1), Port: 53}
 	defer func(saved uint16) { recordType = saved }(recordType)
-	for _, name := range []string{"txt", "null", "caa", "a", "aaaa"} {
+	for _, name := range []string{"txt", "null", "caa", "a", "aaaa", "private", "https"} {
 		var err error
 		if recordType, err = dns.ParseRecordType(name); err != nil {
 			t.Fatal(err)
@@ -704,4 +707,25 @@ func hasOtherBorders(m *dns.Message) bool {
 	}
 	data, err := dns.DecodeRDataTXT(m.Answer[0].Data)
 	return err == nil && !bytes.Equal(dns.EncodeRDataTXT(data), m.Answer[0].Data)
+}
+
+// A tunnel works with each of the record types that came in v0.4.0, with data in both directions.
+func TestTunnelNewRecordTypes(t *testing.T) {
+	for _, name := range []string{"private", "https", "ptr"} {
+		t.Run(name, func(t *testing.T) {
+			saved := recordType
+			t.Cleanup(func() { recordType = saved }) // after the end of the server
+			var err error
+			if recordType, err = dns.ParseRecordType(name); err != nil {
+				t.Fatal(err)
+			}
+			serverAddr, pubkey := newEchoServer(t)
+			tunnel := newClient(t, serverAddr, pubkey)
+			defer tunnel.Close()
+			tunnel.TunnelServer.RecordType = name
+			if err := roundTrip(connectTunnel(t, tunnel), 20_000); err != nil {
+				t.Error(err)
+			}
+		})
+	}
 }
