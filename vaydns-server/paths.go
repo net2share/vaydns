@@ -3,6 +3,7 @@ package main
 import (
 	"encoding/binary"
 	"net"
+	"net/netip"
 	"slices"
 	"sync"
 	"time"
@@ -58,8 +59,10 @@ const (
 	// How often to measure the round trip of a client.
 	roundTripTime = 5 * time.Second
 
-	// How many clients to remember at most.
-	maxPaths = 1 << 14
+	// How many clients to remember at most, and for each of them how many networks of resolvers. A
+	// large resolver asks from several.
+	maxPaths    = 1 << 14
+	maxNetworks = 32
 
 	// How long get uses a client in clientPaths.recent. In this time, there must not be enough new
 	// clients to fill the table, or it would forget one that is there.
@@ -69,11 +72,12 @@ const (
 // clientPath is what we know about the way from a client to us. A resolver such as
 // BIND 9.16 usually accepts full-size responses, but only small ones after a loss.
 type clientPath struct {
-	fullSize time.Time // the last query for a full-size response
-	small    float64   // about the part of the questions that were new and for smaller ones, see small
-	overTCP  time.Time // the last query over TCP that came in time; zero if TCP does not work
-	tried    time.Time // when we last tried whether it works
-	trying   bool      // whether no query has come over TCP since then
+	networks []clientNetwork // the oldest one first
+	small    float64         // about the part of the questions that were new and for smaller ones, see small
+	overTCP  time.Time       // the last query over TCP that came in time; zero if TCP does not work
+	tried    time.Time       // when we last tried whether it works
+	trying   bool            // whether no query has come over TCP since then
+	triedNew time.Time       // when we last tried it for a network that had not used it, or zero if a query came
 
 	// The truncated responses since the last query over TCP, and the first of them.
 	truncated      int
@@ -108,6 +112,49 @@ type lostSegment struct {
 	sn   uint32
 	data []byte    // with its header
 	sent time.Time // the last time
+}
+
+// clientNetwork is what we know about a network that the queries of a client come from. A client can
+// use several resolvers at the same time, and one that accepts only small responses must not seem to
+// repeat the queries of another one.
+type clientNetwork struct {
+	prefix   netip.Prefix
+	fullSize time.Time // the last query for a full-size response
+
+	// The truncated responses since the last query over TCP, the first of them, and when TCP has stopped.
+	truncated               int
+	firstTruncated, stopped time.Time
+}
+
+// of returns what we know about the network of a resolver, or nil.
+func (path *clientPath) of(addr net.Addr) *clientNetwork {
+	prefix := networkOf(addr)
+	if i := slices.IndexFunc(path.networks, func(n clientNetwork) bool { return n.prefix == prefix }); i >= 0 {
+		return &path.networks[i]
+	}
+	return nil
+}
+
+// refresh returns the same, or a new one, and makes it the latest one, which is forgotten last.
+func (path *clientPath) refresh(addr net.Addr) *clientNetwork {
+	network := clientNetwork{prefix: networkOf(addr)}
+	last := len(path.networks) - 1
+	if last >= 0 && path.networks[last].prefix == network.prefix { // nearly always
+		return &path.networks[last]
+	}
+	if i := slices.IndexFunc(path.networks, func(n clientNetwork) bool { return n.prefix == network.prefix }); i >= 0 {
+		network = path.networks[i]
+		path.networks = slices.Delete(path.networks, i, i+1)
+	} else if len(path.networks) == maxNetworks {
+		path.networks = slices.Delete(path.networks, 0, 1)
+	}
+	path.networks = append(path.networks, network)
+	return &path.networks[len(path.networks)-1]
+}
+
+// hasFullSize returns whether any network of the client has asked for full-size responses.
+func (path *clientPath) hasFullSize(now time.Time) bool {
+	return slices.ContainsFunc(path.networks, func(n clientNetwork) bool { return now.Sub(n.fullSize) < tcpWorksTime })
 }
 
 type clientPaths struct {
@@ -165,10 +212,10 @@ func (p *clientPaths) longestName(id turbotunnel.ClientID) (n int) {
 	return n
 }
 
-// full records a query for a full-size response.
-func (p *clientPaths) full(id turbotunnel.ClientID, now time.Time) {
+// full records a query from the resolver at addr for a full-size response.
+func (p *clientPaths) full(id turbotunnel.ClientID, addr net.Addr, now time.Time) {
 	p.get(id, func(path *clientPath) {
-		path.fullSize = now
+		path.refresh(addr).fullSize = now
 		path.small -= path.small / recentQuestions
 	})
 }
@@ -176,16 +223,27 @@ func (p *clientPaths) full(id turbotunnel.ClientID, now time.Time) {
 // small is for a query from the resolver at addr for a smaller response. repeated is
 // whether the same question has come before, and has got an answer: after isLate, its next
 // repeat counts as new, which only makes path.small larger. isLate is whether the resolver has most
-// likely repeated the query, so that the answer is of no use any more, isSmall whether
-// it never accepts more, and canUseTCP whether it can ask again over TCP. If it accepts
-// full-size responses at other times, a query of this client must have come over TCP
-// in time. That others with the same address use TCP is not enough: behind a DNS
-// router, this can be another resolver.
+// likely repeated the query, so that the answer is of no use any more, isSmall whether this client
+// has got no query for more from the same network, and canUseTCP whether the resolver can ask again over
+// TCP. If there were queries for more, one of this client must have come over TCP in time. That others
+// with the same address use TCP is not enough: behind a DNS router, this can be another resolver.
 func (p *clientPaths) small(id turbotunnel.ClientID, addr net.Addr, repeated bool, now time.Time) (isLate, isSmall, canUseTCP bool) {
 	p.get(id, func(path *clientPath) {
-		since := now.Sub(path.fullSize)
+		var fullSize time.Time
+		network := path.of(addr)
+		if network != nil {
+			fullSize = network.fullSize
+		}
+		since := now.Sub(fullSize)
 		if since >= tcpWorksTime {
 			isSmall, canUseTCP = true, p.tcp.worksFor(addr)
+			if canUseTCP && network != nil && path.hasFullSize(now) {
+				// The data can go through another network while TCP does not work here.
+				if network.truncated > 1 && now.Sub(network.firstTruncated) > noTCPDelay {
+					network.truncated, network.stopped = 0, now
+				}
+				canUseTCP = now.Sub(network.stopped) >= clientTryTime
+			}
 			return
 		}
 		if path.truncated > 1 && now.Sub(path.firstTruncated) > noTCPDelay {
@@ -208,6 +266,39 @@ func (p *clientPaths) try(id turbotunnel.ClientID, addr net.Addr, now time.Time)
 		}
 	})
 	return try
+}
+
+// tryNew returns whether to tell the resolver at addr to use TCP although its network has not done so
+// yet. If another network of the client asks for full-size responses, and a try brings no query over TCP,
+// the next one is a minute later, also for another network: a large resolver asks from many, and would try
+// it again and again.
+func (p *clientPaths) tryNew(id turbotunnel.ClientID, addr net.Addr, now time.Time) (try bool) {
+	p.get(id, func(path *clientPath) {
+		if (now.Sub(path.triedNew) >= clientTryTime || !path.hasFullSize(now)) && p.tcp.shouldTry(addr) {
+			path.triedNew, try = now, true
+		}
+	})
+	return try
+}
+
+// toldNetwork records a truncated response to the resolver at addr.
+func (p *clientPaths) toldNetwork(id turbotunnel.ClientID, addr net.Addr, now time.Time) {
+	p.get(id, func(path *clientPath) {
+		network := path.refresh(addr)
+		if network.truncated++; network.truncated == 1 {
+			network.firstTruncated = now
+		}
+	})
+}
+
+// arrived records a query over TCP from the resolver at addr.
+func (p *clientPaths) arrived(id turbotunnel.ClientID, addr net.Addr) {
+	p.get(id, func(path *clientPath) {
+		path.triedNew = time.Time{}
+		if network := path.of(addr); network != nil {
+			network.truncated, network.stopped = 0, time.Time{}
+		}
+	})
 }
 
 // toldToUseTCP records a truncated response to a client.

@@ -1122,7 +1122,7 @@ func recvLoop(domains *domains, dnsConn survive.Reader, ttConn *turbotunnel.Queu
 			if size < maxUDPPayload {
 				isLate, isSmall, canUseTCP = paths.small(clientID, addr, answers.has(space, question), now)
 			} else if !overTCP {
-				paths.full(clientID, now)
+				paths.full(clientID, addr, now)
 			}
 			if isLate && !nameBased(query.Question[0].Type) {
 				// The client may not wait for the answer any more, and
@@ -1138,6 +1138,7 @@ func recvLoop(domains *domains, dnsConn survive.Reader, ttConn *turbotunnel.Queu
 			}
 			paths.query(clientID, nameLen(name))
 			if overTCP {
+				paths.arrived(clientID, addr)
 				paths.overTCP(clientID, now, ans.truncated.Load())
 			}
 			// Pull out the packets contained in the payload.
@@ -1601,13 +1602,15 @@ func sendResponse(dnsConn net.PacketConn, paths *clientPaths, rec *record) error
 	}
 	if err == nil && (len(buf) == 0 || len(buf) > rec.Size) {
 		rec.Resp.Answer = nil
-		if rec.TCP || rec.Answer != nil && paths.tcp.shouldTry(rec.Addr) {
-			// The resolver has to ask again over TCP.
+		if rec.TCP || rec.Answer != nil && (rec.Answer.truncated.Load() != nil || paths.tryNew(rec.ClientID, rec.Addr, time.Now())) {
+			// The resolver has to ask again over TCP. If the same answer was truncated before, that
+			// response may have got lost.
 			// https://tools.ietf.org/html/rfc2181#section-9
 			rec.Resp.Flags |= 0x0200 // TC = 1
 			if now := time.Now(); rec.Answer != nil {
 				rec.Answer.truncated.CompareAndSwap(nil, &now)
 				paths.toldToUseTCP(rec.ClientID, now)
+				paths.toldNetwork(rec.ClientID, rec.Addr, now)
 			}
 			log.Debugf("truncated: the response needs more than %d bytes", rec.Size)
 		} else {

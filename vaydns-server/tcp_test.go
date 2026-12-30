@@ -369,7 +369,6 @@ func TestResponseSizes(t *testing.T) {
 					if !reflect.DeepEqual(parsed[3].Answer, full.Answer) || parsed[3].Flags != full.Flags {
 						t.Errorf("%s, %d bytes of data: another response over TCP: %+v", name, dataSize, parsed[3])
 					}
-					tooLarge := 0
 					for i, limit := range []int{max(512, int(size)), 512} {
 						expected := full
 						// See TestSmallerRepeatedQueries. The first late query is for finding
@@ -377,7 +376,7 @@ func TestResponseSizes(t *testing.T) {
 						late := i == 1 && size >= 1232 && name != "cname"
 						if len(responses[2]) > limit || late {
 							expected.Answer = nil
-							if tooLarge++; tcp == "works" || tcp == "unknown" && tooLarge == 1 {
+							if tcp != "none" { // all four queries are the same one, see TestTruncatedAgain
 								expected.Flags |= 0x0200
 							} else {
 								expected.Flags |= dns.RcodeFormatError
@@ -758,6 +757,64 @@ func TestRefusedQuery(t *testing.T) {
 	}
 	if !queries.shouldTry(addr) {
 		t.Error("the try is used up")
+	}
+}
+
+// If a client has a resolver that asks for full-size responses, and another one that asks for small ones from
+// two networks, none of which has used TCP, that one is told only once to use it for a response that is too
+// large.
+func TestLargeResponseToTwoNetworks(t *testing.T) {
+	queries, _ := newTestTCPQueries(t, 1, time.Second)
+	paths, conn := newClientPaths(queries), &messages{}
+	paths.full("abcd", addrIn(3), time.Now())
+	for i := range 2 {
+		query, err := dns.MessageFromWireFormat(testQuery(t, []byte("abcd1234")))
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp, _ := responseFor(&query, testDomain)
+		ans := emptyAnswer()
+		ans.ready, ans.payload = true, make([]byte, 600)
+		rec := &record{Resp: resp, Addr: addrIn(i + 1), ClientID: "abcd", Answer: ans, Size: 512}
+		if err := sendResponse(conn, paths, rec); err != nil {
+			t.Fatal(err)
+		}
+		got, err := dns.MessageFromWireFormat(conn.sent[i])
+		if err != nil {
+			t.Fatal(err)
+		}
+		if isTruncated := got.Flags&0x0200 != 0; isTruncated != (i == 0) || isTruncated == (got.Rcode() == dns.RcodeFormatError) {
+			t.Errorf("response %d: flags %#x", i, got.Flags)
+		}
+	}
+}
+
+// When a response that tells the resolver to use TCP gets lost, the resolver repeats its query, and is told
+// once more. That is no new try, which there is only once a minute.
+func TestTruncatedAgain(t *testing.T) {
+	queries, _ := newTestTCPQueries(t, 1, time.Second)
+	paths, conn := newClientPaths(queries), &messages{}
+	first, second := emptyAnswer(), emptyAnswer()
+	for i, test := range []struct {
+		ans         *answer
+		isTruncated bool
+	}{{first, true}, {first, true}, {second, false}, {first, true}} {
+		query, err := dns.MessageFromWireFormat(testQuery(t, []byte("abcd1234")))
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp, _ := responseFor(&query, testDomain)
+		test.ans.ready, test.ans.payload = true, make([]byte, 600)
+		if err := sendResponse(conn, paths, &record{Resp: resp, Addr: addrIn(1), ClientID: "abcd", Answer: test.ans, Size: 512}); err != nil {
+			t.Fatal(err)
+		}
+		got, err := dns.MessageFromWireFormat(conn.sent[i])
+		if err != nil {
+			t.Fatal(err)
+		}
+		if isTruncated := got.Flags&0x0200 != 0; isTruncated != test.isTruncated {
+			t.Errorf("response %d: flags %#x", i, got.Flags)
+		}
 	}
 }
 
