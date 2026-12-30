@@ -317,8 +317,8 @@ func TestDialContextFails(t *testing.T) {
 				mustWriteTo(t, conn, testQuery(t, id, dns.RRTypeTXT))
 			}
 			eventually(t, "the worker does not go on", func() bool { return dials.Load() >= 4*test.tries })
-			if d := time.Since(start); d < 700*time.Millisecond {
-				t.Errorf("four queries in %v, expected pauses of 100, 200 and 400 ms", d)
+			if d := time.Since(start); d < 350*time.Millisecond {
+				t.Errorf("four queries in %v, expected pauses of 100, 200 and 400 ms on average, and at least half of that", d)
 			}
 			if n := dials.Load(); n != 4*test.tries {
 				t.Errorf("%d dials for 4 queries, expected %d", n, 4*test.tries)

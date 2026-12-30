@@ -364,8 +364,8 @@ func TestKeptSocketPause(t *testing.T) {
 		for id := uint16(1); id <= queries; id++ {
 			r.query(id)
 		}
-		// The pauses are 100, 200, 400 and 800 ms.
-		if d := time.Since(start); (d > (queries-1)*testUDPTimeout+1500*time.Millisecond) != pauses {
+		// The pauses are 100, 200, 400 and 800 ms on average, and at least half of that.
+		if d := time.Since(start); (d > (queries-1)*testUDPTimeout+750*time.Millisecond) != pauses {
 			t.Errorf("%d queries per socket: %d unanswered queries took %v", perSocket, queries, d)
 		}
 	}
@@ -410,7 +410,7 @@ func TestKeptSocketPauseAfterErrors(t *testing.T) {
 				}
 			}
 			r.query()
-			if d := time.Since(start); d < 700*time.Millisecond {
+			if d := time.Since(start); d < 350*time.Millisecond { // at least half of 100, 200 and 400 ms
 				t.Errorf("%d queries per socket, %s: no pauses after three errors: %v", perSocket, name, d)
 			}
 		}

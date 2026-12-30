@@ -333,6 +333,45 @@ func TestShortOutage(t *testing.T) {
 	}
 }
 
+// During an upload, all UDP workers have something to send, and in an outage they all fail. If they paused together, the network could
+// be back for seconds before the next query, and the session would end although there was enough time.
+func TestUploadInOutage(t *testing.T) {
+	t.Parallel()
+	var uploaded atomic.Int64
+	serverAddr, pubkey := newServer(t, func(conn net.Conn) {
+		for data := make([]byte, 4096); ; {
+			n, err := conn.Read(data)
+			if uploaded.Add(int64(n)); err != nil {
+				return
+			}
+		}
+	})
+	p := newPath(t, "UDP", serverAddr, pubkey)
+	p.resolver.UDPWorkers = client.DefaultUDPWorkers
+	p.delay.Store(int64(50 * time.Millisecond))
+	tunnel := p.newTunnel(t)
+	tunnel.IdleTimeout, tunnel.KeepAlive = 4*time.Second, 500*time.Millisecond // it ends after 8 s
+	conn := mustDial(t, tunnel)
+	var ended atomic.Bool
+	go func() {
+		defer ended.Store(true)
+		for data := make([]byte, 32*1024); ; {
+			if _, err := conn.Write(data); err != nil {
+				return
+			}
+		}
+	}()
+	waitFor(t, "the upload", func() bool { return uploaded.Load() > 50_000 })
+	p.silent.Store(true)
+	time.Sleep(6 * time.Second) // equal pauses would end after 5.6 and 9.3 s
+	before := uploaded.Load()
+	p.silent.Store(false)
+	waitFor(t, "the rest of the upload", func() bool { return uploaded.Load() > before+50_000 || ended.Load() })
+	if ended.Load() {
+		t.Error("the session has not survived the outage")
+	}
+}
+
 // segmentFilter drops the first new segment with data after start, and the same one each time that
 // it is sent again.
 type segmentFilter struct {
