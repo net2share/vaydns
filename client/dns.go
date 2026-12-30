@@ -122,6 +122,8 @@ func (rl *RateLimiter) wait(closed <-chan struct{}) {
 // ForgedStats tracks forged DNS response counters. It is shared between
 // UDPPacketConn (per-query mode) and DNSPacketConn (shared socket mode) so
 // that forged response visibility is consistent regardless of transport.
+//
+// Deprecated: Only NewUDPPacketConn and NewDNSPacketConn need it. It goes away in v0.5, with them.
 type ForgedStats struct {
 	Total    uint64
 	SERVFAIL uint64

@@ -813,6 +813,7 @@ Everything that a program for v0.2.9 uses still works, but these functions and f
 | `Outbound` | `Tunnel` |
 | `UTLSClientHelloID`, `SampleUTLSDistribution`, `UTLSLookup`, `UTLSClientHelloIDMap`, `UTLSDialContext`, `NewUTLSRoundTripper` | [`Resolver.Fingerprints`](#tls-fingerprint), `FingerprintNames` |
 | `NewDNSPacketConn`, `DNSPacketConn`, `turbotunnel.WireConfig` | `Tunnel`, with [`Resolver.Open`](#vpn-apps-and-other-cores) for a transport of your own |
+| `NewUDPPacketConn`, `NewTLSPacketConn`, `NewHTTPPacketConn`, their types, `ForgedStats` | [`Resolver.PacketConn`](#packetconn-several-resolvers) |
 | `NewRateLimiter`, `RateLimiter` | `TunnelServer.RPS` |
 | `DnsttCompat`, `DnsttIdleTimeout`, `DnsttKeepAlive` | nothing; for a dnstt server, use a dnstt client |
 | `ClientIDSize`, `DefaultClientIDSize` | v0.5 needs no setting for it; in v0.4, it works as before |

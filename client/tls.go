@@ -96,6 +96,8 @@ func dialTLS(ctx context.Context, dial dialFunc, network, addr string) (net.Conn
 //
 // https://tools.ietf.org/html/rfc7766
 // https://tools.ietf.org/html/rfc7858
+//
+// Deprecated: Use Resolver.PacketConn, which returns a net.PacketConn. It goes away in v0.5.
 type TLSPacketConn struct {
 	// QueuePacketConn is the direct receiver of ReadFrom and WriteTo calls.
 	// sendLoop and recvLoop take the messages out of the outgoing queue and
@@ -298,6 +300,8 @@ func nextRedialDelay(delay time.Duration) time.Duration {
 // server at addr as a DNS over TLS resolver. It maintains a TLS connection to
 // the resolver, reconnecting as necessary until it is closed. An error of the
 // first attempt to connect is returned.
+//
+// Deprecated: Use Resolver.PacketConn. It goes away in v0.5.
 func NewTLSPacketConn(addr string, dialTLSContext func(ctx context.Context, network, addr string) (net.Conn, error), queueSize int, overflowMode turbotunnel.QueueOverflowMode) (*TLSPacketConn, error) {
 	return newTLSPacketConn(context.Background(), addr, dialTLSContext, nil, newTCPLimit(1, false), queueSize, overflowMode, nil)
 }
