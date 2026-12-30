@@ -307,6 +307,9 @@ type sessionTable struct {
 	// has sent a name of its full length. If mtu is nil, sessions keep the size that they start with.
 	mtu func(id turbotunnel.ClientID, namesAreKnown bool) (mtu, basis int)
 
+	// ended, if it is not nil, is called at the end of each session.
+	ended func(addr sessionAddr)
+
 	// The constants of the same names, which tests shorten.
 	sessionEndTimeout, finishedTimeout time.Duration
 	maxStreams                         int
@@ -564,6 +567,9 @@ func (t *sessionTable) remove(conn *kcp.UDPSession) bool {
 			known = true
 		}
 		t.endHandover(addr.clientID, conn)
+		if t.ended != nil {
+			t.ended(addr)
+		}
 	}
 	return known
 }

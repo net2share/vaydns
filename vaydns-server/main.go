@@ -1358,11 +1358,25 @@ func sendLoop(dnsConn net.PacketConn, paths *clientPaths, ttConn *turbotunnel.Qu
 			// into the response as will fit. Any packet that would
 			// overflow the capacity of the DNS response, we stash
 			// to be bundled into a future response.
+			until := time.Now().Add(maxResponseDelay)
 			timer := time.NewTimer(maxResponseDelay)
 			for _, p := range sessions.repeats(rec.ClientID, room) {
 				binary.Write(&payload, binary.BigEndian, uint16(len(p)))
 				payload.Write(p)
 				timer.Reset(0) // the response need not wait
+			}
+			// missing is clientPaths.missing, but returns nil if this response has no room for the
+			// segment. Then the query waits as usual.
+			missing := func() ([]byte, time.Duration) {
+				p, wait := paths.missing(rec.ClientID, time.Now())
+				if p == nil || len(p) > room || !fits(p, room, recs) {
+					return nil, 0
+				}
+				return p, wait
+			}
+			if p, wait := missing(); p != nil && payload.Len() == 0 {
+				until = time.Now().Add(wait)
+				timer.Reset(wait)
 			}
 			for {
 				var p []byte
@@ -1389,7 +1403,7 @@ func sendLoop(dnsConn net.PacketConn, paths *clientPaths, ttConn *turbotunnel.Qu
 								break
 							}
 							if left := time.Until(nextRec.EndWait); left > 0 {
-								if payload.Len() == 0 { // else it is not waiting
+								if payload.Len() == 0 && nextRec.EndWait.Before(until) { // else it is not waiting, or not for so long
 									timer.Reset(left)
 								}
 								nextRec = nil
@@ -1431,6 +1445,11 @@ func sendLoop(dnsConn net.PacketConn, paths *clientPaths, ttConn *turbotunnel.Qu
 				if len(p) == 0 {
 					// timer expired or receive on ch, we
 					// are done with this response.
+					if payload.Len() == 0 {
+						if p, wait := missing(); wait <= 0 {
+							payload.Write(p)
+						}
+					}
 					break
 				}
 
@@ -1846,6 +1865,7 @@ func run(privkey []byte, domains *domains, upstream string, dnsConn net.PacketCo
 	}
 	answers, paths, names := newRecentAnswers(), newClientPaths(tcp), newShortNames()
 	served := servedForms()
+	sessions.ended = paths.ended
 	sessions.mtu = func(id turbotunnel.ClientID, namesAreKnown bool) (mtu, basis int) {
 		nameLen := maxNameLen
 		if namesAreKnown {
