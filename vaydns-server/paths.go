@@ -3,6 +3,7 @@ package main
 import (
 	"encoding/binary"
 	"net"
+	"slices"
 	"sync"
 	"time"
 
@@ -45,6 +46,15 @@ const (
 	// How often to try whether TCP works for a client.
 	clientTryTime = time.Minute
 
+	// How long after the last attempt an answer without other data has the segment that is
+	// missing at the client, see missing. After fastAttempts, it is slowPace.
+	missingPace  = 200 * time.Millisecond
+	slowPace     = time.Second
+	fastAttempts = 12
+
+	// How many segments to keep for that for each client.
+	maxLost = 16
+
 	// How often to measure the round trip of a client.
 	roundTripTime = 5 * time.Second
 
@@ -83,6 +93,17 @@ type clientPath struct {
 	types       usedTypes
 
 	repeated [256]uint8 // how often each of the last segments was sent again, by its number
+
+	una    uint32                  // the first segment that the client has not confirmed
+	lost   []lostSegment           // those from una on that were sent again, in order
+	latest [kcp.IKCP_OVERHEAD]byte // the header of the last segment that was sent
+}
+
+// lostSegment is a KCP segment that was sent more than once, because it seems to be lost.
+type lostSegment struct {
+	sn   uint32
+	data []byte    // with its header
+	sent time.Time // the last time
 }
 
 type clientPaths struct {
@@ -105,6 +126,7 @@ func (p *clientPaths) get(id turbotunnel.ClientID, f func(*clientPath)) {
 		f(item.Value())
 		return
 	}
+	p.clients.DeleteExpired() // else those that have left would stay until there are maxPaths
 	path := &clientPath{roundTrip: ownResponseDelay}
 	p.clients.Set(id, path, ttlcache.DefaultTTL)
 	f(path)
@@ -230,27 +252,88 @@ func (p *clientPaths) sent(id turbotunnel.ClientID, payload []byte, now time.Tim
 		payload = payload[n:]
 		for len(packet) >= kcp.IKCP_OVERHEAD {
 			conv, cmd, sn := binary.LittleEndian.Uint32(packet), packet[4], binary.LittleEndian.Uint32(packet[12:])
-			if cmd == kcp.IKCP_CMD_PUSH {
-				p.get(id, func(path *clientPath) {
-					if path.conv != conv {
-						path.conv, path.next, path.since = conv, 0, time.Time{}
-					}
-					repeated := &path.repeated[byte(sn)]
-					if int32(sn-path.next) < 0 {
-						*repeated++
-						before = max(before, int(*repeated))
-						return
-					}
-					path.next, *repeated = sn+1, 0
-					if now.Sub(path.since) >= roundTripTime {
-						path.measured, path.sent, path.since = sn, now, now
-					}
-				})
-			}
-			packet = packet[min(kcp.IKCP_OVERHEAD+int(binary.LittleEndian.Uint32(packet[20:])), len(packet)):]
+			segment := packet[:min(kcp.IKCP_OVERHEAD+int(binary.LittleEndian.Uint32(packet[20:])), len(packet))]
+			packet = packet[len(segment):]
+			p.get(id, func(path *clientPath) {
+				if cmd == kcp.IKCP_CMD_PUSH && path.conv != conv {
+					path.conv, path.next, path.since = conv, 0, time.Time{}
+					path.una, path.lost = 0, nil
+				}
+				if path.conv == conv {
+					copy(path.latest[:], segment)
+				}
+				if cmd != kcp.IKCP_CMD_PUSH {
+					return
+				}
+				repeated := &path.repeated[byte(sn)]
+				if int32(sn-path.next) < 0 {
+					*repeated++
+					before = max(before, int(*repeated))
+					path.keep(lostSegment{sn, segment, now})
+					return
+				}
+				path.next, *repeated = sn+1, 0
+				if now.Sub(path.since) >= roundTripTime {
+					path.measured, path.sent, path.since = sn, now, now
+				}
+			})
 		}
 	}
 	return before
+}
+
+// keep remembers a segment that was sent again.
+func (path *clientPath) keep(segment lostSegment) {
+	i, isKnown := slices.BinarySearchFunc(path.lost, segment.sn, func(l lostSegment, sn uint32) int { return int(int32(l.sn - sn)) })
+	switch {
+	case isKnown:
+		path.lost[i] = segment
+	case int32(segment.sn-path.una) >= 0 && i < maxLost: // else it has arrived, or many others come first
+		path.lost = slices.Insert(path.lost[:min(len(path.lost), maxLost-1)], i, segment)
+	}
+}
+
+// kcpClock is a KCP that never runs. Then Check returns the time that KCP writes into its segments,
+// and does nothing else.
+var kcpClock = kcp.NewKCP(0, nil)
+
+// missing returns the payload for an answer that has nothing else, or nil: the first segment that the
+// client does not have, if KCP has sent it again already. It is time for it when wait is 0 or less, because
+// then the last attempt was long enough ago.
+//
+// Without it, everything can stop for a long time. KCP sends nothing new while its window is full, and
+// waits longer after each attempt. When the round trip is long, a few losses in a row are enough for the
+// client to give up. Some networks also drop answers with certain bytes. Then a segment only arrives
+// when its borders are at the right places, see otherBorders, and that can take six attempts.
+//
+// KCP does not know of these attempts, so it does not wait longer because of them.
+func (p *clientPaths) missing(id turbotunnel.ClientID, now time.Time) (payload []byte, wait time.Duration) {
+	p.get(id, func(path *clientPath) {
+		if len(path.lost) == 0 || path.lost[0].sn != path.una {
+			return
+		}
+		segment, pace := path.lost[0], missingPace
+		if path.repeated[byte(segment.sn)] > fastAttempts {
+			pace = slowPace
+		}
+		wait = segment.sent.Add(pace).Sub(now)
+		payload = append(binary.BigEndian.AppendUint16(nil, uint16(len(segment.data))), segment.data...)
+		header := payload[2:]
+		copy(header[6:8], path.latest[6:8]) // the window; an old one could stop the client
+		// The client repeats this time in its acknowledgement, and KCP measures the round trip with it.
+		binary.LittleEndian.PutUint32(header[8:], kcpClock.Check())
+		copy(header[16:20], path.latest[16:20]) // what has arrived from the client
+	})
+	return payload, wait
+}
+
+// ended frees the segments that are missing at the client of a session. Its path is still of use.
+func (p *clientPaths) ended(addr sessionAddr) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if item := p.clients.Get(addr.clientID); item != nil && item.Value().conv == addr.conv {
+		item.Value().lost = nil
+	}
 }
 
 // received records a KCP packet from a client.
@@ -260,6 +343,10 @@ func (p *clientPaths) received(id turbotunnel.ClientID, packet []byte, now time.
 	}
 	conv, una := binary.LittleEndian.Uint32(packet), binary.LittleEndian.Uint32(packet[16:])
 	p.get(id, func(path *clientPath) {
+		if path.conv == conv && int32(una-path.una) > 0 {
+			path.una = una
+			path.lost = slices.DeleteFunc(path.lost, func(l lostSegment) bool { return int32(l.sn-una) < 0 })
+		}
 		if path.conv == conv && !path.sent.IsZero() && int32(una-path.measured) > 0 {
 			path.roundTrip, path.sent = min(now.Sub(path.sent), ownResponseDelay), time.Time{}
 		}
