@@ -228,9 +228,10 @@ Default:
 .Cm 0 .
 .
 .It Fl open-stream-timeout Ar DURATION
-Timeout for opening an smux stream.
+How long a new connection may wait until it gets through, at most 30 seconds.
+Beside many uploads, that can take 10 to 20 seconds.
 Default:
-.Cm 10s .
+.Cm 30s .
 .
 .It Fl reconnect-min Ar DURATION
 Initial backoff delay before retrying session creation.

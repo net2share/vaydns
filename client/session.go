@@ -131,7 +131,9 @@ func openStream(ctx context.Context, conv uint32, timeout time.Duration, open fu
 	var err error
 	select {
 	case r := <-ch:
-		if r.err != nil {
+		if errors.Is(r.err, smux.ErrTimeout) { // smux gives up after 30 s, whatever timeout is
+			return nil, timeoutError(fmt.Sprintf("session %08x opening stream: timed out", conv))
+		} else if r.err != nil {
 			return nil, fmt.Errorf("session %08x opening stream: %w", conv, r.err)
 		}
 		return r.stream, nil

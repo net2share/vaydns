@@ -329,7 +329,7 @@ using up to 4 connections to the resolver at 1.1.1.1:53, because it answers only
 | `-idle-timeout D`           | Session idle timeout, the same as on the server                                             | `10s`   |
 | `-keepalive D`              | Keepalive ping interval, the same as on the server. Must be less than `-idle-timeout`. `0` means the default. | `2s`    |
 | `-max-streams N`            | Max connections at the same time (0 = unlimited). More have to wait.                        | `0`     |
-| `-open-stream-timeout D`    | Timeout for opening an smux stream                                                          | `10s`   |
+| `-open-stream-timeout D`    | How long a new connection may wait until it gets through, at most `30s`. Beside many uploads, that can take 10 to 20 seconds. | `30s`   |
 | `-reconnect-min D`          | Initial backoff delay for session reconnect                                                  | `1s`    |
 | `-reconnect-max D`          | Max backoff delay (must be >= reconnect-min); while a local connection waits, it is at most `5s`, but not below reconnect-min | `30s`   |
 
