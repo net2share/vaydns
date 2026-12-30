@@ -220,7 +220,7 @@ docker run --rm --user 0 -v vaydns-keys:/keys ghcr.io/net2share/vaydns chown -R 
 
 Replace the program files and start them again. No setting has to change, and v0.4.0 works with v0.3.0 and older versions in both directions. If you come from a version before v0.3.0, read [the next section](#updating-to-v030) as well.
 
-- **Servers first,** if you want to use the new record types `private`, `https`, `ptr` or the numbers for private use: they need v0.4.0 on both sides.
+- **Update the servers first.** The new clients download faster, and with an old server, a long download can then stand still on some networks until the client connects again. The new record types `private`, `https`, `ptr` and the numbers for private use also need v0.4.0 on both sides.
 - **`-record-type` on the server** is not needed any more: the server answers each client with the type that it uses, see [Record types](#record-types).
 - With the types `a` and `ns`, connecting takes one to two seconds, longer than before.
 - A session can have at most 2048 connections at a time. The log says so if somebody reaches that.
@@ -507,6 +507,7 @@ The fingerprints `iOS`, `iOS_13`, `iOS_14`, `Safari`, and `Safari_16` do not wor
 - `-record-type ns` behind BIND 9.18 or 9.20 needs `-max-num-labels 1` on the client if the server is older than v0.4.0 or has a `-record-type` itself. This more than halves the upload speed.
 - `-record-type caa` does not work through CoreDNS and AdGuard dnsproxy, because they remove backslashes from the data. Use `https`, `null` or `private` there.
 - OpenDNS answers about half of the queries for `null` and `private` without data. The client asks again, so these types work there, but slowly. `txt`, `https` and `cname` have no such problem.
+- Unbound with `qname-minimisation-strict: yes`, which is not its default, needs v0.4.0 on the server and `-max-num-labels 1` on the client. Otherwise, uploads fail or are very slow. Who already uses `-record-type a` on both sides there can also keep it like that.
 - After the server was down for some minutes, Unbound can take another ten minutes until it asks the server again. BIND does so within seconds, and Knot Resolver too if TCP port 53 of the server is open.
 
 ## Proxy examples
