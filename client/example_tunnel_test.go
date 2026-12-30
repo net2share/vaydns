@@ -134,7 +134,10 @@ func testResolver(server client.TunnelServer, addr string) error {
 
 // What an app can tell its user.
 func ExampleConnectError() {
-	tunnel := &client.Tunnel{TunnelServer: server}
+	tunnel := &client.Tunnel{
+		Resolver:     client.Resolver{ResolverType: client.ResolverTypeUDP, ResolverAddr: "8.8.8.8:53"},
+		TunnelServer: server,
+	}
 	defer tunnel.Close()
 	err := tunnel.Connect(context.Background())
 	var failed *client.ConnectError

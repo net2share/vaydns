@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/hex"
+	"io"
 	"net"
 	"strings"
 	"testing"
@@ -101,6 +102,32 @@ func TestClientLog(t *testing.T) {
 		}
 	}
 }
+
+// A download that the user cancels is no warning, also without a Logger.
+func TestLogCancelledDownload(t *testing.T) {
+	serverAddr, pubkey := newServer(t, func(conn net.Conn) { io.Copy(conn, neverEnding{}) })
+	tunnel := newPath(t, "UDP", serverAddr, pubkey).newTunnel(t)
+	tunnel.Logger = nil
+	hook := recordLog(t, log.DebugLevel)
+	addr := freeAddr(t)
+	go tunnel.ListenAndServe(addr)
+	conn := dialLocal(t, "tcp", addr)
+	if _, err := io.ReadFull(conn, make([]byte, 10000)); err != nil {
+		t.Fatal(err)
+	}
+	conn.(*net.TCPConn).SetLinger(0) // the end is a reset
+	conn.Close()
+	waitFor(t, "the end of the download in the log", func() bool { return logged(hook, " copy ") > 0 })
+	for _, entry := range hook.AllEntries() {
+		if entry.Level <= log.WarnLevel && strings.Contains(entry.Message, " copy ") {
+			t.Errorf("level %v: %s", entry.Level, entry.Message)
+		}
+	}
+}
+
+type neverEnding struct{}
+
+func (neverEnding) Read(p []byte) (int, error) { return len(p), nil }
 
 type hookFunc func(message string)
 

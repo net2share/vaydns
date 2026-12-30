@@ -228,13 +228,13 @@ func (f *forwarder) handle(ctx context.Context, local net.Conn, waited bool) {
 			if s.IsClosed() {
 				continue
 			}
-			f.log.Warnf("handle: %v", err)
+			f.log.Warnf("cannot forward a connection: %v", err)
 			return
 		}
 		name := streamName(s.conn.GetConv(), stream)
 		f.log.Debugf("%s ready", name)
 		forward(ctx, local, guard, from, stream, func(format string, args ...any) {
-			connectionLogf(f.log)(name+" "+format, args...)
+			f.log.Debugf(name+" "+format, args...) // such as a download that the user has cancelled
 		})
 		stream.Close()
 		release()

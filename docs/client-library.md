@@ -6,6 +6,8 @@ The `client` package connects a Go program to a VayDNS server: through a DNS res
 import "github.com/net2share/vaydns/client"
 ```
 
+It needs Go 1.27 or later.
+
 Keep the version of `github.com/xtaci/kcp-go/v5` that our `go.mod` has. `go get -u` raises it to 5.7.x. The tunnel then still connects, but uploads get much slower, and the large packets that servers up to v0.2.9 send with a high `-mtu` are cut.
 
 ## Which call for which need
@@ -93,7 +95,7 @@ func dialAgain(ctx context.Context, tunnel *client.Tunnel) (net.Conn, error) {
 }
 ```
 
-Always close the connection. Unlike one over TCP, it has no `CloseWrite`, so one direction cannot be closed alone. Its addresses are only names: `RemoteAddr()` is the tunnel domain with port 0, and `LocalAddr()` the session and the number of the stream, as in the log.
+Always close the connection. `Close` can take up to 30 seconds when nothing gets through and data is still waiting, also that of other connections. Unlike one over TCP, it has no `CloseWrite`, so one direction cannot be closed alone. Its addresses are only names: `RemoteAddr()` is the tunnel domain with port 0, and `LocalAddr()` the session and the number of the stream, as in the log.
 
 **When a session is lost**, the connections that were opened before fail, and `Dial` makes a new one. With the default settings, the tunnel notices it after this time:
 
@@ -203,7 +205,10 @@ A `ConnectError` counts what came back:
 | `Acknowledged` | The server has received the handshake, but its answer has not arrived: the public key is wrong, or many packets are lost, or the resolver drops long names (see `MaxQnameLen`). |
 
 ```go
-tunnel := &client.Tunnel{TunnelServer: server}
+tunnel := &client.Tunnel{
+	Resolver:     client.Resolver{ResolverType: client.ResolverTypeUDP, ResolverAddr: "8.8.8.8:53"},
+	TunnelServer: server,
+}
 defer tunnel.Close()
 err := tunnel.Connect(context.Background())
 var failed *client.ConnectError
@@ -498,11 +503,11 @@ resolver := client.Resolver{
 }
 ```
 
-- `address` is the one from `ResolverAddr`. A host name is not looked up, so you can do that, or connect to any address that you know for it. The name is still the one in the TLS certificate. `net.Dialer.DialContext` looks a name up in every call, and so for every UDP query: with UDP, better use an IP address, or keep the result.
+- `address` is the one from `ResolverAddr`. A host name is not looked up, so you can do that, or connect to any address that you know for it. The name is still the one in the TLS certificate. `net.Dialer.DialContext` looks a name up in every call, so with UDP many times a second when the tunnel is busy: better use an IP address, or keep the result.
 - `ctx` is only for opening the connection. It ends after 30 seconds, or 10 for `"udp"`, when another call was faster, and when the tunnel is closed. `DialContext` must return then. **`ctx` is also cancelled as soon as `DialContext` has returned**, so do not tie the connection to it.
 - The library closes the connection. It can have any type, and need not support deadlines. For `"udp"`, each `Write` has to send one message and each `Read` has to return one. A `Write` must not wait for long: with `UDPSharedSocket`, it holds up the whole tunnel. An error ends the connection, and the client opens another one after a pause. Only an ICMP message does not, if it comes as a `syscall.Errno` such as `ECONNREFUSED`, as from the sockets of Go. If those of your core have errors of their own, ignore them in `Read`.
 - A connected UDP socket only gets answers from the address that it is connected to. A few resolvers answer from another one. The sockets of the library take such answers, too.
-- Calls can overlap. For TCP and DoT, there is normally one connection, but up to 16 for TCP and 8 for DoT if the resolver or the network allows only a few queries on each. If no connection works and a call has not returned after 2 seconds, or later if connecting usually takes long, the client makes another one beside it, up to 3 more in 30 seconds. They come on top of the 16 or 8. It uses the first connection that a call returns, and closes the others. If `DialContext` returns three errors in a row while other connections work, the client takes that for a limit of the resolver, whatever the reason is, and goes on with fewer for some minutes. All this counts for each `Tunnel`, so a program with many tunnels to the same resolver can open that many times more connections. By default, every UDP query needs a new connection. That is up to 100 at the same time (`UDPWorkers`), and up to 300 more that still wait for a late answer. If opening one is slow or expensive, for example with a SOCKS5 proxy, set `UDPQueriesPerSocket` to 10. That is better than `UDPSharedSocket`: when the proxy forgets a connection, only a few queries are lost. A shared connection is replaced when it returns an error, or after 5 seconds without any answer.
+- Calls can overlap. For TCP and DoT, there is normally one connection, but up to 16 for TCP and 8 for DoT if the resolver or the network allows only a few queries on each. If no connection works and a call has not returned after 2 seconds, or later if connecting usually takes long, the client makes another one beside it, up to 3 more in 30 seconds. They come on top of the 16 or 8. It uses the first connection that a call returns, and closes the others. If `DialContext` returns three errors in a row while other connections work, the client takes that for a limit of the resolver, whatever the reason is, and goes on with fewer for some minutes. All this counts for each `Tunnel`, so a program with many tunnels to the same resolver can open that many times more connections. For UDP, a worker opens a new connection after 5 queries or 1.5 seconds. That is up to 100 at the same time (`UDPWorkers`), and up to 300 more that still wait for a late answer. If opening one is slow or expensive, for example with a SOCKS5 proxy, set `UDPQueriesPerSocket` to 10. That is better than `UDPSharedSocket`: when the proxy forgets a connection, only a few queries are lost. A shared connection is replaced when it returns an error, or after 5 seconds without any answer.
 - The proxy from the environment is not used.
 
 ### Open

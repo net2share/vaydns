@@ -767,7 +767,7 @@ func TestCloseDuringDialContext(t *testing.T) {
 	logger := log.StandardLogger()
 	hooks := logger.ReplaceHooks(log.LevelHooks{})
 	t.Cleanup(func() { logger.ReplaceHooks(hooks) }) // after the parallel tests
-	errorLogged := logged("sendLoop: ")
+	errorLogged := logged("cannot send to the resolver: ")
 	resolvers := map[string]Resolver{
 		"UDP": {ResolverType: ResolverTypeUDP, ResolverAddr: "127.0.0.1:9", UDPWorkers: 3},
 		"DoH": {ResolverType: ResolverTypeDOH, ResolverAddr: "https://127.0.0.1:9/", Fingerprints: "none"},

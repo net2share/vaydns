@@ -1140,7 +1140,7 @@ func (t *Tunnel) Handle(lconn *net.TCPConn) error {
 		return err
 	}
 	defer stream.Close()
-	forward(context.Background(), lconn, nil, lconn, stream, log.Warnf)
+	forward(context.Background(), lconn, nil, lconn, stream, log.Debugf)
 	return nil
 }
 
