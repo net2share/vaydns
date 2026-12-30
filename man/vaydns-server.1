@@ -24,7 +24,7 @@
 .Op Fl privkey Ar HEX | Fl privkey-file Ar FILENAME
 .Op Fl mtu Ar MTU
 .Fl domain Ar DOMAIN | Fl domain-file Ar FILENAME
-.Fl upstream Ar UPSTREAMADDR : Ns Ar UPSTREAMPORT
+.Fl upstream Ar UPSTREAMADDR : Ns Ar UPSTREAMPORT | Cm unix : Ns Ar PATH
 .
 .
 .Sh DESCRIPTION
@@ -34,7 +34,7 @@ is the server portion of a DNS tunnel.
 It receives DNS messages at
 .Ar ADDR : Ns Ar PORT ,
 decodes the streams they contain,
-and forwards the streams as TCP connections to the address given by
+and forwards the streams as connections to the TCP address or Unix socket given by
 .Fl upstream .
 .Nm
 acts as the authoritative name server for the domains given by
@@ -105,6 +105,9 @@ prints a warning if others can read it.
 A session has at most 2048 streams at a time.
 One that the client has closed counts until the program behind the server
 has closed it too, at most about a minute.
+Only if the program has stopped reading in the middle of a large upload
+(about 4 MB with TCP, 0.4 MB with a Unix socket),
+it counts until the session ends.
 More are closed at once, and the others go on.
 .
 .Bl -tag
@@ -181,8 +184,47 @@ Clients of the other domains notice nothing.
 Those of a removed one lose their connection.
 .
 .It Fl upstream Ar ADDR
-TCP address to forward tunneled connections to.
+TCP address to forward tunneled connections to,
+or a Unix socket:
+.Cm unix :
+and a path with a slash, such as
+.Cm unix:/run/app/s.sock .
 Required.
+.Pp
+.Nm
+needs the right to write to the socket.
+It connects anew for each stream,
+so the socket can appear later and can be replaced.
+Unix sockets do not work on Windows.
+.Pp
+The socket should be in a directory in which only the program can create files,
+such as
+.Pa /run/app ,
+not in
+.Pa /tmp .
+If the program runs as another user than
+.Nm ,
+give both a common group and the socket the mode 0660.
+.Pp
+If a session is lost during an upload,
+a program behind TCP gets the error
+.Dq connection reset by peer .
+A Unix socket often has no error then.
+On Linux, the program can ask with
+.Xr poll 2
+after
+.Xr read 2
+has returned 0, not before:
+without
+.Dv POLLHUP ,
+the upload is complete; with it, something may be missing.
+This works only as long as the program has not closed its own sending side,
+and if it does not take more than a minute for the last bytes
+and looks for the end within 10 seconds after them.
+.Pp
+When a client cancels a download,
+the connection to the program ends about 10 seconds later,
+or after a minute if the program has not read everything that the client sent.
 .
 .It Fl privkey Ar HEX
 Server private key as a string of 64 hexadecimal digits.

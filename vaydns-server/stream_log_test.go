@@ -2,7 +2,6 @@ package main
 
 import (
 	"io"
-	"net"
 	"strings"
 	"testing"
 	"time"
@@ -26,7 +25,7 @@ func TestReadyLevels(t *testing.T) {
 	recorded := test.NewGlobal()
 
 	sessions := newSessionTable(10 * time.Second)
-	srv := startServer(t, 10*time.Second, sessions, func(*net.TCPConn) {})
+	srv := startServer(t, 10*time.Second, sessions, func(socketConn) {})
 	log.SetLevel(log.DebugLevel) // startServer logs errors only
 	open(t, fastSession(t, newClientConn(t, srv, "log")))
 

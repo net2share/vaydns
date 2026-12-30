@@ -51,7 +51,7 @@
 // change while the server runs.
 //
 // The -upstream option specifies the TCP address to which incoming tunnelled
-// streams will be forwarded.
+// streams will be forwarded, or the path of a Unix socket after "unix:".
 package main
 
 import (
@@ -390,15 +390,12 @@ func readKeyFromFile(filename string) ([]byte, error) {
 	return noise.ReadKey(f)
 }
 
-// handleStream bidirectionally connects a client stream with a TCP socket
-// addressed by upstream. ctx ends with the session of the stream. If the session ends before
+// handleStream bidirectionally connects a client stream with the TCP address or
+// Unix socket upstream. ctx ends with the session of the stream. If the session ends before
 // the client has finished, the upstream gets what has arrived and then a reset, so that it does
-// not take a part of an upload for all of it.
+// not take a part of an upload for all of it. For Unix sockets, see the package cut.
 func handleStream(ctx context.Context, sessions *sessionTable, stream *smux.Stream, upstream string, conv uint32) error {
-	dialer := net.Dialer{
-		Timeout: upstreamDialTimeout,
-	}
-	upstreamConn, err := dialer.DialContext(ctx, "tcp", upstream)
+	upstreamConn, err := dialUpstream(ctx, upstream)
 	if err != nil {
 		if ctx.Err() != nil {
 			return nil
@@ -415,7 +412,6 @@ func handleStream(ctx context.Context, sessions *sessionTable, stream *smux.Stre
 		})
 	})
 	defer stop()
-	upstreamTCPConn := upstreamConn.(*net.TCPConn)
 
 	var wg sync.WaitGroup
 	var closed atomic.Bool // whether we have closed the stream
@@ -423,7 +419,7 @@ func handleStream(ctx context.Context, sessions *sessionTable, stream *smux.Stre
 	wg.Add(2)
 	go func() {
 		defer wg.Done()
-		src := &cut.Reader{R: upstreamTCPConn}
+		src := &cut.Reader{R: upstreamConn}
 		_, err := io.Copy(stream, src)
 		// io.EOF is from the stream: the client has closed it. net.ErrClosed is from the other
 		// goroutine, when the session has ended.
@@ -435,16 +431,22 @@ func handleStream(ctx context.Context, sessions *sessionTable, stream *smux.Stre
 			// its data yet. It may not read that either while nobody takes what it sends, so
 			// this has a limit.
 			unread.Store(true)
-			upstreamTCPConn.SetWriteDeadline(time.Now().Add(sessions.finishedTimeout))
+			upstreamConn.SetWriteDeadline(time.Now().Add(sessions.finishedTimeout))
 			return
 		}
 		closed.Store(true)
-		upstreamTCPConn.CloseRead()
+		upstreamConn.CloseRead()
 		stream.Close()
 	}()
 	go func() {
 		defer wg.Done()
-		upstreamErr, streamErr := cut.Copy(upstreamTCPConn, stream)
+		stop := watchReader(upstreamConn)
+		upstreamErr, streamErr := cut.Copy(upstreamConn, stream)
+		if stop() && upstreamErr != nil {
+			// The program reads no more, but it can still send, so the stream stays. The rest of the
+			// upload is dropped: unread data of some streams would block the whole session.
+			upstreamErr, streamErr = cut.Copy(io.Discard, stream)
+		}
 		err := cmp.Or(upstreamErr, streamErr)
 		if err != nil && !errors.Is(err, io.ErrClosedPipe) && !errors.Is(err, os.ErrDeadlineExceeded) {
 			log.Warnf("stream %08x:%d copy upstream←stream: %v", conv, stream.ID(), err)
@@ -461,11 +463,11 @@ func handleStream(ctx context.Context, sessions *sessionTable, stream *smux.Stre
 			return
 		}
 		guard.Finished()
-		upstreamTCPConn.CloseWrite()
+		upstreamConn.CloseWrite()
 		if err == nil {
 			// The client has closed the stream, so it takes no answer
 			// any more.
-			upstreamTCPConn.SetReadDeadline(time.Now().Add(sessions.finishedTimeout))
+			upstreamConn.SetReadDeadline(time.Now().Add(sessions.finishedTimeout))
 		}
 	}()
 	wg.Wait()
@@ -1918,7 +1920,7 @@ Example:
 		return nil
 	})
 	flag.StringVar(&domainFile, "domain-file", "", "read the tunnel domains from this file instead, one in each line; the server looks at it once a second, and takes changes without a restart")
-	flag.StringVar(&upstream, "upstream", "", "TCP address to forward tunneled connections to (e.g., 127.0.0.1:8000)")
+	flag.StringVar(&upstream, "upstream", "", "TCP address to forward tunneled connections to (e.g., 127.0.0.1:8000), or a Unix socket (e.g., unix:/run/app.sock)")
 	// idle-timeout: if no packet is received from a client for twice this
 	// long, the tunnel session is considered dead and torn down. Should
 	// match the client's -idle-timeout.
@@ -2016,7 +2018,13 @@ Example:
 		// an error or warning at startup, rather than only when the
 		// first stream occurs, we apply some parsing and name
 		// resolution checks here.
-		{
+		if network, path := splitUpstream(upstream); network == "unix" {
+			if err := checkSocketPath(path); err != nil {
+				fmt.Fprintf(os.Stderr, "-upstream %s: %v\n", upstream, err)
+				os.Exit(1)
+			}
+			warnMissingSocket(path)
+		} else {
 			upstreamHost, _, err := net.SplitHostPort(upstream)
 			if err != nil {
 				// host:port format is required in all cases, so

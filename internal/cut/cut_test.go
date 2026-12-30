@@ -16,6 +16,11 @@ import (
 	"time"
 )
 
+func TestMain(m *testing.M) {
+	endTime = time.Second
+	os.Exit(m.Run())
+}
+
 // connect returns both ends of a connection.
 func connect(t *testing.T, network string) (ours, program net.Conn) {
 	t.Helper()
@@ -140,6 +145,80 @@ func TestWaitDelivered(t *testing.T) {
 		case <-time.After(20 * time.Second):
 			t.Errorf("%s: still waiting", name)
 		}
+	}
+}
+
+// With a Unix socket, the end of a finished connection waits until the program has read everything,
+// and has had time to see that the connection is closed in one direction only.
+func TestWaitForEnd(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("the system does not say how much the program has read")
+	}
+	ours, program := connect(t, "unix")
+	g := NewGuard(ours)
+	ours.Write(make([]byte, 1000))
+	g.WaitDelivered(context.Background()) // not finished: there is nothing to wait for
+	g.Finished()
+	ours.(*net.UnixConn).CloseWrite()
+	done := make(chan struct{})
+	go func() {
+		g.WaitDelivered(context.Background())
+		g.Close()
+		close(done)
+	}()
+	select {
+	case <-done:
+		t.Fatal("it does not wait")
+	case <-time.After(endTime * 3 / 2):
+	}
+	start := time.Now()
+	if n, err := readAll(program); n != 1000 || err != nil {
+		t.Errorf("got %d bytes and %v", n, err)
+	}
+	if _, err := program.Write([]byte("x")); err != nil {
+		t.Errorf("the connection is closed: %v", err)
+	}
+	select {
+	case <-done:
+		if d := time.Since(start); d < endTime {
+			t.Errorf("the program had only %v to see the end", d)
+		}
+	case <-time.After(20 * time.Second):
+		t.Fatal("still waiting")
+	}
+}
+
+// The wait ends as soon as the program has finished sending, and the program sees a regular end, not a
+// reset, although nobody has read what it has sent.
+func TestProgramFinishesFirst(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("the system does not say whether the program has finished")
+	}
+	defer func(saved time.Duration) { endTime = saved }(endTime)
+	endTime = time.Hour
+	ours, program := connect(t, "unix")
+	g := NewGuard(ours)
+	ours.Write([]byte("data"))
+	g.Finished()
+	ours.(*net.UnixConn).CloseWrite()
+	program.Write([]byte("an answer that nobody takes"))
+	program.(*net.UnixConn).CloseWrite()
+	done := make(chan struct{})
+	go func() {
+		g.WaitDelivered(context.Background())
+		g.Close()
+		close(done)
+	}()
+	if _, err := io.ReadFull(program, make([]byte, 4)); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-done:
+	case <-time.After(20 * time.Second):
+		t.Fatal("still waiting")
+	}
+	if n, err := readAll(program); n != 0 || err != nil {
+		t.Errorf("at the end: %d bytes and %v", n, err)
 	}
 }
 

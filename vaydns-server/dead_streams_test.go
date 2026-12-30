@@ -22,16 +22,12 @@ const testFastMTU = 1200
 
 // startServer runs the server from its KCP listener down, with its own upstream.
 // serve handles each upstream connection.
-func startServer(t *testing.T, idleTimeout time.Duration, sessions *sessionTable, serve func(*net.TCPConn)) *testServer {
+func startServer(t *testing.T, idleTimeout time.Duration, sessions *sessionTable, serve func(socketConn)) *testServer {
 	t.Helper()
 	level := log.GetLevel()
 	log.SetLevel(log.ErrorLevel)
 	t.Cleanup(func() { log.SetLevel(level) })
-	upstream, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { upstream.Close() })
+	upstream, upstreamAddr := listenUpstream(t)
 	go func() {
 		for {
 			c, err := upstream.Accept()
@@ -39,7 +35,7 @@ func startServer(t *testing.T, idleTimeout time.Duration, sessions *sessionTable
 				return
 			}
 			t.Cleanup(func() { c.Close() })
-			go serve(c.(*net.TCPConn))
+			go serve(c.(socketConn))
 		}
 	}()
 	privkey, err := noise.GeneratePrivkey()
@@ -52,7 +48,7 @@ func startServer(t *testing.T, idleTimeout time.Duration, sessions *sessionTable
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { ln.Close(); ttConn.Close() })
-	go acceptSessions(ln, sessions, privkey, testFastMTU, upstream.Addr().String(), idleTimeout/5, 256)
+	go acceptSessions(ln, sessions, privkey, testFastMTU, upstreamAddr, idleTimeout/5, 256)
 	return &testServer{ttConn, sessions, noise.PubkeyFromPrivkey(privkey)}
 }
 
@@ -130,11 +126,13 @@ func open(t *testing.T, sess *smux.Session) *smux.Stream {
 
 // An upstream that says nothing and does not close is let go once the session
 // has ended.
-func TestUpstreamClosedWithSession(t *testing.T) {
+func TestUpstreamClosedWithSession(t *testing.T) { overEachNetwork(t, testUpstreamClosedWithSession) }
+
+func testUpstreamClosedWithSession(t *testing.T) {
 	handlers := countHandlers()
 	sessions := newSessionTable(time.Second)
 	sessions.sessionEndTimeout = 100 * time.Millisecond
-	srv := startServer(t, time.Second, sessions, func(*net.TCPConn) {})
+	srv := startServer(t, time.Second, sessions, func(socketConn) {})
 	c := newClientConn(t, srv, "gone")
 	sess := fastSession(t, c)
 	open(t, sess)
@@ -153,7 +151,7 @@ func TestSessionWithStalledUploads(t *testing.T) {
 	sessions := newSessionTable(time.Second)
 	sessions.maxStalledSilence = 3 * time.Second
 	sessions.sessionEndTimeout = 100 * time.Millisecond
-	srv := startServer(t, time.Second, sessions, func(c *net.TCPConn) { c.SetReadBuffer(4096) })
+	srv := startServer(t, time.Second, sessions, func(c socketConn) { c.SetReadBuffer(4096) })
 	c := newClientConn(t, srv, "gone")
 	sess := fastSession(t, c)
 	sent := make(chan int, 1024)
@@ -210,10 +208,12 @@ func TestSessionWithStalledUploads(t *testing.T) {
 }
 
 // Uploads that their upstreams do not take must not block new connections.
-func TestStalledUploads(t *testing.T) {
+func TestStalledUploads(t *testing.T) { overEachNetwork(t, testStalledUploads) }
+
+func testStalledUploads(t *testing.T) {
 	const stalled = 15
 	const upload = 6 << 20 // more than the system and smux keep for a stalled one
-	srv := startServer(t, 10*time.Second, newSessionTable(10*time.Second), func(c *net.TCPConn) {
+	srv := startServer(t, 10*time.Second, newSessionTable(10*time.Second), func(c socketConn) {
 		kind := make([]byte, 1)
 		if io.ReadFull(c, kind); kind[0] == 'n' {
 			io.CopyN(io.Discard, c, upload)
@@ -321,12 +321,14 @@ func TestMaxStalledSilence(t *testing.T) {
 
 // Once the client has closed a stream, an upstream that keeps the connection
 // open is let go. The session goes on.
-func TestFinishedStreamClosed(t *testing.T) {
+func TestFinishedStreamClosed(t *testing.T) { overEachNetwork(t, testFinishedStreamClosed) }
+
+func testFinishedStreamClosed(t *testing.T) {
 	handlers := countHandlers()
 	sessions := newSessionTable(10 * time.Second)
 	sessions.finishedTimeout = 500 * time.Millisecond
 	upload := make(chan int64, 1)
-	srv := startServer(t, 10*time.Second, sessions, func(c *net.TCPConn) {
+	srv := startServer(t, 10*time.Second, sessions, func(c socketConn) {
 		// Read late: the time starts when the upload is written.
 		time.Sleep(time.Second)
 		n, _ := io.Copy(io.Discard, c)
@@ -354,7 +356,7 @@ func TestFinishedStreamClosed(t *testing.T) {
 func TestSlowAnswer(t *testing.T) {
 	sessions := newSessionTable(10 * time.Second)
 	sessions.finishedTimeout = 100 * time.Millisecond
-	srv := startServer(t, 10*time.Second, sessions, func(c *net.TCPConn) {
+	srv := startServer(t, 10*time.Second, sessions, func(c socketConn) {
 		io.ReadFull(c, make([]byte, len("request")))
 		time.Sleep(time.Second)
 		c.Write([]byte("answer"))
@@ -367,16 +369,14 @@ func TestSlowAnswer(t *testing.T) {
 }
 
 // No dial starts once the session has ended.
-func TestDialEndsWithSession(t *testing.T) {
-	upstream, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer upstream.Close()
+func TestDialEndsWithSession(t *testing.T) { overEachNetwork(t, testDialEndsWithSession) }
+
+func testDialEndsWithSession(t *testing.T) {
+	_, upstream := listenUpstream(t)
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 	// Without a dial, the stream is never used.
-	if err := handleStream(ctx, newSessionTable(time.Second), nil, upstream.Addr().String(), 1); err != nil {
+	if err := handleStream(ctx, newSessionTable(time.Second), nil, upstream, 1); err != nil {
 		t.Fatal(err)
 	}
 }

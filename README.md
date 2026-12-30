@@ -269,7 +269,7 @@ If your program speaks our message format itself: the description of the new one
 | `-tcp ADDR`          | Listen address for DNS over TCP, or `none`                        | same as `-udp` |
 | `-domain NAME`       | Tunnel domain. Can be given several times, see [Several domains](#several-domains). | (required) |
 | `-domain-file PATH`  | Read the tunnel domains from this file instead, one in each line. The server takes changes without a restart. | —          |
-| `-upstream ADDR`     | Forward tunnel streams to this TCP address                        | (required) |
+| `-upstream ADDR`     | Forward tunnel streams to this TCP address, or to a [Unix socket](#unix-socket-as-the-upstream) (`unix:/run/app/s.sock`) | (required) |
 | `-privkey-file PATH` | Server private key file                                           | —          |
 | `-privkey HEX`       | Server private key as hex string. Other users of the machine can see it in the list of processes, so prefer `-privkey-file`. | —          |
 | `-gen-key`           | Generate a new keypair and exit                                   | —          |
@@ -290,7 +290,18 @@ If your program speaks our message format itself: the description of the new one
 
 **A server with several IP addresses:** if the DNS record of the tunnel points to an address that is not the main one of the server, name it, for example `-udp 203.0.113.7:53`. With only `:53`, the answers can come from the main address, and resolvers ignore them. Then no client connects, although queries arrive.
 
-A session has at most 2048 connections at a time. One that the client has closed counts until the program behind the server has closed it too, at most about a minute. More are closed at once, the others go on, and the log says so.
+A session has at most 2048 connections at a time. One that the client has closed counts until the program behind the server has closed it too, at most about a minute. Only if the program has stopped reading in the middle of a large upload (about 4 MB with TCP, 0.4 MB with a Unix socket), it counts until the session ends. More are closed at once, the others go on, and the log says so.
+
+#### Unix socket as the upstream
+
+With `-upstream unix:/run/app/s.sock`, the server forwards to a Unix socket instead of a TCP port, so the program behind it needs no port that others on the machine can use. This does not work on Windows.
+
+- The path must have a slash. `unix:8000` is port 8000 of a host with the name `unix`.
+- The server needs the right to write to the socket, and to enter the directories above it. If it runs as another user than the program, give both a common group and the socket the mode `0660`.
+- Put the socket into a directory in which only the program can create files, such as `/run/app`. In `/tmp`, another user of the machine could create it first and get all connections.
+- The socket can be missing at the start of the server, and the program can replace it at any time, because the server connects anew for each stream. In a container, mount the directory of the socket. If you mount the socket itself, the container keeps the old one when the program starts again.
+- If the session is lost during an upload, a program behind TCP gets an error, `connection reset by peer`. A Unix socket often has no error then. On Linux, the program can ask with `poll` after `read` has returned 0, not before: without `POLLHUP`, the upload is complete; with it, something may be missing. This works only as long as the program has not closed its own sending side, and if it does not take more than a minute for the last bytes and looks for the end within 10 seconds after them.
+- When a client cancels a download, the connection to the program ends about 10 seconds later, or after a minute if the program has not read everything that the client sent.
 
 ### Client flags
 
