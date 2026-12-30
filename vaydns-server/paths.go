@@ -60,6 +60,10 @@ const (
 
 	// How many clients to remember at most.
 	maxPaths = 1 << 14
+
+	// How long get uses a client in clientPaths.recent. In this time, there must not be enough new
+	// clients to fill the table, or it would forget one that is there.
+	recentPathTime = 100 * time.Millisecond
 )
 
 // clientPath is what we know about the way from a client to us. A resolver such as
@@ -110,6 +114,15 @@ type clientPaths struct {
 	tcp     *tcpQueries
 	mu      sync.Mutex
 	clients *ttlcache.Cache[turbotunnel.ClientID, *clientPath]
+	// The last client of each sendLoop. There are several calls for each query, and to look in clients
+	// each time takes so long that a busy server loses more queries.
+	recent [numSendLoops]recentPath
+}
+
+type recentPath struct {
+	id   turbotunnel.ClientID
+	path *clientPath
+	at   time.Time // when it was found in clients
 }
 
 func newClientPaths(tcp *tcpQueries) *clientPaths {
@@ -122,7 +135,13 @@ func newClientPaths(tcp *tcpQueries) *clientPaths {
 func (p *clientPaths) get(id turbotunnel.ClientID, f func(*clientPath)) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	recent, now := &p.recent[sendLoopOf(id)], time.Now()
+	if recent.path != nil && recent.id == id && now.Sub(recent.at) < recentPathTime {
+		f(recent.path)
+		return
+	}
 	if item := p.clients.Get(id); item != nil {
+		*recent = recentPath{id, item.Value(), now}
 		f(item.Value())
 		return
 	}
