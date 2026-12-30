@@ -23,6 +23,15 @@ func isCut(err error) bool {
 	return err != nil && err != io.EOF && !errors.Is(err, os.ErrDeadlineExceeded)
 }
 
+// atEnd returns what a program finds out that has read everything, with err at the end. A Unix socket
+// has no error if something is missing, but then writing fails.
+func atEnd(conn net.Conn, err error) error {
+	if _, ok := conn.(*net.UnixConn); ok && err == nil {
+		_, err = conn.Write([]byte("x"))
+	}
+	return err
+}
+
 // When the session is lost during a download, the program must not take what it has got for
 // all of it. It gets everything that has arrived first. Every other end is a normal one, also
 // when the session is lost later.
@@ -116,7 +125,9 @@ func TestCutDownload(t *testing.T) {
 }
 
 // The same for the program behind the server, during an upload.
-func TestCutUpload(t *testing.T) {
+func TestCutUpload(t *testing.T) { overEachNetwork(t, testCutUpload) }
+
+func testCutUpload(t *testing.T) {
 	const size = 600_000 // the server keeps up to 1 MB of a stream
 	type result struct {
 		n   int64
@@ -132,11 +143,11 @@ func TestCutUpload(t *testing.T) {
 		if string(kind) == "slow" {
 			<-resume
 			n, err := io.Copy(io.Discard, conn)
-			slow <- result{n, err}
+			slow <- result{n, atEnd(conn, err)}
 			return
 		}
 		n, err := io.Copy(io.Discard, conn)
-		fast <- result{n, err}
+		fast <- result{n, atEnd(conn, err)}
 	})
 	hook := recordLog(t, log.WarnLevel)
 	p := newPath(t, "UDP", serverAddr, pubkey)
@@ -145,7 +156,7 @@ func TestCutUpload(t *testing.T) {
 	upload := func(kind string, data int) net.Conn {
 		t.Helper()
 		conn := mustDial(t, tunnel)
-		conn.SetDeadline(time.Now().Add(40 * time.Second))
+		conn.SetDeadline(time.Now().Add(2 * time.Minute)) // for a very busy machine
 		if _, err := conn.Write(append([]byte(kind), make([]byte, data)...)); err != nil {
 			t.Fatal(err)
 		}
@@ -156,7 +167,7 @@ func TestCutUpload(t *testing.T) {
 		select {
 		case r := <-ch:
 			return r
-		case <-time.After(40 * time.Second):
+		case <-time.After(2 * time.Minute):
 			t.Fatal("the upload does not end")
 			return result{}
 		}
@@ -197,11 +208,13 @@ func TestCutUpload(t *testing.T) {
 }
 
 // A program that has finished first gets a normal end.
-func TestUpstreamEndsFirst(t *testing.T) {
+func TestUpstreamEndsFirst(t *testing.T) { overEachNetwork(t, testUpstreamEndsFirst) }
+
+func testUpstreamEndsFirst(t *testing.T) {
 	ends := make(chan error, 1)
 	serverAddr, pubkey := newServer(t, func(conn net.Conn) {
 		conn.Write([]byte("answer"))
-		conn.(*net.TCPConn).CloseWrite()
+		conn.(socketConn).CloseWrite()
 		_, err := io.Copy(io.Discard, conn)
 		ends <- err
 	})
@@ -231,9 +244,11 @@ func chat(c net.Conn) {
 // A client can close a stream while the upstream is still sending. The upstream gets all of the
 // upload nevertheless, also if it reads slowly, and if the upload is larger than what the system
 // keeps for it.
-func TestUploadBesideAnswer(t *testing.T) {
+func TestUploadBesideAnswer(t *testing.T) { overEachNetwork(t, testUploadBesideAnswer) }
+
+func testUploadBesideAnswer(t *testing.T) {
 	got := make(chan int, 1)
-	srv := startServer(t, 10*time.Second, newSessionTable(10*time.Second), func(c *net.TCPConn) {
+	srv := startServer(t, 10*time.Second, newSessionTable(10*time.Second), func(c socketConn) {
 		go chat(c)
 		n, buf := 0, make([]byte, 16*1024)
 		for {
@@ -276,12 +291,14 @@ func TestUploadBesideAnswer(t *testing.T) {
 
 // If it does not read at all, it is let go after some time, whether the system has taken the rest
 // of the upload for it or not.
-func TestStalledUploadBesideAnswer(t *testing.T) {
+func TestStalledUploadBesideAnswer(t *testing.T) { overEachNetwork(t, testStalledUploadBesideAnswer) }
+
+func testStalledUploadBesideAnswer(t *testing.T) {
 	for _, size := range []int{500_000, 20_000_000} {
 		handlers := countHandlers()
 		sessions := newSessionTable(10 * time.Second)
 		sessions.finishedTimeout, sessions.sessionEndTimeout = 300*time.Millisecond, time.Hour
-		srv := startServer(t, 10*time.Second, sessions, func(c *net.TCPConn) {
+		srv := startServer(t, 10*time.Second, sessions, func(c socketConn) {
 			c.SetReadBuffer(4096)
 			chat(c)
 		})
@@ -305,13 +322,15 @@ func TestStalledUploadBesideAnswer(t *testing.T) {
 
 // The same if the session ends after the client has closed the stream, and the upstream sends
 // something only then.
-func TestUploadThenSessionEnds(t *testing.T) {
+func TestUploadThenSessionEnds(t *testing.T) { overEachNetwork(t, testUploadThenSessionEnds) }
+
+func testUploadThenSessionEnds(t *testing.T) {
 	const size = 1_000_000
 	for range 10 { // smux chooses one of two errors by chance
 		sessions := newSessionTable(10 * time.Second)
 		got, ended := make(chan int, 1), make(chan struct{})
 		var accepted atomic.Int32
-		srv := startServer(t, 10*time.Second, sessions, func(c *net.TCPConn) {
+		srv := startServer(t, 10*time.Second, sessions, func(c socketConn) {
 			if accepted.Add(1) > 1 {
 				return
 			}

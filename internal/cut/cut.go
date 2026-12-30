@@ -2,7 +2,9 @@
 //
 // When a connection ends, a program sees the same whether the other side has finished or the
 // tunnel in between is gone. Only a reset says that something is missing. TCP has it, Unix
-// sockets do not: there, a program sees an error only if it was sending something.
+// sockets do not: there, a program sees an error only if it was sending something. The program
+// behind the server can find out at the end: as long as the connection is closed in one direction
+// only, nothing is missing. The client always closes both.
 package cut
 
 import (
@@ -10,19 +12,26 @@ import (
 	"io"
 	"net"
 	"sync/atomic"
+	"syscall"
 	"time"
 )
+
+// endTime is how long a program has to see the end of a Unix socket, once it has read everything. The
+// tests shorten it.
+var endTime = 10 * time.Second
 
 // Guard makes every end of a connection a reset until Finished is called, also when the
 // process ends for whatever reason.
 type Guard struct {
 	conn     net.Conn
-	tcp      *net.TCPConn // conn or what is below it, for example below TLS; nil if it is not TCP
+	tcp      *net.TCPConn  // conn or what is below it, for example below TLS; nil if it is not TCP
+	unix     *net.UnixConn // conn, or nil if it is no Unix socket
 	finished atomic.Bool
 }
 
 func NewGuard(conn net.Conn) *Guard {
 	g := &Guard{conn: conn}
+	g.unix, _ = conn.(*net.UnixConn)
 	for below := conn; g.tcp == nil; {
 		switch c := below.(type) {
 		case *net.TCPConn:
@@ -56,14 +65,37 @@ func (g *Guard) Close() error {
 
 // WaitDelivered waits until the program has got what was written to the connection, because
 // a reset discards the rest. It may take as long as the program wants, but ends with ctx.
+//
+// A Unix socket keeps everything. But a program should see the end of a finished connection
+// before we close it, because after that, it looks like one that is not finished, or like a reset
+// if the program has sent something that nobody has read.
 func (g *Guard) WaitDelivered(ctx context.Context) {
+	var conn syscall.Conn = g.tcp
 	if g.tcp == nil {
-		return // a Unix socket keeps everything
-	}
-	for d := time.Millisecond; ; d = min(2*d, time.Second) {
-		n, ok := undelivered(g.tcp)
-		if ok && n == 0 {
+		if g.unix == nil || !g.finished.Load() {
 			return
+		}
+		conn = g.unix
+	}
+	var hasRead time.Time // when the program had read everything from a Unix socket
+	for d := time.Millisecond; ; d = min(2*d, time.Second) {
+		n, ok := undelivered(conn)
+		if ok && n == 0 {
+			if g.tcp != nil {
+				return
+			}
+			if hasEnded(g.unix) {
+				// It sends no more, but it may still read. Without the rest of what it has sent, the
+				// end is not a reset.
+				g.unix.SetReadDeadline(time.Now().Add(time.Second))
+				io.Copy(io.Discard, g.unix)
+				return
+			}
+			if hasRead.IsZero() {
+				hasRead = time.Now()
+			} else if time.Since(hasRead) >= endTime {
+				return
+			}
 		}
 		if !ok { // nobody knows, so give the program some time
 			d = time.Second

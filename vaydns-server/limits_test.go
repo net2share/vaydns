@@ -79,7 +79,7 @@ func limitServer(t *testing.T, streams int) *testServer {
 	t.Helper()
 	table := newSessionTable(time.Minute)
 	table.maxStreams = streams
-	return startServer(t, time.Minute, table, func(c *net.TCPConn) {
+	return startServer(t, time.Minute, table, func(c socketConn) {
 		io.Copy(c, c)
 		c.Close()
 	})
@@ -135,13 +135,13 @@ func TestStreamLimitAfterBrokenStreams(t *testing.T) {
 	const limit = 3
 	table := newSessionTable(time.Minute)
 	table.maxStreams = limit
-	srv := startServer(t, time.Minute, table, func(c *net.TCPConn) {
+	srv := startServer(t, time.Minute, table, func(c socketConn) {
 		b := make([]byte, 4)
 		if _, err := io.ReadFull(c, b); err == nil && string(b) != "requ" {
 			c.Write(b)
 			io.Copy(c, c)
 		} else {
-			c.SetLinger(0) // a reset
+			c.(*net.TCPConn).SetLinger(0) // a reset
 		}
 		c.Close()
 	})
@@ -202,7 +202,7 @@ func TestStreamLimitOnStalledPath(t *testing.T) {
 	table := newSessionTable(time.Minute)
 	table.maxStreams = downloads
 	blocked := make(chan struct{}, downloads)
-	srv := startServer(t, time.Minute, table, func(c *net.TCPConn) {
+	srv := startServer(t, time.Minute, table, func(c socketConn) {
 		data := make([]byte, 32<<10)
 		for said := false; ; {
 			c.SetWriteDeadline(time.Now().Add(time.Second))

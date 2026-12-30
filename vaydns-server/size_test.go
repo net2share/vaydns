@@ -544,7 +544,7 @@ func TestSessionMTU(t *testing.T) {
 			sessions := newSessionTable(time.Minute)
 			sessions.anyName = test.anyName
 			sessions.mtu = func(turbotunnel.ClientID) int { return int(mtu.Load()) }
-			srv := startServer(t, time.Minute, sessions, func(conn *net.TCPConn) {
+			srv := startServer(t, time.Minute, sessions, func(conn socketConn) {
 				request := make([]byte, 200)
 				if _, err := io.ReadFull(conn, request[:1]); err == nil {
 					io.ReadFull(conn, request[1:request[0]])
