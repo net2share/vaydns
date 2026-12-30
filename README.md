@@ -283,7 +283,7 @@ If your program speaks our message format itself: the description of the new one
 | `-clientid-size N`   | [Deprecated](#moving-to-v05), but works as before in v0.4. Accept only clients with this ClientID size in bytes. Normally, leave it out. With many users, set `4`, see [Client IDs](#client-ids). No effect with `-dnstt-compat`. | `4` and `2` |
 | `-record-type TYPE`  | DNS record type for downstream data: `txt`, `null`, `cname`, `a`, `aaaa`, `mx`, `ns`, `srv`, `caa`, `private`, `https`, `ptr`. Must match the client, see [Record types](#record-types). With `-dnstt-compat`, it is always `txt`. | `txt`      |
 | `-queue-size N`      | Packet queue size for transport and DNS layers, at least 32       | `512`      |
-| `-kcp-window-size N` | KCP send/receive window size in packets (0 = queue-size/2). Must be <= queue-size. | `0`        |
+| `-kcp-window-size N` | KCP send/receive window size in packets (0 = queue-size/2). Must be <= queue-size. A smaller one helps small requests beside downloads, see [Queue and KCP tuning](#queue-and-kcp-tuning). | `0`        |
 | `-queue-overflow MODE` | Queue overflow behavior: `drop` (silent discard) or `block` (backpressure) | `drop`     |
 | `-log-level LEVEL`   | Log level: debug, info, warning, error                            | `info`     |
 | `-v`                 | Print the version and exit                                        | —          |
@@ -423,6 +423,16 @@ These flags apply to all transports (UDP, TCP, DoH, DoT) on the client side. The
 | `-queue-overflow MODE` | Queue overflow behavior: `drop` (silent discard, KCP retransmits) or `block` (backpressure). | `drop`  |
 
 > **Note:** Keep the default, `drop`: KCP sends lost packets again. With the default sizes, a queue hardly ever overflows. The client and the server can use different modes.
+
+**Websites load slowly beside a download?** Then try `-kcp-window-size 64` **on the server**. Up to 256 packets of the download wait there in front of everything else, by default, and over a slow resolver that is some seconds for each step of a new connection. No client has to change anything. In our tests with one download running, one for each number:
+
+| Resolver | A small website, 256 / 64 | The download, 256 / 64 |
+|---|---|---|
+| 100 ms away | 4.7 / 1.3 s | 161 / 166 KB/s |
+| 240 ms away | 10.6 / 2.6 s | 90 / 69 KB/s |
+| 90 ms away, loses 5 to 8 % of the queries, allows only short names | 13.1 / 4.8 s | 140 / 96 KB/s |
+
+A lossy resolver also makes other transfers slower with `64`: uploads took about 45 % longer there. If most of your users have such a resolver, try `128` or keep the default.
 
 #### QNAME constraints
 
