@@ -430,6 +430,8 @@ func checkRedirect(req *http.Request, via []*http.Request) error {
 // responsibility of DNSPacketConn.
 //
 // https://tools.ietf.org/html/rfc8484
+//
+// Deprecated: Use Resolver.PacketConn, which returns a net.PacketConn. It goes away in v0.5.
 type HTTPPacketConn struct {
 	// urlString is the URL to which HTTP requests will be sent, for example
 	// "https://doh.example/dns-query".
@@ -532,6 +534,8 @@ func bracketIPv6(urlString string) string {
 // that will be used to make requests. urlString should include any necessary
 // path components; e.g., "/dns-query". numSenders is how many requests may be
 // under way at the same time.
+//
+// Deprecated: Use Resolver.PacketConn. It goes away in v0.5.
 func NewHTTPPacketConn(rt http.RoundTripper, urlString string, numSenders int, queueSize int, overflowMode turbotunnel.QueueOverflowMode) (*HTTPPacketConn, error) {
 	return newHTTPPacketConn([]http.RoundTripper{rt}, &dohLimit{urlString: urlString}, 1, numSenders, queueSize, overflowMode), nil
 }

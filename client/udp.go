@@ -34,6 +34,8 @@ import (
 //
 // The socket of a query that timed out stays open for a while, because a late
 // answer carries data as well. The server alone may take a second to answer.
+//
+// Deprecated: Use Resolver.PacketConn, which returns a net.PacketConn. It goes away in v0.5.
 type UDPPacketConn struct {
 	remoteAddr      net.Addr
 	open            func(ctx context.Context) (net.PacketConn, error) // a socket
@@ -75,6 +77,8 @@ var errForged = errors.New("forged answer")
 //
 // With ignoreErrors, it skips only responses with an error. Resolver.PacketConn
 // also skips forged ones without an error, such as empty ones.
+//
+// Deprecated: Use Resolver.PacketConn. It goes away in v0.5.
 func NewUDPPacketConn(remoteAddr net.Addr, dialerControl func(network, address string, c syscall.RawConn) error, numWorkers int, responseTimeout time.Duration, ignoreErrors bool, queueSize int, overflowMode turbotunnel.QueueOverflowMode) (*UDPPacketConn, *ForgedStats, error) {
 	stats := &ForgedStats{}
 	return newUDPPacketConn(context.Background(), remoteAddr, packetListener(dialerControl), false, numWorkers, responseTimeout, ignoreErrors,
