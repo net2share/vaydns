@@ -192,8 +192,8 @@ func (r *busyResolver) ask(t *testing.T, query *dns.Message, question dns.Questi
 		return nil, nil
 	}
 	conn, err := net.Dial("udp", r.server)
-	if err != nil {
-		t.Error(err)
+	if err != nil { // Windows can be out of buffers for a moment; then the query is lost
+		t.Log(err)
 		return nil, nil
 	}
 	defer conn.Close()

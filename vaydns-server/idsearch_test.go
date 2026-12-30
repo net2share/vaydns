@@ -210,22 +210,26 @@ func TestWrongIDSizeWithAllTypes(t *testing.T) {
 	privkey, pubkey := newKey(t)
 	addr := newSizedServer(t, privkey, 0)
 	for _, name := range []string{"txt", "https", "cname", "aaaa", "a"} {
-		var err error
-		for err == nil { // one in 256 IDs of 8 bytes works
+		// About one in 100 of the random IDs of 8 bytes looks like another size to the server: it
+		// can read the packets after it, or it warns about 7 bytes. So there are three attempts.
+		for attempt := 1; ; attempt++ {
 			hook.Reset()
 			idSizeWarning.reset()
 			tunnel := newClient(t, addr, pubkey)
 			tunnel.TunnelServer.RecordType = name
 			tunnel.TunnelServer.ClientIDSize = 8
 			tunnel.HandshakeTimeout = 3 * time.Second // the server believes type a only after a while
-			err = tunnel.Connect(t.Context())
+			err := tunnel.Connect(t.Context())
 			tunnel.Close()
-		}
-		if !strings.Contains(err.Error(), "it uses another client ID size") {
-			t.Errorf("%s: %v", name, err)
-		}
-		if logged(hook, "a client with client IDs of 8 bytes cannot connect: the server accepts 4 or 2 bytes") == 0 {
-			t.Errorf("%s: no warning", name)
+			isRight := err != nil && strings.Contains(err.Error(), "it uses another client ID size")
+			hasWarning := logged(hook, "a client with client IDs of 8 bytes cannot connect: the server accepts 4 or 2 bytes") > 0
+			if isRight && hasWarning {
+				break
+			}
+			if attempt == 3 {
+				t.Errorf("%s: %v, warning: %v", name, err, hasWarning)
+				break
+			}
 		}
 	}
 }
