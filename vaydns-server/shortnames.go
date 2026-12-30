@@ -1,7 +1,6 @@
 package main
 
 import (
-	"bytes"
 	"encoding/binary"
 	"hash/maphash"
 	"net"
@@ -242,8 +241,15 @@ func (m *minimiser) isStrict(now time.Time) {
 func (s *shortNames) keys(domain *tunnelDomain, prefix dns.Name) []uint64 {
 	keys := make([]uint64, len(prefix))
 	k := maphash.Comparable(s.seed, domain)
+	buf := make([]byte, 0, 8+63)
 	for i := len(prefix) - 1; i >= 0; i-- {
-		k = maphash.Bytes(s.seed, append(binary.NativeEndian.AppendUint64(nil, k), bytes.ToLower(prefix[i])...))
+		buf = append(binary.NativeEndian.AppendUint64(buf[:0], k), prefix[i]...)
+		for j, c := range buf[8:] {
+			if 'A' <= c && c <= 'Z' {
+				buf[8+j] = c + 'a' - 'A'
+			}
+		}
+		k = maphash.Bytes(s.seed, buf)
 		keys[i] = k
 	}
 	return keys

@@ -797,7 +797,15 @@ func responseFor(query *dns.Message, domain dns.Name) (*dns.Message, []byte) {
 		return resp, nil
 	}
 
-	encoded := bytes.ToUpper(bytes.Join(prefix, nil))
+	encoded := make([]byte, 0, 255)
+	for _, label := range prefix {
+		encoded = append(encoded, label...)
+	}
+	for i, c := range encoded {
+		if 'a' <= c && c <= 'z' {
+			encoded[i] = c - 'a' + 'A'
+		}
+	}
 	payload := make([]byte, base32Encoding.DecodedLen(len(encoded)))
 	n, err := base32Encoding.Decode(payload, encoded)
 	if err != nil {
@@ -1027,11 +1035,11 @@ func (m *FallbackManager) forwardReplies(proxyConn net.PacketConn, clientAddr ne
 //
 // If wireConfig.ClientIDSize is 0, each client can have a ClientID of 4 or 2 bytes.
 func recvLoop(domains *domains, dnsConn survive.Reader, ttConn *turbotunnel.QueuePacketConn, answers *recentAnswers, paths *clientPaths, names *shortNames, ch chan<- *record, fallbackMgr *FallbackManager, stats *ServerStats, wireConfig turbotunnel.WireConfig) error {
-	var pause time.Duration // after the next temporary error
+	var pause time.Duration       // after the next temporary error
+	buf := make([]byte, maxQuery) // nothing keeps a part of it
 
 	for {
-		var buf [maxQuery]byte
-		n, addr, err := datagram.ReadFrom(dnsConn, buf[:])
+		n, addr, err := datagram.ReadFrom(dnsConn, buf)
 		if err != nil {
 			if err, ok := err.(net.Error); ok && err.Temporary() {
 				log.Warnf("ReadFrom temporary error: %v; retrying in %v", err, pause)
@@ -1334,6 +1342,7 @@ func sendLoopOf(clientID turbotunnel.ClientID) int {
 // fit, then sends it. All queries that ask the same question get the same packets.
 func sendLoop(dnsConn net.PacketConn, paths *clientPaths, ttConn *turbotunnel.QueuePacketConn, sessions *sessionTable, ch <-chan *record) error {
 	var nextRec *record
+	var payload bytes.Buffer
 	for {
 		rec := nextRec
 		nextRec = nil
@@ -1353,7 +1362,7 @@ func sendLoop(dnsConn net.PacketConn, paths *clientPaths, ttConn *turbotunnel.Qu
 		if rec.Answer != nil && !rec.Answer.ready {
 			// If it's a non-error response, we can fill the Answer
 			// section with downstream packets.
-			var payload bytes.Buffer
+			payload.Reset()
 			tooSmall := false // the response, even for one packet
 			room := rec.room()
 			// We loop and bundle as many packets from OutgoingQueue
@@ -1363,7 +1372,7 @@ func sendLoop(dnsConn net.PacketConn, paths *clientPaths, ttConn *turbotunnel.Qu
 			until := time.Now().Add(maxResponseDelay)
 			timer := time.NewTimer(maxResponseDelay)
 			for _, p := range sessions.repeats(rec.ClientID, room) {
-				binary.Write(&payload, binary.BigEndian, uint16(len(p)))
+				payload.Write(binary.BigEndian.AppendUint16(payload.AvailableBuffer(), uint16(len(p))))
 				payload.Write(p)
 				timer.Reset(0) // the response need not wait
 			}
@@ -1380,10 +1389,9 @@ func sendLoop(dnsConn net.PacketConn, paths *clientPaths, ttConn *turbotunnel.Qu
 				until = time.Now().Add(wait)
 				timer.Reset(wait)
 			}
+			unstash, outgoing := ttConn.Unstash(rec.ClientID), ttConn.OutgoingQueue(rec.ClientID)
 			for {
 				var p []byte
-				unstash := ttConn.Unstash(rec.ClientID)
-				outgoing := ttConn.OutgoingQueue(rec.ClientID)
 				// Prioritize taking a packet first from the
 				// stash, then from the outgoing queue, then
 				// finally check for the expiration of the timer
@@ -1459,7 +1467,7 @@ func sendLoop(dnsConn net.PacketConn, paths *clientPaths, ttConn *turbotunnel.Qu
 					panic(len(p))
 				}
 				length := payload.Len()
-				binary.Write(&payload, binary.BigEndian, uint16(len(p)))
+				payload.Write(binary.BigEndian.AppendUint16(payload.AvailableBuffer(), uint16(len(p))))
 				payload.Write(p)
 				if length > 0 && payload.Len() > room || !fits(payload.Bytes(), room, recs) {
 					// Stash this packet to send in the next
