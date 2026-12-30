@@ -44,7 +44,7 @@ const (
 type CLASSID int
 
 const (
-	CLSCTRL CLASSID = iota // prioritized control signal
+	CLSCTRL CLASSID = iota // prioritized control signal (VayDNS: and the first data of a stream)
 	CLSDATA
 )
 
@@ -72,8 +72,10 @@ var (
 type writeRequest struct {
 	class  CLASSID
 	frame  Frame
-	seq    uint32
 	result chan writeResult
+
+	size, since int64 // VayDNS: see shaperQueue
+	first       bool
 
 	mu      sync.Mutex
 	claimed bool // by take or by cancel
@@ -156,7 +158,6 @@ type Session struct {
 	sessionIsActive int32        // flag session is active
 	acceptDeadline  atomic.Value // deadline for Accept()
 
-	requestID        uint32             // Monotonic increasing write request ID
 	shaper           chan *writeRequest // a shaper for writing
 	sq               *shaperQueue
 	chShaperPending  chan struct{}
@@ -619,6 +620,11 @@ EVENT_LOOP:
 					goto EVENT_LOOP
 				}
 
+				// VayDNS: also before the queue is empty, which may take as many frames as it holds.
+				if n := s.sq.Len(); n > maxShaperSize/2 && n < maxShaperSize {
+					s.notifyShaperConsumed()
+				}
+
 				length := request.take(buf)
 				if length == 0 {
 					continue
@@ -662,7 +668,7 @@ func (s *Session) writeFrameInternal(f Frame, deadline <-chan time.Time, class C
 	req := &writeRequest{
 		class:  class,
 		frame:  f,
-		seq:    atomic.AddUint32(&s.requestID, 1),
+		size:   int64(len(f.data) + frameCost),
 		result: make(chan writeResult, 1),
 	}
 	if f.cmd == cmdUPD {

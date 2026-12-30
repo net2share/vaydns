@@ -434,7 +434,7 @@ func (s *stream) writeV1(b []byte) (n int, err error) {
 		}
 
 		frame.data = b[:size]
-		n, err := s.sess.writeFrameInternal(frame, deadline, CLSDATA)
+		n, err := s.sess.writeFrameInternal(frame, deadline, s.class(size))
 		atomic.AddUint32(&s.numWritten, uint32(size))
 		sent += n
 		if err != nil {
@@ -510,7 +510,7 @@ func (s *stream) writeV2(b []byte) (n int, err error) {
 				frame.data = bts[:size]
 
 				// transmit of frame
-				nw, err := s.sess.writeFrameInternal(frame, s.writeDeadline.done(), CLSDATA)
+				nw, err := s.sess.writeFrameInternal(frame, s.writeDeadline.done(), s.class(size))
 				atomic.AddUint32(&s.numWritten, uint32(nw)) // VayDNS: only what is sent
 				sent += nw
 				if err != nil {
@@ -550,6 +550,14 @@ func (s *stream) writeV2(b []byte) (n int, err error) {
 			continue
 		}
 	}
+}
+
+// class returns the class of the next size bytes. (VayDNS)
+func (s *stream) class(size int) CLASSID {
+	if int64(atomic.LoadUint32(&s.numWritten))+int64(size) <= firstBytes {
+		return CLSCTRL
+	}
+	return CLSDATA
 }
 
 // writeEnded returns why a Write must not begin to send, or nil. (VayDNS)
