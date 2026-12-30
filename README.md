@@ -685,7 +685,7 @@ Connecting with `a` or `ns` takes one to two seconds, and longer when queries ge
 
 > **Compatibility:** The types `a` and `aaaa` need v0.3.0 or later on both sides, because resolvers change the order of the records and older versions could not restore it. The types `private`, `https` and `ptr`, and the numbers, need v0.4.0 or later on both sides. Servers before v0.4.0 answer only one type, that of their own `-record-type`, by default `txt`. dnstt and VayDNS before v0.2.4 know only `txt`.
 
-> **Deprecated:** `-record-type` on the server still limits it to one type. Leave it out: clients with that type go on working, and others can use another one. Set it only if a type does not work without it. With `a`, `aaaa` and `ns`, that can happen when many queries with other types arrive for the names of a client, for example because its resolver sends them by itself. We know of no resolver that sends so many. All other types keep working.
+> **Deprecated:** `-record-type` on the server still limits it to one type. Leave it out: clients with that type go on working, and others can use another one. Set it only if a type does not work without it. With `a`, `aaaa` and `ns`, that can happen when many queries with other types arrive for the names of a client, for example because its resolver sends them by itself. We know of no resolver that sends so many. All other types keep working. If all your clients use the same record type, you can keep this setting until v0.5.
 
 ### Client IDs
 

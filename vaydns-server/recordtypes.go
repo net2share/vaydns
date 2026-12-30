@@ -1,10 +1,13 @@
 package main
 
 import (
+	"encoding/binary"
 	"hash/maphash"
 	"slices"
 	"strconv"
 	"time"
+
+	"github.com/xtaci/kcp-go/v5"
 
 	"github.com/net2share/vaydns/dns"
 	"github.com/net2share/vaydns/internal/recordtype"
@@ -152,6 +155,13 @@ type usedTypes struct {
 		seen      [4]uint32 // hashes of the last ones
 		sure      time.Time // when there were sureQuestions of them, or the last one of a higher class after that
 		counted   time.Time // the last query that counted
+
+		// The number of a segment of KCP that was sent in an answer of this class, and not again
+		// since. When the client acknowledges it, answers of this class have reached it: the class
+		// is confirmed. The answers of a resolver to its own queries never get to the client.
+		conv, segment uint32
+		waits         bool
+		confirmed     time.Time // the last time, or zero
 	}
 	last time.Time // the last query
 
@@ -163,11 +173,43 @@ type usedTypes struct {
 
 var questionSeed = maphash.MakeSeed()
 
+// sent records that a segment of KCP goes out in an answer of a class. isNew is whether it goes out
+// for the first time.
+func (t *usedTypes) sent(class typeClass, conv, segment uint32, isNew bool) {
+	if !isNew { // it may arrive now in an answer of another class
+		for i := range t.classes {
+			if c := &t.classes[i]; c.conv == conv && c.segment == segment {
+				c.waits = false
+			}
+		}
+	} else if c := &t.classes[class]; !c.waits || c.conv != conv {
+		c.conv, c.segment, c.waits = conv, segment, true
+	}
+}
+
+// acknowledged records that the client has all segments before una. A class that has not been
+// confirmed for sizeTime is no longer, if another one is now: the client has changed its type.
+func (t *usedTypes) acknowledged(conv, una uint32, now time.Time) {
+	for i := range t.classes {
+		c := &t.classes[i]
+		if !c.waits || c.conv != conv || int32(una-c.segment) <= 0 {
+			continue
+		}
+		c.waits, c.confirmed = false, now
+		for j := range t.classes {
+			if other := &t.classes[j]; now.Sub(other.confirmed) >= sizeTime {
+				other.confirmed = time.Time{}
+			}
+		}
+	}
+}
+
 // add records a query, and returns whether it counts as one of the client.
 //
 // The first class counts at once, except A and NS. Another one needs sureQuestions, and its share of all. A
 // class lower in the order of trust does not count beside a higher one, which is the real one then. So a
-// mistake at the beginning corrects itself with the first questions that have the real type.
+// mistake at the beginning corrects itself with the first questions that have the real type. A confirmed
+// class always counts: answers of this type have reached the client, whatever other queries come.
 func (t *usedTypes) add(class typeClass, question []byte, now time.Time) bool {
 	if now.Sub(t.last) > forgetTypesTime {
 		*t = usedTypes{}
@@ -204,6 +246,10 @@ func (t *usedTypes) add(class typeClass, question []byte, now time.Time) bool {
 		if typeClass(i) != class && other.questions > 0 && !other.counted.IsZero() {
 			isFirst = false
 		}
+	}
+	if !c.confirmed.IsZero() {
+		c.counted = now
+		return true
 	}
 	if !isFirst && (c.questions*minShare < all || !hasCounted && c.questions < sureQuestions) {
 		return false
@@ -252,6 +298,15 @@ func (p *clientPaths) whoAsks(question []byte, idSize int, rrType uint16, now ti
 	}
 	class, who := classOf(rrType), fromOther
 	p.get(id, func(path *clientPath) {
+		if hasPacketAt(question, idSize) {
+			packet := question[idSize:]
+			if packet[0] == 0 { // an empty one, see fillers in the client
+				packet = packet[1:]
+			}
+			if packet = packet[1:]; len(packet) >= kcp.IKCP_OVERHEAD {
+				path.types.acknowledged(binary.LittleEndian.Uint32(packet), binary.LittleEndian.Uint32(packet[16:]), now)
+			}
+		}
 		if path.types.add(class, question, now) || class == classLarge {
 			who = fromClient
 		}
@@ -259,12 +314,32 @@ func (p *clientPaths) whoAsks(question []byte, idSize int, rrType uint16, now ti
 	return who
 }
 
+// sentAs records in which type of answer the segments of a payload go out. It must be called
+// before sent, which records that they have been sent.
+func (p *clientPaths) sentAs(id turbotunnel.ClientID, rrType uint16, payload []byte) {
+	for len(payload) >= 2 {
+		n := 2 + int(binary.BigEndian.Uint16(payload))
+		packet := payload[2:n]
+		payload = payload[n:]
+		for len(packet) >= kcp.IKCP_OVERHEAD {
+			conv, cmd, sn := binary.LittleEndian.Uint32(packet), packet[4], binary.LittleEndian.Uint32(packet[12:])
+			if cmd == kcp.IKCP_CMD_PUSH {
+				p.get(id, func(path *clientPath) {
+					path.types.sent(classOf(rrType), conv, sn, path.conv != conv || int32(sn-path.next) >= 0)
+				})
+			}
+			packet = packet[min(kcp.IKCP_OVERHEAD+int(binary.LittleEndian.Uint32(packet[20:])), len(packet)):]
+		}
+	}
+}
+
 // typesOf returns the sizeGroups that the packets of a client must fit, and a number that is different for
 // other ones.
 func (p *clientPaths) typesOf(id turbotunnel.ClientID, now time.Time) (groups []uint16, number int) {
 	p.get(id, func(path *clientPath) {
 		for i, c := range path.types.classes {
-			if !c.counted.IsZero() && now.Sub(c.counted) < sizeTime {
+			// For a confirmed class also after a silence, in which the client may only be cut off.
+			if !c.confirmed.IsZero() || !c.counted.IsZero() && now.Sub(c.counted) < sizeTime {
 				groups, number = append(groups, typeClass(i).sizeGroup()), number|1<<i
 			}
 		}
