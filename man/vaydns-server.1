@@ -412,6 +412,10 @@ Must not be larger than
 .Fl queue-size .
 0 means half of
 .Fl queue-size .
+With
+.Cm 64 ,
+small requests wait less behind downloads over slow resolvers, but transfers get
+slower over those that lose packets.
 Default:
 .Cm 0 .
 .
