@@ -1,5 +1,43 @@
 # Changelog
 
+## [0.4.0](https://github.com/net2share/vaydns/compare/v0.3.0...v0.4.0) (2026-12-30)
+
+
+### Features
+
+* **client:** limit the memory of paused downloads ([#242](https://github.com/net2share/vaydns/issues/242)) ([8716ef7](https://github.com/net2share/vaydns/commit/8716ef75d496c9f7a40759a82dbd59216f273a95))
+* **client:** send up to five queries from each UDP port ([#229](https://github.com/net2share/vaydns/issues/229)) ([a22f37a](https://github.com/net2share/vaydns/commit/a22f37a0c17ad97b8f0034c422b725e7e4efdf66))
+* container image for ARM ([#232](https://github.com/net2share/vaydns/issues/232)) ([9f9f6b2](https://github.com/net2share/vaydns/commit/9f9f6b2e7b4715122216b920f949221ab765b756))
+* mark -clientid-size as deprecated ([#225](https://github.com/net2share/vaydns/issues/225)) ([d3a91ec](https://github.com/net2share/vaydns/commit/d3a91ecf98830385d04c5d01158ed1c9f837b88a))
+* mark what goes away in v0.5 as deprecated ([#223](https://github.com/net2share/vaydns/issues/223)) ([b28a070](https://github.com/net2share/vaydns/commit/b28a0702e7024fd577dbe08d6d53881783597899))
+* **server:** a Unix socket as the upstream ([#240](https://github.com/net2share/vaydns/issues/240)) ([0d31a2b](https://github.com/net2share/vaydns/commit/0d31a2b902278546a59490e479026f5c2f92fb97))
+* **server:** several domains, and changes without a restart ([#236](https://github.com/net2share/vaydns/issues/236)) ([ab74473](https://github.com/net2share/vaydns/commit/ab74473ca17873b1903993b6497c4d217cc3dfa3))
+* signed build records for the release files ([#235](https://github.com/net2share/vaydns/issues/235)) ([805d870](https://github.com/net2share/vaydns/commit/805d8702e9558a01be218afc5245bea638ca80d1))
+* the server answers every record type ([#244](https://github.com/net2share/vaydns/issues/244)) ([517ff4d](https://github.com/net2share/vaydns/commit/517ff4d4eb10a4c41be081c52876dd6f68d048bd))
+* three more record types, private, https and ptr ([#238](https://github.com/net2share/vaydns/issues/238)) ([b4e81a0](https://github.com/net2share/vaydns/commit/b4e81a0966bc97f10c69b6af25e9ae6f1a9deed3))
+* warn when -clientid-size is used ([#226](https://github.com/net2share/vaydns/issues/226)) ([4a7a8df](https://github.com/net2share/vaydns/commit/4a7a8df1cb5dd385abe92c540edb77caed0dff31))
+
+
+### Bug Fixes
+
+* **client:** keep the rate limit of -rps, also after an outage ([#249](https://github.com/net2share/vaydns/issues/249)) ([bf40cc8](https://github.com/net2share/vaydns/commit/bf40cc830c16435b6235248343135ed6d15101ea))
+* **client:** limit the size of answers and of log lines ([#221](https://github.com/net2share/vaydns/issues/221)) ([2ffc835](https://github.com/net2share/vaydns/commit/2ffc83557de8a8dabb5088081ae3cd6568152934))
+* **client:** wait longer for a new connection beside uploads ([#241](https://github.com/net2share/vaydns/issues/241)) ([71161c0](https://github.com/net2share/vaydns/commit/71161c0ecdd65b476aa60aba60efe1d2cef6d97c))
+* do not send data that has changed after Write has ended ([#231](https://github.com/net2share/vaydns/issues/231)) ([169d6c6](https://github.com/net2share/vaydns/commit/169d6c6326e08b56bff77d3f7e9bc371e4527e8b))
+* make the client's log quieter, and accept -keepalive 0 on the server ([#239](https://github.com/net2share/vaydns/issues/239)) ([f4d2261](https://github.com/net2share/vaydns/commit/f4d2261b0beb62e6b29ab2531e2b6062a0d5f4b1))
+* **server:** a packet that is lost several times no longer stops a download for seconds ([#248](https://github.com/net2share/vaydns/issues/248)) ([c1b76af](https://github.com/net2share/vaydns/commit/c1b76afc830409e9689d1af4d4b8eeb3a3dddfca))
+* **server:** keep a record type that has delivered data ([#251](https://github.com/net2share/vaydns/issues/251)) ([bd9db2d](https://github.com/net2share/vaydns/commit/bd9db2d5ea0ed50913172ed02c5a87fd2450b889))
+* **server:** limit the streams of a session, and point out a readable key file ([#224](https://github.com/net2share/vaydns/issues/224)) ([b87c57a](https://github.com/net2share/vaydns/commit/b87c57ae1f13595162873074db8007cdc1ca5d61))
+* **server:** no long line of queries when the server is overloaded ([#256](https://github.com/net2share/vaydns/issues/256)) ([745cd51](https://github.com/net2share/vaydns/commit/745cd51a29aeff958cdf06a1e0d5a6c0a8004f41))
+
+
+### Performance Improvements
+
+* **client:** faster downloads, and small requests no longer wait behind them ([#250](https://github.com/net2share/vaydns/issues/250)) ([243283b](https://github.com/net2share/vaydns/commit/243283b9fba48f91298de5ae150fcf963ee8a8d0))
+* **client:** new connections no longer wait behind uploads ([#245](https://github.com/net2share/vaydns/issues/245)) ([d3862cb](https://github.com/net2share/vaydns/commit/d3862cbffc8b7e5220dd9245780ba8848507f343))
+* **server:** less work for each query on a busy server ([#257](https://github.com/net2share/vaydns/issues/257)) ([cce8cc9](https://github.com/net2share/vaydns/commit/cce8cc9da237b31261c199a5dfb2dc5b053fc2f5))
+* **server:** lose fewer queries when many arrive at once ([#237](https://github.com/net2share/vaydns/issues/237)) ([ca6e79e](https://github.com/net2share/vaydns/commit/ca6e79ef108e0bf95c321142503127488c64474e))
+
 ## [0.3.0](https://github.com/net2share/vaydns/compare/v0.2.9...v0.3.0) (2026-12-29)
 
 
