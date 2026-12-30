@@ -5,6 +5,7 @@ import (
 	"cmp"
 	"errors"
 	"fmt"
+	"math"
 	"slices"
 	"strings"
 	"time"
@@ -99,6 +100,8 @@ func (t *Tunnel) copySettings() *Tunnel {
 		PacketQueueSize:      t.PacketQueueSize,
 		KCPWindowSize:        t.KCPWindowSize,
 		QueueOverflowMode:    t.QueueOverflowMode,
+		MaxSessionBuffer:     t.MaxSessionBuffer,
+		MaxStreamBuffer:      t.MaxStreamBuffer,
 		original:             t,
 	}
 	c.TunnelServer.MTU = t.mtuLimit()
@@ -165,7 +168,22 @@ func (t *Tunnel) checkSmux() error {
 	if keepAlive, idleTimeout := t.effectiveKeepAlive(), t.effectiveIdleTimeout(); keepAlive > idleTimeout {
 		return fmt.Errorf("KeepAlive (%v) must not be longer than IdleTimeout (%v)", keepAlive, idleTimeout)
 	}
-	return notNegative("KeepAlive", t.KeepAlive)
+	return cmp.Or(notNegative("KeepAlive", t.KeepAlive), t.checkBuffers())
+}
+
+// checkBuffers returns an error for a MaxStreamBuffer that would not hold, and for a
+// MaxSessionBuffer that a single paused download can fill.
+func (t *Tunnel) checkBuffers() error {
+	session, stream := t.effectiveBuffers()
+	switch {
+	case stream < minStreamBuffer:
+		return fmt.Errorf("MaxStreamBuffer (%d bytes) must be at least %d, or 0 for the default", stream, minStreamBuffer)
+	case session/2 < stream:
+		return fmt.Errorf("MaxSessionBuffer (%d bytes) must be at least twice MaxStreamBuffer (%d), or one paused download stops all others", session, stream)
+	case session > math.MaxInt32:
+		return fmt.Errorf("MaxSessionBuffer (%d bytes) must be at most %d", session, math.MaxInt32)
+	}
+	return nil
 }
 
 func notNegative(name string, value time.Duration) error {
@@ -261,6 +279,10 @@ func (t *Tunnel) logSettings(logf func(format string, args ...any)) {
 		t.effectiveIdleTimeout(), t.effectiveKeepAlive(), t.OpenStreamTimeout, max(t.MaxStreams, 0), t.ReconnectMinDelay, t.effectiveReconnectMaxDelay(), t.SessionCheckInterval, t.HandshakeTimeout)
 	line += fmt.Sprintf(" PacketQueueSize=%d KCPWindowSize=%d QueueOverflowMode=%s",
 		t.effectivePacketQueueSize(), t.effectiveKCPWindowSize(), t.effectiveQueueOverflowMode())
+	if t.MaxSessionBuffer != 0 || t.MaxStreamBuffer != 0 { // the program has no flags for them
+		session, stream := t.effectiveBuffers()
+		line += fmt.Sprintf(" MaxSessionBuffer=%d MaxStreamBuffer=%d", session, stream)
+	}
 	if r.ResolverType == ResolverTypeUDP {
 		line += fmt.Sprintf(" UDPWorkers=%d UDPTimeout=%v UDPSharedSocket=%t UDPQueriesPerSocket=%d UDPAcceptErrors=%t",
 			r.UDPWorkers, r.UDPTimeout, r.UDPSharedSocket, r.UDPQueriesPerSocket, r.UDPAcceptErrors)
