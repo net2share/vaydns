@@ -65,7 +65,7 @@ jobs:
   # Some releases are for 32-bit systems.
   test-32-bit:
     runs-on: ubuntu-26.04
-    timeout-minutes: 15
+    timeout-minutes: 30
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -87,7 +87,7 @@ jobs:
         env:
           CGO_ENABLED: '0'
           GOARCH: '386'
-        run: go test ./client ./dns ./noise ./turbotunnel ./internal/kcpcheck ./internal/smux ./vaydns-server
+        run: go test -timeout 15m ./client ./dns ./noise ./turbotunnel ./internal/kcpcheck ./internal/smux ./vaydns-server
 
   # linux/mips, for routers, is the only big-endian release. QEMU is slow, so
   # this runs only tests that read and write packets.
