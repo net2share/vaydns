@@ -216,6 +216,16 @@ docker run --rm --user 0 -v vaydns-keys:/keys ghcr.io/net2share/vaydns chown -R 
 
 `--user 0` runs the container as root as before, if you need that. An image built `FROM` this one needs `USER 0` before `apk add`, and `USER 65532:65532` again after it.
 
+## Updating to v0.4.0
+
+Replace the program files and start them again. No setting has to change, and v0.4.0 works with v0.3.0 and older versions in both directions. If you come from a version before v0.3.0, read [the next section](#updating-to-v030) as well.
+
+- **Servers first,** if you want to use the new record types `private`, `https`, `ptr` or the numbers for private use: they need v0.4.0 on both sides.
+- **`-record-type` on the server** is not needed any more: the server answers each client with the type that it uses, see [Record types](#record-types).
+- With the types `a` and `ns`, connecting takes one to two seconds, longer than before.
+- A session can have at most 2048 connections at a time. The log says so if somebody reaches that.
+- **Google (`8.8.8.8`) and a high `-udp-workers`:** take it out again, see *Limits of public resolvers* in [UDP transport tuning](#udp-transport-tuning).
+
 ## Updating to v0.3.0
 
 Replace the program files and start them again. Your keys, your domain and your flags stay as they are.
@@ -256,6 +266,7 @@ These still work, but are deprecated and go away in v0.5:
 | --- | --- |
 | `-dnstt-compat` | If both sides are VayDNS, leave it out on both sides at the same time. With `-max-qname-len 253` on the client, queries stay as large as before. For dnstt clients, use the original `dnstt-server`, with the same key file. For a dnstt server, use the original `dnstt-client`. |
 | `-clientid-size` | In v0.4, it works as before, so keep it where you [need it](#client-ids). v0.5 works without it, and ignores the flag. |
+| `-record-type` on the server | Leave it out, each client then uses the type that works for it. On the client, the flag stays. |
 | old functions of the client library | [New ones](docs/client-library.md#from-the-old-functions-to-the-new-ones) |
 
 If your program speaks our message format itself: the description of the new one, with examples in bytes, comes with or before v0.5.
