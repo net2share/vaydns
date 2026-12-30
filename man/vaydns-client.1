@@ -250,7 +250,13 @@ Default:
 Rate limit outgoing DNS queries to
 .Ar N
 per second.
-Uses a token bucket with 1-second burst allowance.
+The queries go out evenly,
+with no more than about
+.Ar N
+in any second,
+also after a pause, an outage or a new session.
+After an outage, it can be more for a moment over DoH, DoT and TCP.
+A fraction is left out, and the most is 100000.
 Useful for resolvers that block clients above a limit.
 In our tests, Google stopped answering for a domain for about 15 minutes
 after about a minute with around 1,000 queries per second,

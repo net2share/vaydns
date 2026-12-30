@@ -53,18 +53,20 @@ var base32Encoding = base32.StdEncoding.WithPadding(base32.NoPadding)
 // forgedInfoMilestone takes over.
 var forgedInfoMilestones = [...]uint64{10, 100, 500, 1000, 2500, 5000}
 
-// RateLimiter implements a token bucket rate limiter for DNS queries.
+// RateLimiter lets the DNS queries pass evenly, and never more in a second than the limit.
 //
 // Deprecated: Use TunnelServer.RPS. It goes away in v0.5, with NewDNSPacketConn.
 type RateLimiter struct {
-	mu       sync.Mutex
-	tokens   float64
-	capacity float64
-	rate     float64 // tokens per second
-	lastTime time.Time
+	mu     sync.Mutex
+	sent   []time.Time   // when the latest queries have passed, as many as may pass in window
+	next   int           // the oldest of them
+	window time.Duration // a second, or longer with less than one query per second
+	gap    time.Duration // between two queries at the full rate
+	credit time.Duration // how far behind due a query may be, for a few at once after a pause
+	due    time.Time     // when the next query may pass by gap alone
 }
 
-// NewRateLimiter creates a new token bucket rate limiter with the given
+// NewRateLimiter creates a new rate limiter with the given
 // queries-per-second rate. Returns nil for non-positive or invalid values,
 // which means unlimited.
 //
@@ -73,48 +75,81 @@ func NewRateLimiter(rps float64) *RateLimiter {
 	if rps <= 0 || math.IsNaN(rps) || math.IsInf(rps, 0) {
 		return nil
 	}
-	// With less than one token, Wait would never return.
-	capacity := max(rps, 1)
-	return &RateLimiter{
-		tokens:   capacity,
-		capacity: capacity,
-		rate:     rps,
-		lastTime: time.Now(),
+	rl := &RateLimiter{
+		sent:   make([]time.Time, int(min(max(rps, 1), maxRPS))),
+		window: max(time.Second, time.Duration(float64(time.Second)/rps)),
 	}
+	rl.gap = rl.window / time.Duration(len(rl.sent))
+	rl.credit = time.Duration(max(len(rl.sent)/burstPart, min(len(rl.sent), 2))-1) * rl.gap
+	return rl
 }
 
-// Wait blocks until a token is available. It is safe to call on a nil receiver
+// After a pause, a tenth of the queries of a second can pass at once, and at least two.
+const burstPart = 10
+
+// queryRate has the RateLimiter of all sessions of a Tunnel, one after another.
+type queryRate struct {
+	mu      sync.Mutex
+	rps     float64
+	current *RateLimiter
+}
+
+func (q *queryRate) limiter(rps float64) *RateLimiter {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if rps != q.rps {
+		q.rps, q.current = rps, NewRateLimiter(rps)
+	}
+	return q.current
+}
+
+// maxRPS limits the memory of a RateLimiter, which is 24 bytes for each query of a second.
+const maxRPS = 100_000
+
+// Wait blocks until another query may pass. It is safe to call on a nil receiver
 // (no-op), which allows clean "unlimited" behavior without nil checks at call sites.
 func (rl *RateLimiter) Wait() {
 	rl.wait(nil)
 }
 
 // wait is like Wait, but also returns when closed is closed.
-func (rl *RateLimiter) wait(closed <-chan struct{}) {
+func (rl *RateLimiter) wait(closed <-chan struct{}) { rl.pass(closed, true) }
+
+// ready waits until a query may pass, and does not count one.
+func (rl *RateLimiter) ready(closed <-chan struct{}) { rl.pass(closed, false) }
+
+// pass waits for two things: the even flow, which has a gap between two queries, and the
+// window, which has gone by since the oldest of those in sent, so that no window has more.
+func (rl *RateLimiter) pass(closed <-chan struct{}, count bool) {
 	if rl == nil {
 		return
 	}
 	for {
 		rl.mu.Lock()
 		now := time.Now()
-		elapsed := now.Sub(rl.lastTime).Seconds()
-		rl.lastTime = now
-		rl.tokens += elapsed * rl.rate
-		if rl.tokens > rl.capacity {
-			rl.tokens = rl.capacity
+		// After a full window, there are no queries at once: else they would come in each
+		// second again, with nothing between them.
+		if free := rl.sent[rl.next].Add(rl.window); free.After(now) && free.After(rl.due) {
+			rl.due = free
 		}
-		if rl.tokens >= 1.0 {
-			rl.tokens -= 1.0
+		left := rl.due.Sub(now)
+		if left <= 0 {
+			if count {
+				if earliest := now.Add(-rl.credit); rl.due.Before(earliest) {
+					rl.due = earliest
+				}
+				rl.due = rl.due.Add(rl.gap)
+				rl.sent[rl.next] = now
+				rl.next = (rl.next + 1) % len(rl.sent)
+			}
 			rl.mu.Unlock()
 			return
 		}
-		needed := 1.0 - rl.tokens
-		waitTime := time.Duration(needed / rl.rate * float64(time.Second))
 		rl.mu.Unlock()
 		select {
 		case <-closed:
 			return
-		case <-time.After(waitTime):
+		case <-time.After(left):
 		}
 	}
 }
@@ -315,6 +350,7 @@ func newDNSPacketConn(transport net.PacketConn, addr net.Addr, domain dns.Name, 
 		replaced:        make(chan struct{}),
 		QueuePacketConn: turbotunnel.NewQueuePacketConn(clientID, 0, queueSize, overflowMode),
 	}
+	c.shareLimiter(transport)
 	go c.receive(c.current)
 	go c.sendLoop()
 	return c
@@ -356,6 +392,7 @@ func (c *DNSPacketConn) failed(tr *dnsTransport, what string, err error) {
 // one set known.
 func (c *DNSPacketConn) replace(transport net.PacketConn, addr net.Addr, known *knownSession) {
 	tr := &dnsTransport{PacketConn: transport, addr: addr, known: known}
+	c.shareLimiter(transport)
 	c.currentLock.Lock()
 	c.current = tr
 	close(c.replaced)
@@ -365,6 +402,13 @@ func (c *DNSPacketConn) replace(transport net.PacketConn, addr net.Addr, known *
 	}
 	c.currentLock.Unlock()
 	go c.receive(tr)
+}
+
+// shareLimiter gives the rate limiter to a transport that can send a query twice.
+func (c *DNSPacketConn) shareLimiter(transport net.PacketConn) {
+	if doh, ok := transport.(*HTTPPacketConn); ok {
+		doh.limiter.Store(c.rateLimiter)
+	}
 }
 
 // sendFirst sends p before the packets in the queue, however full that is, and does not
@@ -835,12 +879,46 @@ func (c *DNSPacketConn) sendAs(id turbotunnel.ClientID, transport net.PacketConn
 }
 
 // waitForRoom waits until the current transport has room for a message, if it can say that.
+//
+// The rate limiter counts the messages that we pass to the transport. So with it, they must
+// not pile up there while they cannot be sent: they would all go out at once later.
 func (c *DNSPacketConn) waitForRoom() {
 	tr, replaced := c.currentTransport()
-	if tr, ok := tr.PacketConn.(interface {
+	switch t := tr.PacketConn.(type) {
+	case interface {
 		waitForRoom(closed, replaced <-chan struct{})
-	}); ok {
-		tr.waitForRoom(c.QueuePacketConn.Closed(), replaced)
+	}:
+		t.waitForRoom(c.QueuePacketConn.Closed(), replaced)
+	case interface {
+		waitUntilTaken(closed, replaced <-chan struct{})
+	}:
+		if c.rateLimiter != nil {
+			t.waitUntilTaken(c.QueuePacketConn.Closed(), replaced)
+		}
+	}
+}
+
+// noteTaken is for a transport, after it has taken a message from its outgoing queue.
+func noteTaken(taken chan<- struct{}) {
+	select {
+	case taken <- struct{}{}:
+	default:
+	}
+}
+
+// waitUntilTaken waits until queue is empty, or one of the other channels is closed. taken
+// gets a value from noteTaken.
+func waitUntilTaken(queue <-chan []byte, taken, closed, replaced, done <-chan struct{}) {
+	for len(queue) > 0 {
+		select {
+		case <-taken:
+		case <-closed:
+			return
+		case <-replaced:
+			return
+		case <-done:
+			return
+		}
 	}
 }
 
@@ -861,6 +939,7 @@ func (c *DNSPacketConn) sendLoop() {
 	var lastWarning time.Time
 	for {
 		c.waitForRoom()
+		c.rateLimiter.ready(closed) // so that we choose what to send as late as possible
 		var p []byte
 		pollTimerExpired := false
 		// The search comes first: with a low rate limit, KCP repeats packets
