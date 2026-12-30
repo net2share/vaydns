@@ -120,8 +120,9 @@ const (
 	ownResponseDelay = 400 * time.Millisecond
 
 	// udpReadBuffer is how much the kernel may hold of the queries that arrive while the server
-	// is busy. The default of Linux is full after about 0.2 MB, and then queries are lost.
-	udpReadBuffer = 4 << 20
+	// is busy. The default of Linux is full after about 0.2 MB, and then queries are lost. With
+	// much more, all queries wait in a long line when they come faster than the server answers.
+	udpReadBuffer = 512 << 10
 
 	// How many copies of sendLoop there are. Clients that share one end the
 	// wait of each other's queries.
