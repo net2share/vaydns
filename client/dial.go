@@ -345,7 +345,7 @@ func canBeAnswer(resp *dns.Message) bool {
 	}
 	question := resp.Question[0]
 	switch question.Type {
-	case dns.RRTypeCNAME, dns.RRTypeNS, dns.RRTypeMX, dns.RRTypeSRV:
+	case dns.RRTypeCNAME, dns.RRTypeNS, dns.RRTypeMX, dns.RRTypeSRV, dns.RRTypePTR:
 		if resp.Flags&0x0200 != 0 {
 			return true
 		}

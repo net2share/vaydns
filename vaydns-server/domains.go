@@ -40,7 +40,7 @@ func (d *tunnelDomain) String() string { return string(bytes.Join(d.name, []byte
 // domainList does not change. It has at least one domain, and none is below another.
 type domainList struct {
 	domains []*tunnelDomain
-	longest *tunnelDomain // the names of cname, ns, mx and srv have the least room below it
+	longest *tunnelDomain // the names of cname, ns, mx, srv and ptr have the least room below it
 }
 
 // newDomainList returns a list of names, which may have repetitions. The domains that are in old,

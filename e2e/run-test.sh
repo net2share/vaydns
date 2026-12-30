@@ -7,7 +7,7 @@ failed=0
 total=0
 
 # Not caa: CoreDNS removes the backslashes from its data.
-for rt in txt null cname a aaaa mx ns srv; do
+for rt in txt null cname a aaaa mx ns srv private https ptr; do
     total=$((total + 1))
     echo ""
     echo "========================================"

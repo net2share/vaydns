@@ -375,7 +375,7 @@ ts.MaxQnameLen = 80     // QNAME length constraint, for resolvers that need shor
 ts.MaxNumLabels = 2     // label count constraint
 ts.RPS = 200            // rate limit queries/second
 ts.MTU = 40             // most data in a query, if less than fits (at least 25)
-ts.RecordType = "cname" // DNS record type for downstream data: txt, null, cname, a, aaaa, mx, ns, srv, caa (default: "txt")
+ts.RecordType = "cname" // DNS record type for downstream data: txt, null, cname, a, aaaa, mx, ns, srv, caa, private, https, ptr (default: "txt")
 
 // Session options
 t.IdleTimeout = 10 * time.Second // the same as on the server
@@ -397,7 +397,7 @@ t.QueueOverflowMode = turbotunnel.QueueOverflowDrop // "drop" or "block"
 
 The defaults are constants, such as `client.DefaultUDPWorkers`, `client.DefaultMaxQnameLen` and `client.DefaultKeepAlive`. Do not copy the numbers: they can change with a new version.
 
-The record types `a` and `aaaa` need v0.3.0 or later on both sides. For the size of the client ID, see [the README](../README.md#client-ids).
+The record types `a` and `aaaa` need v0.3.0 or later on both sides, and `private`, `https` and `ptr` v0.4.0 or later. For the size of the client ID, see [the README](../README.md#client-ids).
 
 `IdleTimeout` and `KeepAlive` have to fit the server, which by default has 10 s and 2 s. A server ends a session when it has heard nothing for its own idle timeout (since v0.3.0, for twice as long). So on a server of v0.2.9 with default settings, a client with a `KeepAlive` of 10 s can lose its session when it is idle, and with more than 10 s it does lose it, and does not notice at first. For longer times, change both sides.
 

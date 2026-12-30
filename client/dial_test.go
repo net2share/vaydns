@@ -975,6 +975,10 @@ func TestConnectForgedAnswers(t *testing.T) {
 		dns.RRTypeNS:    encode(dns.EncodeRDataNS),
 		dns.RRTypeMX:    encode(dns.EncodeRDataMX),
 		dns.RRTypeSRV:   encode(dns.EncodeRDataSRV),
+
+		dns.RRTypePRIVATE: {payload},
+		dns.RRTypeHTTPS:   {dns.EncodeRDataHTTPS(payload)},
+		dns.RRTypePTR:     encode(dns.EncodeRDataCNAME),
 	} {
 		for _, perSocket := range []int{1, 10} {
 			resolver, err := net.ListenPacket("udp", "127.0.0.1:0")
@@ -1049,7 +1053,7 @@ func otherName(t *testing.T, answer []byte) []byte {
 
 // A truncated answer has no record, but there will be no other one.
 func TestCanBeAnswer(t *testing.T) {
-	for _, rrType := range []uint16{dns.RRTypeTXT, dns.RRTypeA, dns.RRTypeCNAME, dns.RRTypeSRV} {
+	for _, rrType := range []uint16{dns.RRTypeTXT, dns.RRTypeA, dns.RRTypeCNAME, dns.RRTypeSRV, dns.RRTypeHTTPS, dns.RRTypePTR} {
 		for flags, expected := range map[uint16]bool{0: false, 0x0200: true} {
 			resp, err := dns.MessageFromWireFormat(testAnswer(testQuery(t, 1, rrType), flags, rrType))
 			if err != nil {
@@ -1148,7 +1152,13 @@ func TestForgedAnswersInOpen(t *testing.T) {
 	record := func(recordType string, domain dns.Name) (data []byte) {
 		var err error
 		switch recordType {
-		case "cname":
+		case "https":
+			if domain.String() == "t.example.com" {
+				data = dns.EncodeRDataHTTPS(payload)
+			} else { // one of a web server
+				data = []byte("\x00\x01\x00\x00\x01\x00\x03\x02h2")
+			}
+		case "cname", "ptr":
 			data, err = dns.EncodeRDataCNAME(payload, domain)
 		case "ns":
 			data, err = dns.EncodeRDataNS(payload, domain)
@@ -1176,7 +1186,7 @@ func TestForgedAnswersInOpen(t *testing.T) {
 		},
 	}
 	for way, open := range ways {
-		for _, recordType := range []string{"txt", "cname", "ns", "mx", "srv"} {
+		for _, recordType := range []string{"txt", "cname", "ns", "mx", "srv", "ptr", "https"} {
 			t.Run(way+", "+recordType, func(t *testing.T) {
 				rrType, err := dns.ParseRecordType(recordType)
 				if err != nil {

@@ -471,15 +471,23 @@ DNS record type for downstream data:
 .Cm mx ,
 .Cm ns ,
 .Cm srv ,
+.Cm caa ,
+.Cm private ,
+.Cm https ,
 or
-.Cm caa .
+.Cm ptr .
 Must match the server's
 .Fl record-type .
 The types
 .Cm a
 and
 .Cm aaaa
-need v0.3.0 or later on both sides.
+need v0.3.0 or later on both sides, and
+.Cm private ,
+.Cm https
+and
+.Cm ptr
+v0.4.0 or later.
 With
 .Fl dnstt-compat ,
 the type is always

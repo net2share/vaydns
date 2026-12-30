@@ -161,7 +161,7 @@ The file has one domain in each line, and comments after a `#`. The server looks
 - Put a new domain into the file before you add its NS record, so that no resolver remembers that its names do not exist.
 - Domains must be beside each other. If one is below another, such as `a.t.example.com` and `t.example.com`, the server cannot always tell the queries for them apart, so it refuses them. Use only one of them, or domains beside each other, such as `a.t.example.com` and `b.t.example.com`. A second server does not help, because resolvers send the queries for both to the server of `t.example.com`.
 - The server compares each query with all domains. With 10 domains, that takes no time that matters; with 870, a query takes about five times as long as with one. The file can have up to 16 kB.
-- With the record types `cname`, `ns`, `mx` and `srv`, the longest domain decides how much data an answer has, for all users.
+- With the record types `cname`, `ns`, `mx`, `srv` and `ptr`, the longest domain decides how much data an answer has, for all users.
 
 ### Port forwarding
 
@@ -281,7 +281,7 @@ If your program speaks our message format itself: the description of the new one
 | `-fallback ADDR`     | UDP endpoint to forward non-DNS packets to (e.g. `127.0.0.1:8888`), for at most 4096 senders at a time: when one more comes, the one that has been silent the longest is dropped | —          |
 | `-dnstt-compat`      | [Deprecated](#moving-to-v05). Use original dnstt wire format (8-byte ClientID, padding prefixes). Also changes some defaults, see [below](#what--dnstt-compat-changes). | `false`    |
 | `-clientid-size N`   | [Deprecated](#moving-to-v05), but works as before in v0.4. Accept only clients with this ClientID size in bytes. Normally, leave it out. With many users, set `4`, see [Client IDs](#client-ids). No effect with `-dnstt-compat`. | `4` and `2` |
-| `-record-type TYPE`  | DNS record type for downstream data: `txt`, `null`, `cname`, `a`, `aaaa`, `mx`, `ns`, `srv`, `caa`. Must match the client, see [Record types](#record-types). With `-dnstt-compat`, it is always `txt`. | `txt`      |
+| `-record-type TYPE`  | DNS record type for downstream data: `txt`, `null`, `cname`, `a`, `aaaa`, `mx`, `ns`, `srv`, `caa`, `private`, `https`, `ptr`. Must match the client, see [Record types](#record-types). With `-dnstt-compat`, it is always `txt`. | `txt`      |
 | `-queue-size N`      | Packet queue size for transport and DNS layers, at least 32       | `512`      |
 | `-kcp-window-size N` | KCP send/receive window size in packets (0 = queue-size/2). Must be <= queue-size. | `0`        |
 | `-queue-overflow MODE` | Queue overflow behavior: `drop` (silent discard) or `block` (backpressure) | `drop`     |
@@ -438,7 +438,7 @@ The client logs how much fits into a query as `effective MTU`. It must be at lea
 | `-rps N`           | Rate limit outgoing DNS queries per second (0 = unlimited). After a pause, it can send the queries of one second at once. For resolvers that block clients above a limit, or stop answering for a domain, see *Limits of public resolvers* above. Below 5, even small requests can take many seconds or fail. | `0`             |
 | `-dnstt-compat`    | [Deprecated](#moving-to-v05). Use original dnstt wire format (8-byte ClientID, padding prefixes). Also changes some defaults, see [below](#what--dnstt-compat-changes). | `false`         |
 | `-clientid-size N` | [Deprecated](#moving-to-v05), but works as before in v0.4. ClientID size in bytes. Normally, leave it out: `0` means 4, or 2 if the server does not understand 4, as before v0.3.0 (see [Client IDs](#client-ids)). No effect with `-dnstt-compat`. | `0`             |
-| `-record-type TYPE` | DNS record type for downstream data: `txt`, `null`, `cname`, `a`, `aaaa`, `mx`, `ns`, `srv`, `caa`. Must match the server, see [Record types](#record-types). | `txt`           |
+| `-record-type TYPE` | DNS record type for downstream data: `txt`, `null`, `cname`, `a`, `aaaa`, `mx`, `ns`, `srv`, `caa`, `private`, `https`, `ptr`. Must match the server, see [Record types](#record-types). | `txt`           |
 | `-utls SPEC`       | TLS fingerprint distribution (see below)                   | weighted random |
 | `-log-level LEVEL` | Log level: debug, info, warning, error                     | `info`          |
 | `-v`               | Print the version and exit                                 | —               |
@@ -472,7 +472,8 @@ The fingerprints `iOS`, `iOS_13`, `iOS_14`, `Safari`, and `Safari_16` do not wor
 - With `-tcp`, Unbound (1.26) holds back an answer until the one before has arrived, so small requests take one more round trip to the resolver.
 - BIND 9.11 accepts only 512 bytes over UDP at first and after lost packets. Open TCP port 53 of the server for it: without TCP, small requests can then take more than a second.
 - `-record-type ns` behind BIND 9.18 or 9.20 needs `-max-num-labels 1` on the client, which more than halves the upload speed.
-- `-record-type caa` does not work through CoreDNS and AdGuard dnsproxy, because they remove backslashes from the data.
+- `-record-type caa` does not work through CoreDNS and AdGuard dnsproxy, because they remove backslashes from the data. Use `https`, `null` or `private` there.
+- OpenDNS answers about half of the queries for `null` and `private` without data. The client asks again, so these types work there, but slowly. `txt`, `https` and `cname` have no such problem.
 - After the server was down for some minutes, Unbound can take another ten minutes until it asks the server again. BIND does so within seconds, and Knot Resolver too if TCP port 53 of the server is open.
 
 ## Proxy examples
@@ -591,7 +592,7 @@ Downstream (server → client), it depends on the size of the responses, which `
 
 A resolver that accepts less gets the larger responses over TCP, which is slower. If TCP port 53 cannot be opened, use `-mtu 512` for clients behind such resolvers.
 
-Every response repeats the name of its query, and the server leaves room for the longest possible name. So with the default settings, responses have at most about 1080 bytes. With `txt`, data that is sent for the third time or more often can take all of `-mtu`, see [Wire protocol differences](#wire-protocol-differences). With a `-mtu` of `512` or less, the server uses the room that shorter names leave: with the default `-max-qname-len`, a packet then has 367 bytes instead of 215. This is not so for `cname`, `ns`, `mx` and `srv`.
+Every response repeats the name of its query, and the server leaves room for the longest possible name. So with the default settings, responses have at most about 1080 bytes. With `txt`, data that is sent for the third time or more often can take all of `-mtu`, see [Wire protocol differences](#wire-protocol-differences). With a `-mtu` of `512` or less, the server uses the room that shorter names leave: with the default `-max-qname-len`, a packet then has 367 bytes instead of 215. This is not so for `cname`, `ns`, `mx`, `srv` and `ptr`.
 
 ## dnstt compatibility
 
@@ -627,20 +628,22 @@ The record type is always `txt`, because dnstt knows no other. `-clientid-size` 
 
 ### Record types
 
-The server can put its data into different DNS records. Client and server must use the same `-record-type`. The default is `txt`. With `null` and `caa`, it has the most room for data, and it is the only one that dnstt and VayDNS before v0.2.4 know. Try another one if TXT records do not get through.
+The server can put its data into different DNS records. Client and server must use the same `-record-type`. The default is `txt`. With `null`, `caa`, `private` and `https`, it has the most room for data, and it is the only one that dnstt and VayDNS before v0.2.4 know. If TXT records do not get through, try `https` first, because browsers ask for it too, then `null` or `private`. Take `ptr` or `cname` only if these fail: they carry much less data.
 
 | Type | How the data is stored | Bytes in a packet | Smallest `-mtu` |
 | ---- | ---------------------- | ----------------- | --------------- |
 | `txt` | in one TXT record | 932 | 377 |
 | `null` | in one NULL record, without any encoding. Some resolvers do not pass on NULL records. | 936 | 376 |
 | `caa` | in the value of one CAA record with the property `issue` | 929 | 383 |
+| `private` | in one record of the type 65399, one of those for private use, without any encoding. Some resolvers may not pass it on. | 936 | 376 |
+| `https` | in a parameter for private use (`key65280`) of one HTTPS record, the type that browsers ask for before they open a website | 929 | 383 |
 | `aaaa` | in up to 100 numbered AAAA records with 15 bytes each | 491, up to 1496 with a larger `-mtu` | 450 |
 | `a` | in up to 100 numbered A records with 3 bytes each | 173, up to 296 with a larger `-mtu` | 730 |
-| `cname`, `ns`, `mx`, `srv` | in a name below the tunnel domain | 145 with `t.example.com`, less with longer domains | about 400, or 554 if clients set a larger `-max-qname-len` |
+| `cname`, `ns`, `mx`, `srv`, `ptr` | in a name below the tunnel domain | 145 with `t.example.com`, less with longer domains | about 400, or 554 if clients set a larger `-max-qname-len` |
 
-The bytes in a packet are those with the default `-mtu`; the server logs them as `effective MTU`. With `cname`, `ns`, `mx` and `srv`, a larger `-mtu` makes no difference, and the tunnel domain can have up to 118 characters. If the server has several domains, the longest one counts for all.
+The bytes in a packet are those with the default `-mtu`; the server logs them as `effective MTU`. With `cname`, `ns`, `mx`, `srv` and `ptr`, a larger `-mtu` makes no difference, and the tunnel domain can have up to 118 characters. If the server has several domains, the longest one counts for all.
 
-> **Compatibility:** The types `a` and `aaaa` need v0.3.0 or later on both sides, because resolvers change the order of the records and older versions could not restore it.
+> **Compatibility:** The types `a` and `aaaa` need v0.3.0 or later on both sides, because resolvers change the order of the records and older versions could not restore it. The types `private`, `https` and `ptr` need v0.4.0 or later on both sides.
 
 ### Client IDs
 
@@ -694,7 +697,7 @@ If the server uses another size than 4 and 2, set the same on the client. When t
 **Repeated data.** The same data always gives the same letters or bytes, and some networks silently drop DNS messages with certain words or bytes in them. So since v0.3.0, repeated data looks different:
 
 - **Queries:** The client puts an empty packet (`[0]`) before every second packet (with `-dnstt-compat`, one byte less of padding instead). It does so in turns, also when the same data is sent again. All letters behind the client ID are other ones then. Servers skip empty packets. It costs one byte in each query with data, so uploads take about 5 % longer, and about 10 % with `-max-qname-len 80`. When a query has room for at most 8 bytes of data, full packets have no room for that, and repeated data looks the same.
-- **Answers:** With the types `cname`, `ns`, `mx` and `srv`, the server puts an empty packet (`[0][0]`, because the length has 2 bytes there) before every second repetition. With `txt`, it puts the borders between the strings of the record at other places. For more borders, every second repetition can take all of `-mtu`. The other types always look the same.
+- **Answers:** With the types `cname`, `ns`, `mx`, `srv` and `ptr`, the server puts an empty packet (`[0][0]`, because the length has 2 bytes there) before every second repetition. With `txt`, it puts the borders between the strings of the record at other places. For more borders, every second repetition can take all of `-mtu`. The other types always look the same.
 
 **Lost sessions.** Since v0.3.0, a server tells a client when it does not have its session, for example because the server was started again or has ended the session. This is the same in both modes:
 

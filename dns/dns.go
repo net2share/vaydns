@@ -51,11 +51,18 @@ const (
 	RRTypeNS    = 2
 	RRTypeCNAME = 5
 	RRTypeNULL  = 10
+	RRTypePTR   = 12
 	RRTypeMX    = 15
 	RRTypeTXT   = 16
 	RRTypeAAAA  = 28
 	RRTypeSRV   = 33
 	RRTypeCAA   = 257
+	// https://www.rfc-editor.org/rfc/rfc9460#section-14.2
+	RRTypeHTTPS = 65
+	// RRTypePRIVATE is one of the types for private use, for data in any form. It
+	// has the same number as in iodine on purpose, see issue #185.
+	// https://www.rfc-editor.org/rfc/rfc6895#section-3.1
+	RRTypePRIVATE = 65399
 	// https://tools.ietf.org/html/rfc6891#section-6.1.1
 	RRTypeOPT = 41
 
@@ -95,8 +102,14 @@ func ParseRecordType(s string) (uint16, error) {
 		return RRTypeSRV, nil
 	case "caa":
 		return RRTypeCAA, nil
+	case "private":
+		return RRTypePRIVATE, nil
+	case "https":
+		return RRTypeHTTPS, nil
+	case "ptr":
+		return RRTypePTR, nil
 	default:
-		return 0, fmt.Errorf("unknown record type %q: must be one of: txt, cname, null, a, aaaa, mx, ns, srv, caa", s)
+		return 0, fmt.Errorf("unknown record type %q: must be one of: txt, cname, null, a, aaaa, mx, ns, srv, caa, private, https, ptr", s)
 	}
 }
 
@@ -443,7 +456,7 @@ func readRR(r io.ReadSeeker) (RR, error) {
 	}
 
 	switch {
-	case rdLength > 0 && (rr.Type == RRTypeCNAME || rr.Type == RRTypeNS):
+	case rdLength > 0 && (rr.Type == RRTypeCNAME || rr.Type == RRTypeNS || rr.Type == RRTypePTR):
 		if err := readRRName(0); err != nil {
 			return rr, err
 		}
@@ -716,11 +729,13 @@ func EncodeRDataTXT(p []byte) []byte {
 	return buf.Bytes()
 }
 
-// DecodeRDataNULL decodes NULL RDATA as a raw byte slice.
+// DecodeRDataNULL decodes NULL RDATA as a raw byte slice. It is also for
+// RRTypePRIVATE.
 // https://tools.ietf.org/html/rfc1035#section-3.3.10
 func DecodeRDataNULL(p []byte) ([]byte, error) { return p, nil }
 
-// EncodeRDataNULL encodes a slice of bytes as NULL RDATA.
+// EncodeRDataNULL encodes a slice of bytes as NULL RDATA. It is also for
+// RRTypePRIVATE.
 // https://tools.ietf.org/html/rfc1035#section-3.3.10
 func EncodeRDataNULL(p []byte) []byte { return p }
 
@@ -749,6 +764,68 @@ func EncodeRDataCAA(p []byte) []byte {
 	copy(rdata[2:], tag)
 	copy(rdata[2+len(tag):], p)
 	return rdata
+}
+
+// httpsKey is the parameter of an HTTPS record that has the payload. It is the first one for private
+// use: resolvers have to pass on parameters that they do not know.
+// https://www.rfc-editor.org/rfc/rfc9460#section-14.3.2
+const httpsKey = 65280
+
+// httpsOverhead is how many bytes EncodeRDataHTTPS adds to a payload.
+const httpsOverhead = 2 + 1 + 4
+
+var errNoHTTPSKey = errors.New("the HTTPS record has no payload")
+
+// EncodeRDataHTTPS encodes a payload as HTTPS RDATA: [priority:2][target:name][key:2][length:2][payload].
+// The priority is 1, because parameters have no meaning with 0, and the target is the name of the
+// record itself. The payload can have at most 65528 bytes.
+// https://www.rfc-editor.org/rfc/rfc9460#section-2.2
+func EncodeRDataHTTPS(p []byte) []byte {
+	rdata := make([]byte, 0, httpsOverhead+len(p))
+	rdata = append(rdata, 0, 1, 0)
+	rdata = binary.BigEndian.AppendUint16(rdata, httpsKey)
+	rdata = binary.BigEndian.AppendUint16(rdata, uint16(len(p)))
+	return append(rdata, p...)
+}
+
+// DecodeRDataHTTPS decodes HTTPS RDATA back to the original payload. The priority, the target and
+// other parameters do not matter.
+func DecodeRDataHTTPS(p []byte) ([]byte, error) {
+	if len(p) < 2 {
+		return nil, io.ErrUnexpectedEOF
+	}
+	p = p[2:]
+	for { // the target, which is never compressed
+		if len(p) == 0 {
+			return nil, io.ErrUnexpectedEOF
+		}
+		n := int(p[0])
+		if n > 63 {
+			return nil, ErrReservedLabelType
+		}
+		if len(p) < 1+n {
+			return nil, io.ErrUnexpectedEOF
+		}
+		p = p[1+n:]
+		if n == 0 {
+			break
+		}
+	}
+	for len(p) > 0 {
+		if len(p) < 4 {
+			return nil, io.ErrUnexpectedEOF
+		}
+		key, n := binary.BigEndian.Uint16(p), int(binary.BigEndian.Uint16(p[2:]))
+		p = p[4:]
+		if len(p) < n {
+			return nil, io.ErrUnexpectedEOF
+		}
+		if key == httpsKey {
+			return p[:n], nil
+		}
+		p = p[n:]
+	}
+	return nil, errNoHTTPSKey
 }
 
 // base32Encoding is a base32 encoding without padding, used for CNAME RDATA.
@@ -800,13 +877,13 @@ func decodePayloadFromName(data []byte, domain Name) ([]byte, error) {
 	return payload[:n], nil
 }
 
-// EncodeRDataCNAME encodes a payload as CNAME RDATA.
+// EncodeRDataCNAME encodes a payload as CNAME RDATA. That of PTR is the same.
 // https://tools.ietf.org/html/rfc1035#section-3.3.1
 func EncodeRDataCNAME(p []byte, domain Name) ([]byte, error) {
 	return encodePayloadAsName(p, domain)
 }
 
-// DecodeRDataCNAME decodes CNAME RDATA back to the original payload.
+// DecodeRDataCNAME decodes CNAME or PTR RDATA back to the original payload.
 func DecodeRDataCNAME(data []byte, domain Name) ([]byte, error) {
 	return decodePayloadFromName(data, domain)
 }
