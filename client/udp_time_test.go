@@ -155,3 +155,83 @@ func TestKeptSocketLateForged(t *testing.T) {
 		}
 	})
 }
+
+// silentSocket is a socket to which nothing answers.
+type silentSocket struct {
+	net.PacketConn // not used
+	query          func()
+	deadline       atomic.Pointer[time.Time]
+	closed         chan struct{}
+	close          sync.Once
+}
+
+func (s *silentSocket) WriteTo(p []byte, _ net.Addr) (int, error) {
+	s.query()
+	return len(p), nil
+}
+
+func (s *silentSocket) ReadFrom([]byte) (int, net.Addr, error) {
+	select {
+	case <-time.After(time.Until(*s.deadline.Load())):
+		return 0, nil, os.ErrDeadlineExceeded
+	case <-s.closed:
+		return 0, nil, net.ErrClosed
+	}
+}
+
+func (s *silentSocket) SetReadDeadline(t time.Time) error {
+	s.deadline.Store(&t)
+	return nil
+}
+
+func (s *silentSocket) Close() error {
+	s.close.Do(func() { close(s.closed) })
+	return nil
+}
+
+// In an outage, all workers fail at the same moment. They must not send together from then on: the outage could end in a pause of
+// seconds, and the server ends sessions of which it hears nothing. Nor may there be more queries than with equal pauses.
+func TestWorkersInOutage(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const (
+			workers   = 100
+			timeout   = 500 * time.Millisecond
+			begin     = 15 * time.Second // the pauses have their full length
+			end       = 75 * time.Second
+			fullPause = 5 * time.Second
+		)
+		var lock sync.Mutex
+		var queries int
+		var longest time.Duration
+		start, last := time.Now(), time.Now()
+		query := func() {
+			lock.Lock()
+			defer lock.Unlock()
+			if time.Since(start) > begin {
+				queries++
+				longest = max(longest, time.Since(last))
+			}
+			last = time.Now()
+		}
+		open := func(context.Context) (net.PacketConn, error) {
+			return &silentSocket{query: query, closed: make(chan struct{})}, nil
+		}
+		c := newUDPPacketConn(context.Background(), turbotunnel.DummyAddr{}, open, false, workers, timeout, true, connectOptions{queueSize: 2 * workers})
+		for time.Since(start) < end {
+			for range workers {
+				c.WriteTo(testQuery(t, 1, dns.RRTypeTXT), turbotunnel.DummyAddr{})
+			}
+			time.Sleep(50 * time.Millisecond)
+		}
+		c.Close()
+		time.Sleep(time.Minute) // for the sockets
+		lock.Lock()
+		defer lock.Unlock()
+		if longest > 2*time.Second {
+			t.Errorf("no query for %v", longest)
+		}
+		if most := int(workers * (end - begin) / (timeout + fullPause)); queries > most*11/10 || queries < most*9/10 {
+			t.Errorf("%d queries, expected about %d", queries, most)
+		}
+	})
+}

@@ -131,7 +131,8 @@ func TestPauseWithoutAnswers(t *testing.T) {
 	for i := 0; i < 4; i++ {
 		r.query()
 	}
-	if d, least := time.Since(start), 3*testUDPTimeout+700*time.Millisecond; d < least {
+	// 100, 200 and 400 ms on average, and at least half of that.
+	if d, least := time.Since(start), 3*testUDPTimeout+350*time.Millisecond; d < least {
 		t.Errorf("four queries took %v, expected at least %v", d, least)
 	}
 
@@ -332,7 +333,7 @@ func TestPauseAfterError(t *testing.T) {
 		start := time.Now()
 		r.answer(r.query(), 1, rcode)
 		r.query()
-		if d, least := time.Since(start), testUDPTimeout+100*time.Millisecond; d < least {
+		if d, least := time.Since(start), testUDPTimeout+50*time.Millisecond; d < least {
 			t.Errorf("RCODE %d: the next query came after %v, expected at least %v", rcode, d, least)
 		}
 	}
@@ -347,7 +348,7 @@ func TestPauseAfterLoss(t *testing.T) {
 	start := time.Now()
 	r.query()
 	r.query()
-	if d, least := time.Since(start), testUDPTimeout+100*time.Millisecond; d < least {
+	if d, least := time.Since(start), testUDPTimeout+50*time.Millisecond; d < least {
 		t.Errorf("the next query came after %v, expected at least %v", d, least)
 	}
 }
@@ -365,7 +366,7 @@ func TestPauseAfterErrors(t *testing.T) {
 		r.c.WriteTo([]byte("query"), r.LocalAddr())
 	}
 	r.query()
-	if d := time.Since(start); d < 700*time.Millisecond {
+	if d := time.Since(start); d < 350*time.Millisecond { // at least half of 100, 200 and 400 ms
 		t.Errorf("no pauses after three errors: %v", d)
 	}
 }

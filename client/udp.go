@@ -3,6 +3,7 @@ package client
 import (
 	"context"
 	"errors"
+	"math/rand/v2"
 	"net"
 	"os"
 	"sync"
@@ -180,7 +181,9 @@ func (c *UDPPacketConn) sendLoop() {
 		// that is kept for a local resolver, only an error is a reason to pause:
 		// such a resolver may drop queries without being overloaded.
 		if err != nil || c.perSocket != keepSocket && !inTime && (previousInTime || !previous.Load()) {
-			timer := time.NewTimer(backoff)
+			// When an outage begins, all workers fail at the same moment. With equal pauses, they would go on together, and send
+			// nothing for seconds between, also after the end of the outage.
+			timer := time.NewTimer(backoff/2 + rand.N(backoff))
 			select {
 			case <-closed:
 				timer.Stop()
