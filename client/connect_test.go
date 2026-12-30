@@ -493,7 +493,7 @@ func TestConnectErrorText(t *testing.T) {
 		{ConnectError{Err: timeout, Answers: 3, SERVFAIL: 9}, "it uses another client ID size or dnstt compatibility, it is v0.5 or later and needs a newer client, too many packets are lost"},
 		{ConnectError{Err: timeout, SERVFAIL: 5, Other: 2}, "gets no answer from the tunnel server, which may be down or blocked, or the domain is wrong; answers: SERVFAIL=5, other=2"},
 		{ConnectError{Err: timeout, NXDOMAIN: 5, SERVFAIL: 2}, "the domain or the record type is wrong, or the answers are forged; answers: SERVFAIL=2, NXDOMAIN=5"},
-		{ConnectError{Err: timeout, NXDOMAIN: 5, newType: "65400"}, "the server is older than v0.4.0 and does not know the record type 65400, the domain is wrong, or the answers are forged; answers: NXDOMAIN=5"},
+		{ConnectError{Err: timeout, NXDOMAIN: 5, newType: "65400"}, "the server does not answer the record type 65400, because it has another -record-type or is older than v0.4.0, the domain is wrong, or the answers are forged; answers: NXDOMAIN=5"},
 		{ConnectError{Err: timeout, REFUSED: 1}, "refuses to work for this client"},
 		{ConnectError{Err: timeout, Other: 1}, "may be forged"},
 		{ConnectError{Err: timeout, HTTPErrors: 2, ResolverErr: &httpAnswerError{502, "HTTP status 502 Bad Gateway"}}, "gets no answer from the tunnel server, which may be down or blocked, or the domain is wrong (2 times, the last one: HTTP status 502 Bad Gateway)"},

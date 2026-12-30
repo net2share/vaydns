@@ -26,7 +26,7 @@ A `Tunnel` works like an `http.Server`: set its fields, then call a method. All 
 
 ## Dial: connections inside your program
 
-This program gets a web page through a SOCKS5 proxy behind the server:
+This program gets a web page through a SOCKS5 proxy behind the server. `proxy` is the package `golang.org/x/net/proxy`:
 
 ```go
 server, err := client.NewTunnelServer("t.example.com", publicKey)
@@ -73,7 +73,9 @@ func (d tunnelDialer) Dial(network, address string) (net.Conn, error) {
 - It makes one attempt, which all callers share. If that fails, all get its error, a [`*client.ConnectError`](#errors). During the pause after a failure, `Dial` returns the same error at once, so it is safe to call it for every request. The pause begins with `ReconnectMinDelay` (1 s), doubles, and is at most 5 seconds.
 - `ctx` is only for opening. A caller that gives up does not end the attempt for the others, and the stream lives on without `ctx`.
 - Give `ctx` a time limit. Without one, an attempt over UDP or DoH takes up to `HandshakeTimeout` (15 s). Over TCP or DoT, connecting to the resolver comes on top: up to 30 seconds. If a session is lost while `Dial` uses it, that can come twice, together more than a minute.
+- In an open session, `Dial` waits up to `OpenStreamTimeout` (30 s, also the most) until the connection gets through, for example beside uploads on a slow path.
 - With `MaxStreams`, `Dial` waits for a free place until `ctx` is done.
+- A server since v0.4.0 allows 2048 connections in a session. Above that, `Dial` still succeeds, but `Read` returns `io.EOF` at once. Set `MaxStreams` to 2048 or less if your program can open so many.
 
 A program that wants to wait for a better network calls it again:
 
@@ -815,6 +817,7 @@ Everything that a program for v0.2.9 uses still works, but these functions and f
 | `NewDNSPacketConn`, `DNSPacketConn`, `turbotunnel.WireConfig` | `Tunnel`, with [`Resolver.Open`](#vpn-apps-and-other-cores) for a transport of your own |
 | `NewUDPPacketConn`, `NewTLSPacketConn`, `NewHTTPPacketConn`, their types, `ForgedStats` | [`Resolver.PacketConn`](#packetconn-several-resolvers) |
 | `NewRateLimiter`, `RateLimiter` | `TunnelServer.RPS` |
+| `DNSNameCapacity`, and in the package `dns` the functions for the data in `A` and `AAAA` records, `MultiRRCapacity`, `UnnumberedMultiRR` | nothing; only the old message format needs them |
 | `DnsttCompat`, `DnsttIdleTimeout`, `DnsttKeepAlive` | nothing; for a dnstt server, use a dnstt client |
 | `ClientIDSize`, `DefaultClientIDSize` | v0.5 needs no setting for it; in v0.4, it works as before |
 

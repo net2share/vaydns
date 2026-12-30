@@ -102,8 +102,8 @@ func TestDataNotBehindPollWithRPS(t *testing.T) {
 	})
 }
 
-// With a rate limit, at most one message waits in a transport that cannot send, so that
-// they do not all go out at once when it can again.
+// At most one message waits in a transport that cannot send, also with a rate limit, so that
+// they do not all go out at once when it can again. The DoH transport gets the limiter.
 func TestRateLimitedTransportHoldsBack(t *testing.T) {
 	const messages = 20
 	var open atomic.Bool // whether the resolver answers

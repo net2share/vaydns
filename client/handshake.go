@@ -125,7 +125,7 @@ func (e *ConnectError) dnsReason() string {
 	var counts []string
 	nxdomain := "the domain or the record type is wrong, or the answers are forged"
 	if e.newType != "" {
-		nxdomain = fmt.Sprintf("the server is older than v0.4.0 and does not know the record type %s, the domain is wrong, or the answers are forged", e.newType)
+		nxdomain = fmt.Sprintf("the server does not answer the record type %s, because it has another -record-type or is older than v0.4.0, the domain is wrong, or the answers are forged", e.newType)
 	}
 	for _, kind := range []struct {
 		n            int

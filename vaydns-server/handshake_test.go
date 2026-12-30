@@ -81,7 +81,7 @@ func TestConnectError(t *testing.T) {
 			{"client ID size 8", func(tunnel *client.Tunnel) { tunnel.TunnelServer.ClientIDSize = 8 }, "answers", "client ID size"},
 			{"dnstt mode", func(tunnel *client.Tunnel) { tunnel.TunnelServer.DnsttCompat = true }, "answers", "dnstt"},
 			{"record type", func(tunnel *client.Tunnel) { tunnel.TunnelServer.RecordType = "cname" }, "NXDOMAIN", "record type"},
-			{"new record type", func(tunnel *client.Tunnel) { tunnel.TunnelServer.RecordType = "65400" }, "NXDOMAIN", "older than v0.4.0 and does not know the record type 65400"},
+			{"new record type", func(tunnel *client.Tunnel) { tunnel.TunnelServer.RecordType = "65400" }, "NXDOMAIN", "the server does not answer the record type 65400"},
 			{"domain", func(tunnel *client.Tunnel) {
 				tunnel.TunnelServer.Addr, _ = dns.ParseName("x.example.com")
 			}, "NXDOMAIN", "domain"},
