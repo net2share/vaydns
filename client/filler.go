@@ -114,10 +114,15 @@ func (f *fillers) answered(query []byte, capacity int, isDnstt bool, idSizes ...
 		} else if p[0] == 0 {
 			p, way = p[1:], 1
 		}
-		if len(p) < 1+kcp.IKCP_OVERHEAD || int(p[0]) != len(p)-1 || binary.LittleEndian.Uint32(p[1:]) != f.conv.Load() {
+		if len(p) < 1+kcp.IKCP_OVERHEAD || int(p[0]) >= len(p) || binary.LittleEndian.Uint32(p[1:]) != f.conv.Load() {
 			continue
 		}
-		if way == 1 || isDnstt || len(query) < capacity {
+		filled := len(p) - 1 - int(p[0]) // see DNSPacketConn.fill
+		if filled > 0 && p[len(p)-filled] != fillMark {
+			continue
+		}
+		p = p[:len(p)-filled]
+		if way == 1 || isDnstt || len(query)-filled < capacity {
 			ways := &f.without
 			if hasData(p[1:]) {
 				ways = &f.withData

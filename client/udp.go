@@ -47,7 +47,7 @@ type UDPPacketConn struct {
 	forgedStats     *ForgedStats
 	numWorkers      int
 	isAnswer        *answerFilter
-	taken           chan struct{}        // for waitUntilTaken
+	taken           chan struct{}        // for waitForRoom
 	perSocket       int                  // queries from one socket, set before the first WriteTo
 	keptTime        time.Duration        // see the constant; the tests change it
 	sockets         atomic.Int32         // that the workers have open
@@ -197,8 +197,8 @@ func (c *UDPPacketConn) sendLoop() {
 	}
 }
 
-// waitUntilTaken waits until no message waits for a worker, see DNSPacketConn.waitForRoom.
-func (c *UDPPacketConn) waitUntilTaken(closed, replaced <-chan struct{}) {
+// waitForRoom waits until no message waits for a worker, see DNSPacketConn.waitForRoom.
+func (c *UDPPacketConn) waitForRoom(closed, replaced <-chan struct{}) {
 	waitUntilTaken(c.OutgoingQueue(c.remoteAddr), c.taken, closed, replaced, c.Closed())
 }
 
