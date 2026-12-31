@@ -1275,15 +1275,17 @@ func sendLoops(dnsConn net.PacketConn, paths *clientPaths, ttConn *turbotunnel.Q
 		resolver netip.Addr
 	}
 	failed := make(chan error, numSendLoops)
+	var running sync.WaitGroup
+	defer running.Wait() // after their channels are closed
 	for i := range loops {
 		ch := make(chan *record, cap(ch))
 		defer close(ch)
 		loops[i].ch = ch
-		go func() {
+		running.Go(func() {
 			if err := sendLoop(dnsConn, paths, ttConn, sessions, ch); err != nil {
 				failed <- err
 			}
-		}()
+		})
 	}
 	for {
 		var rec *record
@@ -1576,6 +1578,22 @@ func (rec *record) response(data []byte, domain dns.Name) ([]byte, error) {
 	return rec.Resp.WireFormat()
 }
 
+// isLarge returns whether a repetition can be larger than usual. before is how often the data was sent before.
+//
+// Some networks lose responses that are larger than usual, see payloadSizes. So only every second repetition is larger, and from the
+// sixth one on, when the usual ones have not arrived either, three of four.
+func isLarge(before int) bool { return before > 0 && (before%2 == 0 || before > 6 && before%4 == 3) }
+
+// largeBefore returns how many repetitions before this one could be larger.
+func largeBefore(before int) (n int) {
+	for i := range before {
+		if isLarge(i) {
+			n++
+		}
+	}
+	return n
+}
+
 // otherBorders returns the response buf, whose data was sent before, with the borders between the
 // strings of the TXT record at other places. Some networks silently drop messages that have
 // certain bytes in a row, and then the same data would never arrive. A border between them, which
@@ -1583,18 +1601,10 @@ func (rec *record) response(data []byte, domain dns.Name) ([]byte, error) {
 //
 // We do not know the bytes, so there are as many borders as possible, and they move each time. With
 // one after every 6 bytes, which is what fits beside a full packet, a row of three bytes is broken
-// after at most three attempts. This needs most of -mtu, but some networks lose responses that are
-// larger than usual, see payloadSizes. So only every second repetition is larger, and from the
-// sixth one on, when the usual ones have not arrived either, three of four.
+// after at most three attempts. This needs most of -mtu, so only some repetitions have more borders, see isLarge.
 func (rec *record) otherBorders(buf []byte) ([]byte, error) {
 	data := rec.Answer.payload
-	isLarge := func(before int) bool { return before%2 == 0 || before > 6 && before%4 == 3 }
-	round := 0 // how many larger ones there were
-	for i := 2; i < rec.Answer.before; i++ {
-		if isLarge(i) {
-			round++
-		}
-	}
+	round := largeBefore(rec.Answer.before)
 	stringsFor := func(n int) int { return max((n+254)/255, 1) } // how many EncodeRDataTXT makes
 	limit := maxUDPPayload
 	if !isLarge(rec.Answer.before) {
@@ -1622,6 +1632,27 @@ func (rec *record) otherBorders(buf []byte) ([]byte, error) {
 	return rec.Resp.WireFormat()
 }
 
+// otherCuts returns the response buf, whose data was sent before, with the data cut into its A or AAAA records at other places. This is
+// for the same reason as otherBorders: the cuts break a row of bytes.
+//
+// Each filler before the data moves the cuts by 2 bytes. A record has 3 bytes of data with A, so one filler is enough to break each
+// row of three bytes. With AAAA, it has 15, so that takes up to 7. Only about 1 of 250 rows remains, because what comes at a cut can make
+// the same one. A full packet needs one record more for this, so only some repetitions have fillers, see isLarge.
+func (rec *record) otherCuts(buf []byte) []byte {
+	if !isLarge(rec.Answer.before) {
+		return buf
+	}
+	fillers := 1
+	if rec.Resp.Question[0].Type == dns.RRTypeAAAA {
+		fillers += largeBefore(rec.Answer.before) % 7
+	}
+	other, err := rec.response(append(make([]byte, fillers*fillerLen), rec.Answer.payload...), rec.Answer.space.domain)
+	if err != nil || len(other) > min(maxUDPPayload, rec.Size) { // also over TCP not more than -mtu
+		return buf
+	}
+	return other
+}
+
 // sendResponse sends one response. It returns an error only if dnsConn is closed.
 func sendResponse(dnsConn net.PacketConn, paths *clientPaths, rec *record) error {
 	var buf []byte
@@ -1630,8 +1661,13 @@ func sendResponse(dnsConn net.PacketConn, paths *clientPaths, rec *record) error
 		buf, err = rec.Resp.WireFormat()
 	} else if rec.Answer.ready {
 		buf, err = rec.response(rec.Answer.payload, rec.Answer.space.domain)
-		if err == nil && rec.Answer.before > 0 && rec.Resp.Question[0].Type == dns.RRTypeTXT {
-			buf, err = rec.otherBorders(buf)
+		if err == nil && rec.Answer.before > 0 {
+			switch rec.Resp.Question[0].Type {
+			case dns.RRTypeTXT:
+				buf, err = rec.otherBorders(buf)
+			case dns.RRTypeA, dns.RRTypeAAAA:
+				buf = rec.otherCuts(buf)
+			}
 		}
 	}
 	if err == nil && (len(buf) == 0 || len(buf) > rec.Size) {
@@ -1869,6 +1905,8 @@ func longDomain(domain dns.Name, wireConfig turbotunnel.WireConfig) string {
 }
 
 func run(privkey []byte, domains *domains, upstream string, dnsConn net.PacketConn, dnsListener net.Listener, fallbackAddr *net.UDPAddr, idleTimeout time.Duration, keepAlive time.Duration, queueSize int, kcpWindowSize int, queueOverflowMode turbotunnel.QueueOverflowMode, wireConfig turbotunnel.WireConfig) error {
+	var sending sync.WaitGroup
+	defer sending.Wait() // for what still writes to dnsConn, which ends when that is closed
 	defer dnsConn.Close()
 
 	log.Infof("pubkey %x", noise.PubkeyFromPrivkey(privkey))
@@ -1964,12 +2002,12 @@ func run(privkey []byte, domains *domains, upstream string, dnsConn net.PacketCo
 		}()
 	}
 
-	go func() {
+	sending.Go(func() {
 		err := sendLoops(dnsConn, paths, ttConn, sessions, ch)
 		if err != nil {
 			log.Warnf("sendLoop: %v", err)
 		}
-	}()
+	})
 
 	process.Ready() // the ports are open, and all files are read
 	return survive.Loop(dnsConn, logPanic, func(dnsConn survive.Reader) error {

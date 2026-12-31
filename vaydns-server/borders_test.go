@@ -165,11 +165,21 @@ func rowOf(answer []byte) []byte {
 	if err != nil || len(message.Answer) == 0 {
 		return nil
 	}
-	payload, err := dns.DecodeRDataTXT(message.Answer[0].Data)
-	if err != nil || len(payload) < 2+kcp.IKCP_OVERHEAD || payload[2+4] != kcp.IKCP_CMD_PUSH || binary.LittleEndian.Uint32(payload[2+20:]) < 700 {
+	message.Question = []dns.Question{{Type: message.Answer[0].Type}}
+	payload, err := payloadOf(&message, nil)
+	least := map[uint16]uint32{dns.RRTypeTXT: 700, dns.RRTypeAAAA: 400, dns.RRTypeA: 130}[message.Answer[0].Type]
+	if err != nil || len(payload) < 2+kcp.IKCP_OVERHEAD || payload[2+4] != kcp.IKCP_CMD_PUSH || binary.LittleEndian.Uint32(payload[2+20:]) < least {
 		return nil
 	}
-	return bytes.Clone(payload[400:403])
+	middle := message.Answer[len(message.Answer)/2].Data
+	if message.Answer[0].Type == dns.RRTypeTXT {
+		return bytes.Clone(payload[400:403])
+	}
+	row := bytes.Clone(middle[len(middle)/2-1:][:3]) // in one record
+	if row[0] < 0x80 || row[2] == 0xc0 {             // a cut can make the same row again, see TestOtherCuts
+		return nil
+	}
+	return row
 }
 
 func (f byteFilter) Read(p []byte) (int, error) {
@@ -192,22 +202,28 @@ func (f byteFilter) Read(p []byte) (int, error) {
 
 // A download goes on when a filter drops all answers with bytes that are in the data.
 func TestByteFilter(t *testing.T) {
-	resolverAddr, pubkey := newEchoServer(t)
-	tunnel := newClient(t, resolverAddr, pubkey)
-	defer tunnel.Close()
-	var mu sync.Mutex
-	var row []byte
-	var dropped int
-	tunnel.Resolver.DialContext = func(ctx context.Context, network, address string) (net.Conn, error) {
-		conn, err := new(net.Dialer).DialContext(ctx, network, address)
-		return byteFilter{conn, &mu, &row, &dropped}, err
-	}
-	stream := connectTunnel(t, tunnel)
-	defer stream.Close()
-	err := roundTrip(stream, 20_000)
-	mu.Lock()
-	defer mu.Unlock()
-	if err != nil || dropped == 0 {
-		t.Errorf("%v; %d answers with %x were dropped", err, dropped, row)
+	serveAllTypes(t)
+	for _, rrType := range []string{"txt", "aaaa", "a"} {
+		t.Run(rrType, func(t *testing.T) {
+			resolverAddr, pubkey := newEchoServer(t)
+			tunnel := newClient(t, resolverAddr, pubkey)
+			defer tunnel.Close()
+			tunnel.TunnelServer.RecordType = rrType
+			var mu sync.Mutex
+			var row []byte
+			var dropped int
+			tunnel.Resolver.DialContext = func(ctx context.Context, network, address string) (net.Conn, error) {
+				conn, err := new(net.Dialer).DialContext(ctx, network, address)
+				return byteFilter{conn, &mu, &row, &dropped}, err
+			}
+			stream := connectTunnel(t, tunnel)
+			defer stream.Close()
+			err := roundTrip(stream, 20_000)
+			mu.Lock()
+			defer mu.Unlock()
+			if err != nil || dropped == 0 {
+				t.Errorf("%v; %d answers with %x were dropped", err, dropped, row)
+			}
+		})
 	}
 }
