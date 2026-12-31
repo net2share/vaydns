@@ -19,6 +19,7 @@
 .Op Fl pubkey-file Ar FILENAME
 .Pp
 .Nm
+.Op Fl check
 .Fl udp Ar ADDR : Ns Ar PORT
 .Op Fl tcp Ar ADDR : Ns Ar PORT | Cm none
 .Op Fl privkey Ar HEX | Fl privkey-file Ar FILENAME
@@ -434,6 +435,32 @@ generates a temporary keypair on each start
 and logs the public key to standard error.
 .
 .
+.Sh CHECKING THE SETTINGS
+.
+With
+.Fl check
+and otherwise the same options,
+.Nm
+reads all settings and files, prints the values in effect as JSON, and exits.
+It opens no port and looks up no name,
+so it can be used while another server runs.
+It does not find out whether a port is taken,
+whether a name can be resolved,
+and whether the server may use port 53.
+Run it as the user of the server, because root can read every file.
+.Pp
+If something is wrong, it prints no JSON,
+but the same message as a real start,
+and its exit status is the same.
+The first option in the message is the one that it is about.
+Only the message about an argument too many has none.
+.Pa docs/server-flags.md
+in the source describes the names in the JSON.
+.Pp
+This needs v0.4.1.
+An older version does not know the option and ends with 2.
+.
+.
 .Sh EXIT STATUS
 .
 Unless a crash or a signal such as
@@ -449,9 +476,10 @@ was stopped by
 .Dv SIGTERM ,
 or the output of
 .Fl h ,
-.Fl v
-or
+.Fl v ,
 .Fl gen-key
+or
+.Fl check
 is complete.
 .It 78
 A setting is wrong: a flag, a value, or what is in a file.

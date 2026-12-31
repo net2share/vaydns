@@ -23,8 +23,110 @@
 | `-kcp-window-size N` | KCP send/receive window size in packets (0 = queue-size/2). Must be <= queue-size, and is at most 65535. A smaller one helps small requests beside downloads, see [Websites load slowly beside a download](tuning.md#websites-load-slowly-beside-a-download). | `0`        |
 | `-queue-overflow MODE` | Queue overflow behavior: `drop` (silent discard) or `block` (backpressure) | `drop`     |
 | `-log-level LEVEL`   | Log level: debug, info, warning, error                            | `info`     |
+| `-check`             | Check the settings and files, print the values in effect as JSON, and exit without opening a port, see [Checking the settings](#checking-the-settings) | —          |
 | `-v`                 | Print the version and exit                                        | —          |
 
 ## Connections of a session
 
 A session has at most 2048 connections at a time. One that the client has closed counts until the program behind the server has closed it too, at most about a minute. Only if the program has stopped reading in the middle of a large upload (about 4 MB with TCP, 0.4 MB with a Unix socket), it counts until the session ends. More are closed at once, the others go on, and the log says so.
+
+## Checking the settings
+
+With `-check` and otherwise the same flags, the server reads all settings and files and ends. It opens no port and looks up no name, so you can use it while another server runs, for example before an update or a restart:
+
+```sh
+vaydns-server -check -udp :53 -privkey-file server.key -domain t.example.com -upstream 127.0.0.1:8000
+```
+
+- **If everything is right,** it prints all that it knows as JSON and ends with `0`. Apart from `deprecated`, the names stay the same in later versions, but there can be more, so programs should ignore those that they do not know.
+- **If something is wrong,** it prints no JSON. As with a real start, the message is on standard error, and in some cases the help text follows, see [Exit codes](service.md#exit-codes). The [exit code](service.md#exit-codes) is that of a real start as well: `78`, or `1` if it could not read a file. The first flag in the message is the one that it is about. Only the message about an argument too many has no flag, and together with `-gen-key` there is only the help text.
+
+```json
+{
+  "version": "0.4.1",
+  "go_version": "go1.27.5",
+  "platform": "linux/amd64",
+  "public_key": "a4e09292b651c278b9772c569f5fa9bb13d906b46ab68c9df9dc2b4409f8a209",
+  "key_source": "file",
+  "privkey_file": "server.key",
+  "domains": ["t.example.com"],
+  "domain_count": 1,
+  "domain_file": "",
+  "shortest_domain": {
+    "name": "t.example.com",
+    "length": 13,
+    "query_bytes": 48,
+    "answer_bytes": {"a": 173, "aaaa": 491, "caa": 929, "cname": 145, "https": 929, "mx": 145, "ns": 145, "null": 929, "private": 929, "ptr": 145, "srv": 145, "txt": 929}
+  },
+  "longest_domain": {
+    "name": "t.example.com",
+    "length": 13,
+    "query_bytes": 48,
+    "answer_bytes": {"a": 173, "aaaa": 491, "caa": 929, "cname": 145, "https": 929, "mx": 145, "ns": 145, "null": 929, "private": 929, "ptr": 145, "srv": 145, "txt": 929}
+  },
+  "udp": ":53",
+  "tcp": ":53",
+  "upstream": "127.0.0.1:8000",
+  "fallback": "",
+  "mtu": 1232,
+  "idle_timeout": "10s",
+  "session_timeout": "20s",
+  "keepalive": "2s",
+  "queue_size": 512,
+  "kcp_window_size": 256,
+  "queue_overflow": "drop",
+  "log_level": "info",
+  "answer_bytes": {"a": 173, "aaaa": 491, "caa": 929, "cname": 145, "https": 929, "mx": 145, "ns": 145, "null": 929, "private": 929, "ptr": 145, "srv": 145, "txt": 929},
+  "limits": {
+    "min_mtu": 377,
+    "min_mtu_by_type": {"a": 730, "aaaa": 450, "caa": 383, "https": 383, "null": 376, "private": 376, "txt": 377},
+    "max_mtu": 4096,
+    "max_domain_length": 54,
+    "max_domain_file_bytes": 16384,
+    "min_queue_size": 32,
+    "max_kcp_window_size": 65535,
+    "max_pending_sessions": 256,
+    "handshake_timeout": "15s",
+    "upstream_dial_timeout": "30s",
+    "max_streams_per_session": 2048,
+    "max_tcp_connections": 512,
+    "tcp_idle_timeout": "30s",
+    "max_fallback_senders": 4096,
+    "fallback_idle_timeout": "2m0s",
+    "domain_file_interval": "1s",
+    "answer_ttl": "1m0s",
+    "max_message_bytes": 4096,
+    "udp_read_buffer_bytes": 131072
+  },
+  "deprecated": {"dnstt_compat": false, "clientid_size": [4, 2], "record_type": "all"},
+  "warnings": []
+}
+```
+
+| Name | Meaning |
+|---|---|
+| `version`, `go_version`, `platform` | The version of the server, the version of Go with which it was built, and the system and processor for which it was built |
+| those of flags, such as `mtu` | The value in effect, as the flag takes it. |
+| `public_key`, `key_source` | The key for the clients, and where the private key comes from: `file`, `flag`, or `new` if the server would make a new one at each start. Then `public_key` is empty. The private key is not in the output. |
+| `domains`, `domain_count` | The domains without repetitions. They are all from `domain_file`, if it is not empty. |
+| `shortest_domain`, `longest_domain` | What one of the domains allows if it is the only one: a longer domain leaves less room. With several of the same length, it is the first one. |
+| `query_bytes`, `answer_bytes` | The largest packet that fits into one query and into one answer, for clients with the default settings. 24 bytes of it are the header of KCP. `query_bytes` is `0` if they cannot use the domain. A record type is missing if they cannot use it with this `-mtu`, or because the domain is too long for it. The `answer_bytes` outside of the two domains is what is in effect: clients can use all domains, so the one with the least room counts, of those that can use the type. |
+| `session_timeout` | A session ends after this time without any packet from the client. Only while 4 MB of its data wait for the upstream, it has at least 5 minutes. |
+| `min_mtu`, `min_mtu_by_type` | With a smaller `-mtu`, the server does not start, or clients cannot use this type. For the types that are missing, `-mtu` does not matter. A number below `min_mtu`, as for `null` and `private`, counts only with `-record-type`: without it, the server needs room for `txt` as well. |
+| `max_mtu`, `max_kcp_window_size` | With a larger `-mtu` or `-kcp-window-size`, the server uses this value |
+| `max_domain_length` | The longest domain, in characters, for clients with the default settings |
+| `max_domain_file_bytes`, `min_queue_size` | The largest file for `-domain-file`, and the smallest `-queue-size` |
+| `max_streams_per_session` | Connections that a client can have open at the same time |
+| `max_message_bytes` | The largest DNS query that the server reads, as a whole message. `query_bytes` is only the packet in it. |
+| `handshake_timeout`, `upstream_dial_timeout` | How long a client has to connect, and how long the server tries to reach the upstream |
+| `tcp_idle_timeout`, `fallback_idle_timeout` | How long a resolver can keep a TCP connection without a query, and how long the server remembers a sender of other packets |
+| `domain_file_interval` | How often the server looks at the domain file |
+| `answer_ttl` | How long a resolver may keep an answer. The client puts random bytes into its empty queries, so that it gets no old answers. |
+| `max_pending_sessions`, `max_tcp_connections`, `max_fallback_senders` | Clients in their handshake, connections of resolvers, and senders of other packets at the same time. If there are more, an old one makes room. |
+| `udp_read_buffer_bytes` | What the server asks the system for. The system may allow less. |
+| `deprecated` | Three [deprecated](upgrading.md#moving-to-v05) flags. These names go away with v0.5, which ignores `-clientid-size`. `clientid_size` has all sizes that the server accepts, and `record_type` is `all` without the flag (with `-dnstt-compat`, `txt`). |
+| `warnings` | What a start would log as a warning, except for what only opening a port or looking up a name shows. There are also hints about addresses that cannot be right. The texts can change. |
+
+- **Run it as the user of the server,** for example with `sudo -u vaydns`. As root, it can read every file, also those that the server cannot.
+- It does not find out whether a port is taken, whether a name can be resolved, and whether the server may use port 53.
+- It needs v0.4.1. An older version does not know the flag and ends with `2`.
