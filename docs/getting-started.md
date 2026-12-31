@@ -88,7 +88,7 @@ For another way, replace `-udp 8.8.8.8:53`:
 | Way | Flag | Resolvers |
 | --- | ---- | --------- |
 | DNS over HTTPS (DoH), encrypted | `-doh https://dns.google/dns-query` | [curl wiki](https://github.com/curl/curl/wiki/DNS-over-HTTPS#publicly-available-servers) |
-| DNS over TLS (DoT), encrypted | `-dot dns.google:853` | [dnsprivacy.org](https://dnsprivacy.org/wiki/display/DP/DNS+Privacy+Public+Resolvers#DNSPrivacyPublicResolvers-DNS-over-TLS%28DoT%29), [dnsencryption.info](https://dnsencryption.info/imc19-doe.html) |
+| DNS over TLS (DoT), encrypted | `-dot dns.google:853` | [dnsprivacy.org](https://dnsprivacy.org/public_resolvers/#dns-over-tls-dot) |
 | DNS over TCP, if UDP does not work | `-tcp 8.8.8.8:53` | many of those for UDP |
 
 [Transport](client-flags.md#transport) says when to use which.
