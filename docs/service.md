@@ -1,4 +1,39 @@
-# Exit codes
+# Run the server with systemd
+
+An example of a unit for the server, `/etc/systemd/system/vaydns-server.service`:
+
+```ini
+[Unit]
+Description=VayDNS server
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=notify
+ExecStart=/usr/local/bin/vaydns-server -udp :53 -privkey-file /etc/vaydns/server.key -domain t.example.com -upstream 127.0.0.1:8000
+User=vaydns
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+Restart=always
+RestartSec=5
+RestartPreventExitStatus=78
+
+[Install]
+WantedBy=multi-user.target
+```
+
+- **`Type=notify`:** the server says when it is ready, that is, when its ports are open and all files are read. So `systemctl start` waits for that and shows an error if the server does not start. This needs v0.4.1. With an older version, leave the line out, or the start ends with a timeout.
+- **The user** has to be there, and must be able to read the key file, for example because it is the owner:
+
+  ```sh
+  sudo useradd --system vaydns
+  sudo chown vaydns /etc/vaydns/server.key
+  ```
+
+  Without the user, systemd says `status=217/USER`.
+- If you use `RestrictAddressFamilies`, it needs `AF_UNIX` as well, or the message does not get through.
+- `RestartPreventExitStatus=78`: see [Exit codes](#exit-codes).
+
+## Exit codes
 
 Unless a crash or a signal such as `Ctrl+C` ends them, both programs end with one of these:
 

@@ -76,7 +76,7 @@ For real use, the queries go through a public resolver. That needs a domain and 
 | [Getting started](docs/getting-started.md) | Download, keys, server, client and a first test |
 | [DNS setup](docs/dns-setup.md) | The DNS zone, several domains, port 53 |
 | [Docker](docs/docker.md) | The container image |
-| [Exit codes](docs/service.md) | How both programs end, for scripts and systemd |
+| [systemd](docs/service.md) | A unit for the server, and the exit codes of both programs |
 | [Proxies](docs/proxies.md) | HTTP, SOCKS, SSH and Tor behind the tunnel, and Unix sockets |
 | [Server flags](docs/server-flags.md), [client flags](docs/client-flags.md) | All settings, and what the client does by itself |
 | [Resolvers](docs/resolvers.md) | Limits of public resolvers, short names, record types |

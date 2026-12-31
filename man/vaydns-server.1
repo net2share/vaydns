@@ -464,6 +464,20 @@ a file cannot be read, a port is taken, or a name cannot be resolved at the mome
 Up to v0.4.0, a wrong setting was 1 as well, and a wrong flag 2.
 .
 .
+.Sh ENVIRONMENT
+.
+.Bl -tag -width NOTIFY_SOCKET
+.It Ev NOTIFY_SOCKET
+Set by
+.Xr systemd 1
+for a unit with
+.Li Type=notify .
+.Nm
+then says when it is ready, that is, when its ports are open and all files are read,
+and when it stops.
+.El
+.
+.
 .Sh EXAMPLES
 .
 Generate a keypair.
