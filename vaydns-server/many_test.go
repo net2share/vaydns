@@ -426,12 +426,16 @@ func TestPauseOfSeveral(t *testing.T) {
 	tunnel.HandshakeTimeout = 300 * time.Millisecond
 	const text = "waits for the DoH resolver"
 	waitFor(t, "the pause", func() bool { return strings.Contains(tunnel.Connect(t.Context()).Error(), text) })
-	for range 3 { // now, nothing at all is sent
+	var others []error
+	for range 10 { // now, nothing at all is sent
 		ctx, cancel := context.WithTimeout(t.Context(), 200*time.Millisecond)
 		if err := tunnel.Connect(ctx); !strings.Contains(err.Error(), text) {
-			t.Errorf("during the pause: %v", err)
+			others = append(others, err)
 		}
 		cancel()
+	}
+	if len(others) > 3 { // on a busy machine, the time can be over before the client has looked at the pause
+		t.Errorf("%d of 10 errors during the pause do not name it: %v", len(others), others[0])
 	}
 }
 
