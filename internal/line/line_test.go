@@ -23,7 +23,6 @@ func packet(cmd byte, una uint32, numbers ...uint32) (p []byte) {
 			seg = append(seg, make([]byte, full)...)
 			binary.LittleEndian.PutUint32(seg[20:], full)
 		}
-		binary.LittleEndian.PutUint32(seg[8:], uint32(time.Now().UnixMilli()))
 		binary.LittleEndian.PutUint32(seg[12:], number)
 		binary.LittleEndian.PutUint32(seg[16:], una)
 		p = append(p, seg...)
@@ -112,7 +111,7 @@ func TestRepeats(t *testing.T) {
 
 // While nothing waits, a copy takes nobody's place: it repairs a loss as soon as possible, and the message with it can bring an answer.
 // So small requests stay as fast as they are, and uploads that only the window of KCP limits. KCP passes on many packets at once, so
-// it says nothing when some of them are still there a moment later.
+// it says nothing when some of them are still there a moment later. A confirmed segment never goes again.
 func TestNothingWaits(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		l := newTestLine(t)
@@ -121,20 +120,20 @@ func TestNothingWaits(t *testing.T) {
 		l.pass(data(3), 0, false, "a copy while nothing waits")
 		l.pass(data(4), 0, false, "another one behind it")
 		l.leave(2)
-		l.Received(ack(0, 2, 3, 4), time.Now())
+		l.Received(ack(0, 2), time.Now())
 		l.Taken(2 * full)
 		time.Sleep(time.Second)
+		l.pass(data(2), 0, true, "a confirmed segment while nothing waits")
 		l.pass(data(3), 0, false, "a copy while KCP has more, but does not pass it on")
 		l.pass(data(5), 0, false, "a new segment")
 		time.Sleep(blink - 1)
 		l.pass(data(4), 0, false, "another copy a moment later")
 		l.pass(data(4), 0, true, "the same once more, while it waits")
 		time.Sleep(1)
-		l.pass(data(2), 0, true, "a copy when it takes longer")
 		l.leave(3)
 		l.pass(data(6), 0, false, "a new segment when all have left")
 		time.Sleep(blink - 1)
-		l.pass(data(2), 0, false, "a copy a moment after that")
+		l.pass(data(1), 0, false, "a copy a moment after that")
 	})
 }
 
@@ -143,74 +142,41 @@ func TestNothingWaits(t *testing.T) {
 func TestOvertaken(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		l := newTestLine(t)
-		l.send(0, 1)
-		time.Sleep(100 * time.Millisecond)
-		l.Received(ack(1, 0), time.Now()) // the path takes 100 ms, and up to 200 ms more
-		l.Taken(9 * full)
-		for i := range uint32(9) {
-			l.pass(data(1+i), 0, false, "a new segment")
-		}
-		for range 4 { // 1, 2, 3 and 4 leave one after the other
-			l.leave(1)
-			time.Sleep(20 * time.Millisecond)
-		}
-		time.Sleep(20 * time.Millisecond)
-		l.Received(ack(1, 2), time.Now())
-		l.pass(data(1), l.patience(timeout)-100*time.Millisecond, false, "a segment that one from 20 ms later has overtaken")
-		l.Received(ack(1, 3), time.Now())
-		l.pass(data(1), 0, false, "a segment that one from 40 ms later has overtaken")
-		l.queue = append(l.queue[len(l.queue)-1:], l.queue[:len(l.queue)-1]...)
-		l.leave(1) // it goes again
-		l.Received(ack(1, 4), time.Now())
-		l.pass(data(1), 0, true, "another copy, while the first one is still held back")
-		again := time.Now()
-		time.Sleep(time.Until(l.segments[1].held))
-		l.Received(ack(1, 1<<20), time.Now()) // nobody knows it
-		l.Received(allBefore(1), time.Now())
-		l.pass(data(1), l.patience(timeout)-time.Since(again), false, "the copy that was held back, after the other one has left")
-		l.leave(1) // 5
-		l.Received(ack(1, 5), time.Now())
-		l.pass(data(1), 0, false, "a copy that one from much later has overtaken")
-	})
-}
-
-// When confirmations have always taken the same time, a segment is lost soon after that time. The timeout of KCP is much longer.
-func TestPatience(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		l := newTestLine(t)
-		for number := range uint32(20) {
+		const last = 20 // before it, all are confirmed, each after 100 ms
+		for number := range uint32(last) {
 			l.send(number, 1)
 			time.Sleep(100 * time.Millisecond)
 			l.Received(ack(number+1, number), time.Now())
 		}
-		l.send(20, 1)
-		l.Taken(full)
-		l.pass(data(21), 0, false, "a new segment, which waits")
-		time.Sleep(20 * time.Millisecond)
-		l.pass(data(20), 105*time.Millisecond, false, "a copy 20 ms after the first one has left, with a path of 100 ms")
-	})
-}
-
-// When other packets fill the queue, more data may wait. Otherwise, only a few packets of it would get through in the time in which the
-// whole queue leaves.
-func TestRoomInLongQueue(t *testing.T) {
-	l := New(full)
-	l.Taken(maxWaiting * full)
-	for _, test := range []struct {
-		queued int
-		isFull bool
-	}{{0, true}, {maxWaiting, true}, {share * maxWaiting, true}, {share * (maxWaiting + 1), false}, {1000, false}, {20, true}} {
-		if l.Queued(test.queued); l.isFull() != test.isFull {
-			t.Errorf("with %d packets in the queue, 16 of them with data: full is %v", test.queued, !test.isFull)
+		l.Taken(9 * full)
+		for i := range uint32(9) {
+			l.pass(data(last+i), 0, false, "a new segment")
 		}
-	}
-	l.Queued(share * 100)
-	if l.Taken(83 * full); l.isFull() {
-		t.Error("no room for the 100th packet")
-	}
-	if l.Taken(full); !l.isFull() {
-		t.Error("room for more than 100 packets")
-	}
+		for range 4 { // the first ones leave one after the other
+			l.leave(1)
+			time.Sleep(20 * time.Millisecond)
+		}
+		time.Sleep(20 * time.Millisecond)
+		left := time.Now().Add(-100 * time.Millisecond)
+		l.Received(ack(last, last+1), time.Now())
+		l.pass(data(last), l.patience(0, timeout)-time.Since(left), false, "a segment that one from 20 ms later has overtaken")
+		l.Received(ack(last, last+2), time.Now())
+		l.pass(data(last), 0, false, "a segment that one from 40 ms later has overtaken")
+		l.queue = append(l.queue[len(l.queue)-1:], l.queue[:len(l.queue)-1]...)
+		l.leave(1) // it goes again
+		again := time.Now()
+		l.Received(ack(last, last+3), time.Now())
+		l.pass(data(last), 0, true, "another copy, while the first one is still held back")
+		time.Sleep(time.Until(l.segments[last].held))
+		l.Received(ack(last, 1<<20), time.Now()) // nobody knows it
+		l.Received(allBefore(last), time.Now())
+		l.pass(data(last), l.patience(0, timeout)-time.Since(again), false, "the copy that was held back, after the other one has left")
+		time.Sleep(100 * time.Millisecond)
+		l.leave(1) // last+4, clearly after the copy
+		time.Sleep(70 * time.Millisecond)
+		l.Received(ack(last, last+4), time.Now())
+		l.pass(data(last), 0, false, "a copy that one from much later has overtaken")
+	})
 }
 
 // If a segment has left twice, nobody knows which one was confirmed. So that says nothing about the path, nor about others.
@@ -220,17 +186,17 @@ func TestConfirmationOfCopies(t *testing.T) {
 		l.send(0, 3) // 0, 1 and 2 leave together
 		time.Sleep(100 * time.Millisecond)
 		l.Received(ack(1, 0), time.Now())
-		path := l.path
+		path := l.ways[0].path
 		l.pass(data(2), 0, false, "a copy while nothing waits")
 		l.leave(1)
 		l.Taken(full)
 		l.pass(data(3), 0, false, "a new segment")
 		time.Sleep(50 * time.Millisecond)
 		l.Received(ack(1, 2), time.Now())
-		if l.path != path {
-			t.Errorf("the path takes %v after the confirmation of a copy, and %v before", l.path, path)
+		if l.ways[0].path != path {
+			t.Errorf("the path takes %v after the confirmation of a copy, and %v before", l.ways[0].path, path)
 		}
-		l.pass(data(1), l.patience(timeout)-150*time.Millisecond, false, "a segment that only a copy has overtaken")
+		l.pass(data(1), l.patience(0, timeout)-150*time.Millisecond, false, "a segment that only a copy has overtaken")
 	})
 }
 
@@ -378,5 +344,315 @@ func TestLater(t *testing.T) {
 		if d := binary.LittleEndian.Uint32(later[at:]) - binary.LittleEndian.Uint32(p[at:]); d != 1500 {
 			t.Errorf("segment %d is %d ms later", i, d)
 		}
+	}
+}
+
+// A packet that something on the way drops every time goes again less and less often, but not as rarely as KCP would send it.
+func TestNext(t *testing.T) {
+	l := New(0)
+	now := time.Unix(1e9, 0)
+	l.Taken(2 * full)
+	p, other := data(0), data(1)
+	l.Check(p, now, time.Second, false)
+	l.Check(other, now, time.Second, false)
+	if wait := l.Next(p, time.Second); wait != 0 {
+		t.Errorf("a copy after %v of a packet that has never left", wait)
+	}
+	for i, expected := range []time.Duration{100, 200, 300, 400, 500, 600, 700, 800, 800, 800} {
+		l.Leaves(p, now)
+		if i == 0 {
+			l.Leaves(other, now)
+			l.Received(packet(kcp.IKCP_CMD_ACK, 0, 1), now.Add(10*time.Millisecond)) // a short way
+		}
+		if wait := l.Next(p, time.Second); wait != expected*time.Millisecond {
+			t.Errorf("the next copy after %v when it has left %d times, expected %v", wait, i+1, expected*time.Millisecond)
+		}
+		now = now.Add(time.Second)
+	}
+}
+
+// KCP can put a segment that waits already into a packet with another one that has to go. The first copy still has the same place: when
+// it leaves, those behind it have not left.
+func TestWaitsTwice(t *testing.T) {
+	l := New(0)
+	now := time.Unix(1e9, 0)
+	l.Taken(5 * full)
+	for number := range uint32(4) {
+		l.Check(data(number), now, time.Second, false)
+	}
+	now = now.Add(time.Second)
+	if _, useless := l.Check(append(data(0), data(4)...), now, time.Second, false); useless {
+		t.Fatal("a new segment is useless")
+	}
+	l.Leaves(data(0), now)
+	for number := uint32(1); number < 4; number++ {
+		if wait, useless := l.Check(data(number), now, time.Second, false); !useless {
+			t.Errorf("segment %d waits, and a copy of it may go after %v", number, wait)
+		}
+	}
+}
+
+// At the server, a few copies go at once if nothing waits, but only while some confirmations come nearly as soon as ever, and never when
+// the data is confirmed. That most are late says nothing: a resolver can be late at random.
+func TestForServer(t *testing.T) {
+	const ms = time.Millisecond
+	for _, test := range []struct {
+		name  string
+		first time.Duration
+		path  func(i int) time.Duration // the later ones
+		goes  int                       // how many copies
+	}{
+		{"always the same", 100 * ms, func(int) time.Duration { return 100 * ms }, fewWaiting},
+		{"a bit longer", 100 * ms, func(int) time.Duration { return 190 * ms }, fewWaiting},
+		{"most of them late", 100 * ms, func(i int) time.Duration { return time.Duration(100+i%20*50) * ms }, fewWaiting},
+		{"all of them late", 100 * ms, func(i int) time.Duration { return time.Duration(400+i%20*50) * ms }, 0},
+		{"the first one very soon", ms, func(int) time.Duration { return 50 * ms }, fewWaiting},
+		{"the first one very soon, the others late", ms, func(int) time.Duration { return 300 * ms }, 0},
+	} {
+		synctest.Test(t, func(t *testing.T) {
+			l := &testLine{ForServer(), t, nil}
+			const before, segments = 3 * recent, 100
+			for number := range uint32(before) {
+				l.send(number, 1)
+				if number == 0 {
+					time.Sleep(test.first)
+				} else {
+					time.Sleep(test.path(int(number)))
+				}
+				l.Received(ack(number+1, number), time.Now())
+			}
+			l.pass(data(5), 0, true, "a confirmed segment")
+			l.send(before, segments)
+			time.Sleep(test.path(1))
+			l.Received(ack(before, before+1), time.Now())
+			l.pass(data(before+1), 0, true, "one behind the first that is missing")
+			goes := 0
+			for number := range uint32(segments) {
+				p := data(before + number)
+				if wait, useless := l.Check(p, time.Now(), time.Minute, len(l.queue) == 0); wait == 0 && !useless {
+					l.queue = append(l.queue, p)
+					goes++
+				}
+			}
+			if goes != test.goes {
+				t.Errorf("%s: %d copies go at once, expected %d", test.name, goes, test.goes)
+			}
+			if l.isFull() {
+				t.Error("no room")
+			}
+		})
+	}
+}
+
+// A confirmation that has waited for the end of an outage says nothing about the path.
+func TestMeasureAfterSilence(t *testing.T) {
+	for _, outage := range []time.Duration{silence - time.Second, time.Minute} {
+		synctest.Test(t, func(t *testing.T) {
+			l := newTestLine(t)
+			for number := range uint32(20) {
+				l.send(number, 1)
+				time.Sleep(100 * time.Millisecond)
+				l.Received(ack(number+1, number), time.Now())
+			}
+			path, spread := l.ways[0].path, l.ways[0].spread
+			l.send(20, 2)
+			time.Sleep(outage)
+			l.Received(ack(20, 20), time.Now())
+			l.Received(ack(22, 21), time.Now())
+			if changed := l.ways[0].path != path || l.ways[0].spread != spread; changed != (outage < silence) {
+				t.Errorf("an outage of %v: the path takes %v and varies by %v, before %v and %v", outage, l.ways[0].path, l.ways[0].spread, path, spread)
+			}
+			l.send(22, 1)
+			time.Sleep(200 * time.Millisecond)
+			l.Received(ack(23, 22), time.Now())
+			if outage > silence && l.ways[0].path <= path {
+				t.Error("no measurement after the outage")
+			}
+		})
+	}
+}
+
+// Between two keepalives of an idle session, nothing comes for a long time. We still notice that the path takes longer than before.
+func TestMeasureIdleSession(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		l := newTestLine(t)
+		for number := range uint32(40) {
+			took := 60 * time.Millisecond
+			if number >= 10 {
+				took *= 10
+			}
+			l.send(number, 1)
+			time.Sleep(took)
+			l.Received(ack(number+1, number), time.Now())
+			time.Sleep(4 * silence)
+		}
+		if path := l.ways[0].path; path < 550*time.Millisecond || path > 600*time.Millisecond {
+			t.Errorf("the path takes %v, expected nearly 600 ms", path)
+		}
+	})
+}
+
+// If a resolver is late at random, later segments overtake others all the time. At the server, none is lost for that reason.
+func TestLateAtRandom(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		l := &testLine{ForServer(), t, nil}
+		for number := range uint32(20) {
+			l.send(number, 1)
+			time.Sleep(time.Duration(300+number%7*100) * time.Millisecond)
+			l.Received(ack(number+1, number), time.Now())
+		}
+		l.send(20, 1)
+		time.Sleep(250 * time.Millisecond) // more than a quarter of the average
+		l.send(21, 20)
+		l.pass(data(41), 0, false, "a new segment, which waits")
+		time.Sleep(300 * time.Millisecond)
+		l.Received(ack(20, 25), time.Now())
+		begin := time.Now()
+		for { // the held copy comes to Check again and again
+			wait, useless := l.Check(data(20), time.Now(), time.Minute, false)
+			if useless {
+				t.Fatal("the copy is useless")
+			}
+			if wait == 0 {
+				break
+			}
+			time.Sleep(wait)
+		}
+		if waited := time.Since(begin); waited < 300*time.Millisecond {
+			t.Errorf("a copy goes after %v", waited)
+		}
+	})
+}
+
+// A copy that is held back at the server, because new data waits, goes as soon as the line is empty. KCP would pass it on again only after
+// its timeout.
+func TestHeldCopyWhenLineIsEmpty(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		l := &testLine{ForServer(), t, nil}
+		for number := range uint32(20) {
+			l.send(number, 1)
+			time.Sleep(time.Duration(100+number%5*200) * time.Millisecond) // so the wait for a confirmation is long
+			l.Received(ack(number+1, number), time.Now())
+		}
+		l.send(20, 1)
+		for number := range uint32(20) {
+			l.pass(data(21+number), 0, false, "a new segment, which waits")
+		}
+		time.Sleep(20 * time.Millisecond)
+		wait, useless := l.Check(data(20), time.Now(), time.Minute, false)
+		if useless || wait == 0 || wait > 100*time.Millisecond {
+			t.Fatalf("a copy while new data waits: after %v, useless %v", wait, useless)
+		}
+		l.leave(20)
+		time.Sleep(wait)
+		l.pass(data(20), 0, false, "the same copy when nothing waits")
+	})
+}
+
+// If KCP has passed on a copy while the first one waited, that copy was dropped. Then we have to look ourselves whether the first one has
+// arrived, once each time that it leaves.
+func TestLook(t *testing.T) {
+	for _, new := range []func() *Line{ForServer, func() *Line { return New(full) }} {
+		synctest.Test(t, func(t *testing.T) {
+			l := &testLine{new(), t, nil}
+			look := func(number uint32, expectedWait time.Duration, expected bool, when string) {
+				t.Helper()
+				if wait, ok := l.Look(data(number)); wait != expectedWait || ok != expected {
+					t.Errorf("%s: look: %v, after %v; expected %v, %v", when, ok, wait, expected, expectedWait)
+				}
+			}
+			for number := range uint32(3) {
+				l.pass(data(number), 0, false, "a new segment")
+			}
+			time.Sleep(20 * time.Millisecond)
+			l.pass(data(1), 0, true, "a copy while it waits")
+			l.leave(2)
+			look(0, 0, false, "nothing was dropped")
+			look(1, 0, true, "a dropped copy, and the path is not known")
+			look(1, 0, false, "the same once more")
+			time.Sleep(100 * time.Millisecond)
+			l.Received(ack(0, 0), time.Now())
+			l.pass(data(2), 0, true, "a copy while it waits")
+			l.leave(1)
+			look(2, 100*time.Millisecond, true, "a dropped copy")
+		})
+	}
+}
+
+// The server measures the time of a copy, too, and with the right one: the confirmation has the time that was written into it. The client
+// measures only what has left once.
+func TestMeasureCopies(t *testing.T) {
+	for name, new := range map[string]func() *Line{"server": ForServer, "client": func() *Line { return New(full) }} {
+		synctest.Test(t, func(t *testing.T) {
+			l := &testLine{new(), t, nil}
+			at := func(p []byte, written uint32) []byte { binary.LittleEndian.PutUint32(p[8:], written); return p }
+			for number := range uint32(20) {
+				l.send(number, 1)
+				time.Sleep(100 * time.Millisecond)
+				l.Received(ack(number+1, number), time.Now())
+			}
+			before := l.ways[0].path
+			l.pass(at(data(20), 1), 0, false, "a new segment")
+			l.leave(1)
+			time.Sleep(time.Second)
+			l.pass(at(data(20), 2), 0, false, "a copy")
+			l.leave(1)
+			time.Sleep(100 * time.Millisecond)
+			l.Received(at(ack(21, 20), 1), time.Now()) // for the first one, after 1.1 s
+			if longer := l.ways[0].path > before+100*time.Millisecond; longer != (name == "server") {
+				t.Errorf("%s: the path takes %v after a late confirmation, and %v before", name, l.ways[0].path, before)
+			}
+		})
+	}
+}
+
+// Packets without data do not count as waiting: when one leaves, nobody says it.
+func TestWithoutData(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		l := &testLine{ForServer(), t, nil}
+		l.send(0, 1)
+		for range 2 * fewWaiting {
+			l.pass(allBefore(0), 0, false, "a packet without data")
+		}
+		l.pass(data(0), 0, false, "a copy behind packets without data")
+	})
+}
+
+// When confirmations have always taken the same time, a segment is lost soon after that time. The timeout of KCP is much longer.
+func TestPatience(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		l := newTestLine(t)
+		for number := range uint32(20) {
+			l.send(number, 1)
+			time.Sleep(100 * time.Millisecond)
+			l.Received(ack(number+1, number), time.Now())
+		}
+		l.send(20, 1)
+		l.Taken(full)
+		l.pass(data(21), 0, false, "a new segment, which waits")
+		time.Sleep(20 * time.Millisecond)
+		l.pass(data(20), 105*time.Millisecond, false, "a copy 20 ms after the first one has left, with a path of 100 ms")
+	})
+}
+
+// When other packets fill the queue, more data may wait. Otherwise, only a few packets of it would get through in the time in which the
+// whole queue leaves.
+func TestRoomInLongQueue(t *testing.T) {
+	l := New(full)
+	l.Taken(maxWaiting * full)
+	for _, test := range []struct {
+		queued int
+		isFull bool
+	}{{0, true}, {maxWaiting, true}, {share * maxWaiting, true}, {share * (maxWaiting + 1), false}, {1000, false}, {20, true}} {
+		if l.Queued(test.queued); l.isFull() != test.isFull {
+			t.Errorf("with %d packets in the queue, 16 of them with data: full is %v", test.queued, !test.isFull)
+		}
+	}
+	l.Queued(share * 100)
+	if l.Taken(83 * full); l.isFull() {
+		t.Error("no room for the 100th packet")
+	}
+	if l.Taken(full); !l.isFull() {
+		t.Error("room for more than 100 packets")
 	}
 }

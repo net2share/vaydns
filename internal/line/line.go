@@ -27,6 +27,29 @@ const maxWaiting = 16
 // share is which part of the packets in a long queue may have data, as one of so many.
 const share = 2
 
+// fewWaiting is how many packets with data may wait at the server while copies still go at once: about as many as a small page has. KCP
+// can repeat a hundred segments in one moment, and new data would have to wait behind all of them.
+const fewWaiting = 24
+
+// recent is how many confirmations isFast looks at. In a blackout, a resolver can send most answers late at random, so there have to be
+// enough that one of them was on time.
+const recent = 32
+
+// nearly is how much longer than twice the shortest time a confirmation may take and still counts as soon. If the shortest one is very
+// short, that says nothing about the others.
+const nearly = 100 * time.Millisecond
+
+// silence is after how long without anything from the other side we do not measure with what left so long ago. After an outage, a
+// confirmation can come that has waited for all of it, and the outage would count as the time that the path takes. But an idle session can
+// also be silent for so long between two keepalives.
+const silence = 5 * time.Second
+
+// The waits of Next get longer up to maxNext times the first one, which is at least leastNext, as that of KCP.
+const (
+	maxNext   = 8
+	leastNext = 100 * time.Millisecond
+)
+
 // blink is how long something has to wait before we take it for a sign that there are not enough messages. KCP passes on many packets
 // at once, and it takes a moment until all have left.
 const blink = 10 * time.Millisecond
@@ -34,23 +57,37 @@ const blink = 10 * time.Millisecond
 // Line is for one direction of a session. KCP numbers its segments in the order in which it passes them on, and they have to
 // leave in the same order.
 type Line struct {
-	segment int           // bytes in a full segment, or 0 without a limit for what waits
-	room    chan struct{} // gets a value when something has left
+	segment  int           // bytes in a full segment, or 0 without a limit for what waits
+	room     chan struct{} // gets a value when something has left
+	isServer bool          // see ForServer
 
-	mu      sync.Mutex
-	waiting int       // bytes that KCP has taken, and that have not left yet
-	passed  uint32    // the number of the next segment that KCP passes on for the first time
-	left    uint32    // the same for the next one that leaves
-	free    time.Time // when these two were the same the last time
-	queued  int       // see Queued
-	places  int64     // how many packets have got a place in the line
-	gone    int64     // the last place whose packet has left or was lost, as those before it
+	mu                sync.Mutex
+	waiting           int       // bytes that KCP has taken, and that have not left yet
+	passed            uint32    // the number of the next segment that KCP passes on for the first time
+	left              uint32    // the same for the next one that leaves
+	free              time.Time // when these two were the same the last time
+	queued            int       // see Queued
+	places            int64     // how many packets with data have got a place in the line
+	gone              int64     // the last place whose packet has left or was lost, as those before it
+	fronts, frontGone int64     // the same for those that go before the line, see ToFront
 
 	segments map[uint32]state // those from first on that KCP has passed on
 	first    uint32           // the other side has confirmed all before this one
 
+	heard, back time.Time // when the last packet of the other side came, and the first one after the last silence
+
+	ways []way // at least one
+}
+
+// way is one of several on which segments leave at the same time, because the other side uses more than one resolver. Each takes a time
+// of its own. A confirmation can come back on another one, so what we measure is a mixture, and varies more.
+type way struct {
 	path, spread time.Duration // how long a confirmation takes after a segment has left, on average, and how much that varies
 	newest       time.Time     // when the one has left that is the last of the confirmed ones
+
+	fastest  time.Duration    // the shortest time of all
+	lately   [2]time.Duration // the shortest one of the last recent confirmations, and of so many before them
+	measured int              // how many are in the first one
 }
 
 // state is what happened to a segment. Until it is confirmed, it is in one of these states:
@@ -64,12 +101,34 @@ type state struct {
 	held      time.Time // when the copy that is held back comes to Check again
 	at        time.Time // when it has left last
 	times     int       // how often it has
+	copies    [4]copied // the last times, see copied
+	way       int       // and on which way last
+	front     int64     // as place, but before the line
 	confirmed bool
+	dropped   bool // whether KCP has passed it on again while it waited, see Look
+}
+
+// copied is one time that a segment has left. The other side sends the time that KCP has written into it back with the confirmation, so we
+// know to which copy that belongs. If the server measured only segments that have left once, the slow ones would be missing, because they
+// get a copy. Then the path would seem shorter, and even more would get one. The client does so: it has few copies.
+type copied struct {
+	written uint32
+	at      time.Time
+	way     int
 }
 
 // New returns the line of a new session. segment is how much data a packet of KCP has at most, or 0: then Wait does not wait.
 func New(segment int) *Line {
-	return &Line{segment: segment, room: make(chan struct{}, 1), segments: make(map[uint32]state)}
+	return &Line{segment: segment, room: make(chan struct{}, 1), segments: make(map[uint32]state), ways: make([]way, 1)}
+}
+
+// ForServer returns the line of a new session at the server. There, a copy costs something also when nothing waits: the client needs a
+// query to confirm it. With few queries per second, confirmations wait there already, and small requests behind them. So copies go at
+// once only while some confirmations come nearly as soon as ever, and never those of confirmed data. Wait does not wait.
+func ForServer() *Line {
+	l := New(0)
+	l.isServer = true
+	return l
 }
 
 // Queued is for the number of packets in the queue, with those that have no data. In a download with few queries per second, there can be
@@ -92,8 +151,8 @@ func (l *Line) Taken(bytes int) {
 // Otherwise, call Check again after wait: until then, the confirmation can still come. Without a wait, put it into the line. If that
 // has no room, do not call Check.
 //
-// When packets do not have to wait for messages, all can go at once: a copy takes nobody's place, it repairs a loss as soon as possible,
-// and the message with it can bring an answer.
+// When packets do not have to wait for messages, those of the client can all go at once: a copy takes nobody's place, it repairs a loss as
+// soon as possible, and the message with it can bring an answer.
 //
 // timeout is that of KCP, and the longest wait. isEmpty is whether no packet is in the line. Then what has not left was lost there.
 func (l *Line) Check(p []byte, now time.Time, timeout time.Duration, isEmpty bool) (wait time.Duration, useless bool) {
@@ -103,33 +162,44 @@ func (l *Line) Check(p []byte, now time.Time, timeout time.Duration, isEmpty boo
 		l.free = now
 	}
 	if isEmpty {
-		l.gone = l.places
+		l.gone, l.frontGone = l.places, l.fronts
 	}
 	atOnce := isEmpty || now.Sub(l.free) < blink
+	if l.isServer {
+		atOnce = atOnce && l.places-l.gone+l.fronts-l.frontGone < fewWaiting
+	}
 	useless, wait = true, timeout
+	hasData := false
 	for seg := range kcpcheck.Segments(p) {
 		number := binary.LittleEndian.Uint32(seg[kcp.IKCP_SN_OFFSET:])
 		s := l.segments[number]
+		hasData = hasData || seg[4] == kcp.IKCP_CMD_PUSH
 		switch {
 		case seg[4] != kcp.IKCP_CMD_PUSH:
 			wait, useless = 0, false
 		case int32(number-l.passed) >= 0: // new
 			l.passed = number + 1
 			wait, useless = 0, false
-		case s.place > l.gone: // it waits
-		case atOnce:
-			wait, useless = 0, false
+		case s.place > l.gone || s.front > l.frontGone: // it waits
+			s.dropped = true
+			l.segments[number] = s
 		case int32(number-l.first) < 0 || s.confirmed:
-		case s.at.Add(l.path / 4).Before(l.newest): // one that has left later has overtaken it by far
+		case atOnce && (!l.isServer || l.ways[s.way].isFast()):
+			wait, useless = 0, false
+		case len(l.ways) == 1 && s.at.Add(l.byFar()).Before(l.ways[0].newest): // one that has left later has overtaken it by far
 			wait, useless = 0, false
 		case !now.Before(s.held): // otherwise, there is a copy already that is held back
-			wait, useless = min(wait, max(s.at.Add(l.patience(timeout)).Sub(now), 0)), false
+			wait, useless = min(wait, max(s.at.Add(l.patience(s.way, timeout)).Sub(now), 0)), false
 		}
 	}
 	if useless {
 		return 0, true
 	}
-	if wait == 0 {
+	if l.isServer && wait > 0 {
+		// Look again soon: KCP passes on no other copy before its timeout, but the line can be empty by then, or the segment overtaken.
+		wait = min(wait, max(l.ways[0].path/8, blink))
+	}
+	if wait == 0 && hasData {
 		l.places++
 	}
 	for seg := range kcpcheck.Segments(p) {
@@ -141,26 +211,132 @@ func (l *Line) Check(p []byte, now time.Time, timeout time.Duration, isEmpty boo
 		if wait > 0 {
 			s.held = now.Add(wait)
 		} else {
-			s.place = l.places
+			if s.place <= l.gone { // else it waits already, and comes once more in a packet with another one
+				s.place = l.places
+			}
 		}
 		l.segments[number] = s
 	}
 	return wait, false
 }
 
+// Repeats returns whether KCP has passed on a segment of p before.
+func (l *Line) Repeats(p []byte) bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	for seg := range kcpcheck.Segments(p) {
+		if seg[4] == kcp.IKCP_CMD_PUSH && int32(binary.LittleEndian.Uint32(seg[kcp.IKCP_SN_OFFSET:])-l.passed) < 0 {
+			return true
+		}
+	}
+	return false
+}
+
+// byFar is by how much a later segment must have overtaken another one, if there is only one way, so that this one was lost. A resolver
+// that is late at random changes the order all the time, and what it needs more for some is in spread.
+func (l *Line) byFar() time.Duration {
+	return max(l.ways[0].path/4, 2*l.ways[0].spread)
+}
+
 // patience is how long to wait for a confirmation before a segment counts as lost, if nothing that has left later is confirmed. As in
 // RFC 8985 (RACK), segments that have only overtaken each other are not lost.
-func (l *Line) patience(timeout time.Duration) time.Duration {
-	if l.path == 0 { // not measured yet
+//
+// With several ways, those on the longer one are always overtaken. So then only the time of the own way counts. For a way that is not
+// measured yet, that is the time of the slowest one.
+func (l *Line) patience(way int, timeout time.Duration) time.Duration {
+	longest := time.Duration(0)
+	for i, w := range l.ways {
+		if w.path == 0 { // not measured yet
+			continue
+		}
+		d := w.path + max(w.path/4, 4*w.spread)
+		if i == way {
+			return min(d, timeout)
+		}
+		longest = max(longest, d)
+	}
+	if longest == 0 {
 		return timeout
 	}
-	return min(l.path+max(l.path/4, 4*l.spread), timeout)
+	return min(longest, timeout)
+}
+
+// Look is for a packet after Leaves, if somebody still has it. If ok, call Check for it once more after wait. While the packet waited, Check
+// has dropped the copies that KCP passed on, and KCP may take very long until the next one: its timeout contains the time in the line, and
+// gets longer after each copy. So if the packet gets lost now, nobody else would repeat it soon.
+func (l *Line) Look(p []byte) (wait time.Duration, ok bool) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	for seg := range kcpcheck.Segments(p) {
+		number := binary.LittleEndian.Uint32(seg[kcp.IKCP_SN_OFFSET:])
+		if s := l.segments[number]; seg[4] == kcp.IKCP_CMD_PUSH && s.dropped {
+			s.dropped = false
+			l.segments[number] = s
+			wait, ok = max(wait, l.ways[s.way].path), true
+		}
+	}
+	return wait, ok
+}
+
+// Next is for a packet that was lost, after its next copy has got a place. It returns when to call Check for one more, or 0 if it has not
+// left yet. This one can get lost as well, and KCP notices only the first time early that something was lost. Some networks drop a packet
+// every time, so the wait gets longer. But it goes on: if 40 of 100 answers get lost, some packets need a dozen copies, and KCP can take a
+// minute for each. Clients end the session before that.
+func (l *Line) Next(p []byte, timeout time.Duration) time.Duration {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	times, longest := 0, time.Duration(0)
+	for seg := range kcpcheck.Segments(p) {
+		if seg[4] == kcp.IKCP_CMD_PUSH {
+			times = max(times, l.segments[binary.LittleEndian.Uint32(seg[kcp.IKCP_SN_OFFSET:])].times)
+		}
+	}
+	if times == 0 {
+		return 0
+	}
+	for i := range l.ways {
+		longest = max(longest, l.patience(i, timeout))
+	}
+	return time.Duration(min(times, maxNext)) * max(longest, leastNext)
+}
+
+// ToFront is for a packet that Check has let pass. If all its data has left before, it was lost, and the other side cannot use the later
+// data without it. Then ToFront returns true, and the packet has to leave before the line.
+func (l *Line) ToFront(p []byte) bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	hasData := false
+	for seg := range kcpcheck.Segments(p) {
+		if seg[4] == kcp.IKCP_CMD_PUSH {
+			if hasData = true; int32(binary.LittleEndian.Uint32(seg[kcp.IKCP_SN_OFFSET:])-l.left) >= 0 {
+				return false
+			}
+		}
+	}
+	if !hasData {
+		return false
+	}
+	l.fronts++
+	for seg := range kcpcheck.Segments(p) {
+		number := binary.LittleEndian.Uint32(seg[kcp.IKCP_SN_OFFSET:])
+		if s, ok := l.segments[number]; ok && seg[4] == kcp.IKCP_CMD_PUSH {
+			s.front, s.place = l.fronts, 0
+			l.segments[number] = s
+		}
+	}
+	return true
 }
 
 // Leaves is for a packet that gets a message.
-func (l *Line) Leaves(p []byte, now time.Time) {
+func (l *Line) Leaves(p []byte, now time.Time) { l.LeavesBy(p, now, 0) }
+
+// LeavesBy is the same if there are several ways. They have small numbers from 0 on.
+func (l *Line) LeavesBy(p []byte, now time.Time, by int) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
+	for by >= len(l.ways) {
+		l.ways = append(l.ways, way{})
+	}
 	for seg := range kcpcheck.Segments(p) {
 		number := binary.LittleEndian.Uint32(seg[kcp.IKCP_SN_OFFSET:])
 		if seg[4] != kcp.IKCP_CMD_PUSH || int32(number-l.first) < 0 {
@@ -172,8 +348,9 @@ func (l *Line) Leaves(p []byte, now time.Time) {
 			l.left = number + 1
 		}
 		s := l.segments[number]
-		l.gone = max(l.gone, s.place)
-		s.at, s.times = now, s.times+1
+		l.gone, l.frontGone = max(l.gone, s.place), max(l.frontGone, s.front)
+		s.copies[s.times%len(s.copies)] = copied{binary.LittleEndian.Uint32(seg[8:]), now, by}
+		s.at, s.times, s.way = now, s.times+1, by
 		l.segments[number] = s
 	}
 	if l.passed == l.left {
@@ -189,12 +366,18 @@ func (l *Line) Leaves(p []byte, now time.Time) {
 func (l *Line) Received(p []byte, now time.Time) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
+	if !l.heard.IsZero() && now.Sub(l.heard) > silence {
+		l.back = now
+	}
+	l.heard = now
 	for seg := range kcpcheck.Segments(p) {
 		if number := binary.LittleEndian.Uint32(seg[kcp.IKCP_SN_OFFSET:]); seg[4] == kcp.IKCP_CMD_ACK {
 			if s, ok := l.segments[number]; ok && s.times > 0 && !s.confirmed {
-				l.confirm(s)
-				if s.times == 1 {
-					l.measure(now.Sub(s.at))
+				for _, c := range s.copies[:min(s.times, len(s.copies))] {
+					if c.written == binary.LittleEndian.Uint32(seg[8:]) && (l.isServer || s.times == 1) {
+						l.ways[c.way].confirm(c.at, now, !c.at.Before(l.back) || now.Sub(c.at) < silence)
+						break
+					}
 				}
 				s.confirmed = true
 				l.segments[number] = s
@@ -210,21 +393,33 @@ func (l *Line) Received(p []byte, now time.Time) {
 	}
 }
 
-// confirm is for a segment that the other side has. If it has left more than once, nobody knows which one was confirmed.
-func (l *Line) confirm(s state) {
-	if s.times == 1 && s.at.After(l.newest) {
-		l.newest = s.at
+// confirm is for a segment that has left at that time and is confirmed now.
+func (w *way) confirm(left, now time.Time, measure bool) {
+	if measure {
+		w.measure(now.Sub(left))
+	}
+	if left.After(w.newest) {
+		w.newest = left
 	}
 }
 
+// isFast returns whether confirmations do not wait at the client, or nothing is known yet. If many wait there, all of them are late, by
+// seconds. If only the resolver is late with some, others are nearly as soon as ever.
+func (w *way) isFast() bool { return min(w.lately[0], w.lately[1]) <= 2*w.fastest+nearly }
+
 // measure is as in RFC 6298.
-func (l *Line) measure(took time.Duration) {
-	if l.path == 0 {
-		l.path, l.spread = max(took, 1), took/2
+func (w *way) measure(took time.Duration) {
+	if w.path == 0 {
+		w.path, w.spread, w.fastest, w.lately = max(took, 1), took/2, took, [2]time.Duration{took, took}
 		return
 	}
-	l.spread += ((took - l.path).Abs() - l.spread) / 4
-	l.path += (took - l.path) / 8
+	w.spread += ((took - w.path).Abs() - w.spread) / 4
+	w.path += (took - w.path) / 8
+	w.fastest = min(w.fastest, took)
+	if w.measured++; w.measured == recent {
+		w.measured, w.lately = 0, [2]time.Duration{took, w.lately[0]}
+	}
+	w.lately[0] = min(w.lately[0], took)
 }
 
 func (l *Line) isFull() bool {
