@@ -273,7 +273,8 @@ type utlsRoundTripper struct {
 	config    *utls.Config
 	innerLock sync.Mutex
 	inner     http.RoundTripper
-	plain     http.RoundTripper // for URLs without TLS, and without a fingerprint
+	first     atomic.Pointer[utls.UConn] // the connection from before inner, until inner asks for it
+	plain     http.RoundTripper          // for URLs without TLS, and without a fingerprint
 
 	dialContext dialFunc                 // makes the TCP connections for inner
 	newPlain    func() http.RoundTripper // makes plain
@@ -376,6 +377,9 @@ func (rt *utlsRoundTripper) CloseIdleConnections() {
 	rt.innerLock.Lock()
 	inner := rt.inner
 	rt.innerLock.Unlock()
+	if first := rt.first.Swap(nil); first != nil { // its request ended before inner asked for it
+		first.Close()
+	}
 	for _, tr := range []http.RoundTripper{inner, rt.plain} {
 		if tr, ok := tr.(interface{ CloseIdleConnections() }); ok {
 			tr.CloseIdleConnections()
@@ -400,18 +404,13 @@ func (rt *utlsRoundTripper) makeRoundTripper(req *http.Request) (http.RoundTripp
 
 	// Peek at the ALPN-negotiated protocol.
 	protocol := bootstrapConn.ConnectionState().NegotiatedProtocol
+	rt.first.Store(bootstrapConn)
 
-	// Protects bootstrapConn.
-	var lock sync.Mutex
 	// This is the callback for future dials done by the inner
 	// http.Transport or http2.Transport.
 	dialTLSContext := func(ctx context.Context, network, addr string) (net.Conn, error) {
 		// On the first dial, reuse bootstrapConn.
-		lock.Lock()
-		first := bootstrapConn
-		bootstrapConn = nil
-		lock.Unlock()
-		if first != nil {
+		if first := rt.first.Swap(nil); first != nil {
 			return first, nil
 		}
 
