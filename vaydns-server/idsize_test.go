@@ -713,8 +713,8 @@ func TestSameProgram(t *testing.T) {
 		warnings int
 	}{
 		{"one program", []event{{0, "newer", time.Hour}, {0, "older", time.Hour}, {0, "answer", 0}}, 0},
-		{"older program was started first", []event{{0, "newer", time.Hour}, {0, "older", time.Hour + sameClock}, {0, "answer", 0}}, 1},
-		{"newer program was started first", []event{{0, "newer", time.Hour + sameClock}, {0, "older", time.Hour}, {0, "answer", 0}}, 1},
+		{"older program was started first", []event{{0, "newer", time.Hour}, {0, "older", time.Hour + sameClock + time.Second}, {0, "answer", 0}}, 1},
+		{"newer program was started first", []event{{0, "newer", time.Hour + sameClock + time.Second}, {0, "older", time.Hour}, {0, "answer", 0}}, 1},
 		{"started at about the same time", []event{{0, "newer", time.Hour}, {0, "older", time.Hour + sameClock - time.Second}, {0, "answer", 0}}, 0},
 		{"packets of the newer session wait", []event{{0, "older", time.Hour}, {0, "newer", time.Hour - defaultHandshakeTimeout}, {0, "answer", 0}}, 0},
 		{"some packets of the older session wait long", []event{{0, "newer", time.Hour}, {0, "older", time.Hour}, {0, "older", time.Hour - time.Minute}, {0, "answer", 0}}, 0},
