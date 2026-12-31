@@ -1480,6 +1480,11 @@ func sendLoop(dnsConn net.PacketConn, paths *clientPaths, ttConn *turbotunnel.Qu
 				if int(uint16(len(p))) != len(p) {
 					panic(len(p))
 				}
+				alone := sessions.goesAlone(p, rec.ClientID)
+				if alone && payload.Len() > 0 {
+					ttConn.Stash(p, rec.ClientID)
+					break
+				}
 				length := payload.Len()
 				payload.Write(binary.BigEndian.AppendUint16(payload.AvailableBuffer(), uint16(len(p))))
 				payload.Write(p)
@@ -1495,6 +1500,9 @@ func sendLoop(dnsConn net.PacketConn, paths *clientPaths, ttConn *turbotunnel.Qu
 					break
 				}
 				sessionPacketConn{ttConn, sessions}.left(p, rec.ClientID, rec.Addr)
+				if alone {
+					break
+				}
 			}
 			timer.Stop()
 			rec.Answer.payload = bytes.Clone(payload.Bytes()) // without spare capacity
