@@ -25,6 +25,7 @@ import (
 
 	"github.com/net2share/vaydns/client"
 	"github.com/net2share/vaydns/dns"
+	"github.com/net2share/vaydns/internal/process"
 	"github.com/net2share/vaydns/internal/settingstest"
 	"github.com/net2share/vaydns/turbotunnel"
 	log "github.com/sirupsen/logrus"
@@ -112,7 +113,7 @@ func runUntil(t *testing.T, text string, args ...string) (output string, status 
 const listening = "listening on" // logged after all checks
 
 // The program refuses all that the library refuses, and what it has never accepted itself,
-// with status 1 and before it opens a port.
+// with the status for wrong settings and before it opens a port.
 func TestSettings(t *testing.T) {
 	for _, test := range settingstest.Settings {
 		if test.Args == nil {
@@ -126,7 +127,7 @@ func TestSettings(t *testing.T) {
 				expected = strings.Replace(expected, "-udp", test.Args[i], 1)
 			}
 			if test.Err == "" && !started ||
-				test.Err != "" && (started || status != 1 || !strings.Contains(strings.ToLower(output), strings.ToLower(expected))) {
+				test.Err != "" && (started || status != process.ExitConfig || !strings.Contains(strings.ToLower(output), strings.ToLower(expected))) {
 				t.Errorf("expected error %q, got status %d and:\n%s", expected, status, output)
 			}
 		})
@@ -139,7 +140,7 @@ func TestEmptyFlags(t *testing.T) {
 		"-open-stream-timeout=0", "-queue-size=0", "-udp-queries-per-socket=0", "-idle-timeout=", "-keepalive=", "-listen=", "-domain=", "-pubkey=", "-udp="} {
 		output, status := runUntil(t, listening, arg)
 		name, _, _ := strings.Cut(arg, "=")
-		if strings.Contains(output, listening) || status != 1 || !strings.Contains(output, name) {
+		if strings.Contains(output, listening) || status != process.ExitConfig || !strings.Contains(output, name) {
 			t.Errorf("%s: status %d and:\n%s", arg, status, output)
 		}
 	}

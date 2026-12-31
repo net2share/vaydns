@@ -192,7 +192,7 @@ Known TLS fingerprints for -utls are:
 	var logLevel string
 	flag.StringVar(&logLevel, "log-level", "info", "log level (debug, info, warning, error)")
 	flag.BoolVar(&showVersion, "v", false, "print version and exit")
-	flag.Parse()
+	process.ParseFlags()
 
 	if showVersion {
 		fmt.Println(buildinfo.Version(version))
@@ -202,7 +202,7 @@ Known TLS fingerprints for -utls are:
 	level, err := log.ParseLevel(logLevel)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "invalid log level: %s\n", logLevel)
-		os.Exit(1)
+		os.Exit(process.ExitConfig)
 	}
 	log.SetLevel(level)
 	log.SetFormatter(&formatter{log.TextFormatter{FullTimestamp: true, TimestampFormat: "2006-01-02 15:04:05"}})
@@ -210,15 +210,15 @@ Known TLS fingerprints for -utls are:
 	if flag.NArg() != 0 {
 		fmt.Fprintf(os.Stderr, "unexpected positional arguments\n")
 		flag.Usage()
-		os.Exit(1)
+		os.Exit(process.ExitConfig)
 	}
 	if domainArg == "" {
 		fmt.Fprintf(os.Stderr, "the -domain option is required\n")
-		os.Exit(1)
+		os.Exit(process.ExitConfig)
 	}
 	if listenAddr == "" {
 		fmt.Fprintf(os.Stderr, "the -listen option is required\n")
-		os.Exit(1)
+		os.Exit(process.ExitConfig)
 	}
 	log.Infof("using domain: %s", domainArg)
 
@@ -226,12 +226,12 @@ Known TLS fingerprints for -utls are:
 	var pubkeyHex string
 	if pubkeyFilename != "" && pubkeyString != "" {
 		fmt.Fprintf(os.Stderr, "only one of -pubkey and -pubkey-file may be used\n")
-		os.Exit(1)
+		os.Exit(process.ExitConfig)
 	} else if pubkeyFilename != "" {
 		pubkey, err := readKeyFromFile(pubkeyFilename)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "cannot read pubkey from file: %v%s\n", err, process.AccessHint(err))
-			os.Exit(1)
+			os.Exit(process.ExitCode(err))
 		}
 		pubkeyHex = hex.EncodeToString(pubkey)
 	} else if pubkeyString != "" {
@@ -239,7 +239,7 @@ Known TLS fingerprints for -utls are:
 	}
 	if pubkeyHex == "" {
 		fmt.Fprintf(os.Stderr, "the -pubkey or -pubkey-file option is required\n")
-		os.Exit(1)
+		os.Exit(process.ExitConfig)
 	}
 
 	// Select resolver transport.
@@ -271,48 +271,48 @@ Known TLS fingerprints for -utls are:
 	}
 	if transportCount == 0 {
 		fmt.Fprintf(os.Stderr, "one of -doh, -dot, -tcp, or -udp is required\n")
-		os.Exit(1)
+		os.Exit(process.ExitConfig)
 	}
 	if transportCount > 1 {
 		fmt.Fprintf(os.Stderr, "only one of -doh, -dot, -tcp, and -udp may be given\n")
-		os.Exit(1)
+		os.Exit(process.ExitConfig)
 	}
 
 	// Parse durations.
 	idleTimeout, err := time.ParseDuration(idleTimeoutStr)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "invalid -idle-timeout: %v\n", err)
-		os.Exit(1)
+		os.Exit(process.ExitConfig)
 	}
 	keepAlive, err := time.ParseDuration(keepAliveStr)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "invalid -keepalive: %v\n", err)
-		os.Exit(1)
+		os.Exit(process.ExitConfig)
 	}
 	reconnectMinDelay, err := time.ParseDuration(reconnectMinStr)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "invalid -reconnect-min: %v\n", err)
-		os.Exit(1)
+		os.Exit(process.ExitConfig)
 	}
 	reconnectMaxDelay, err := time.ParseDuration(reconnectMaxStr)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "invalid -reconnect-max: %v\n", err)
-		os.Exit(1)
+		os.Exit(process.ExitConfig)
 	}
 	sessionCheckInterval, err := time.ParseDuration(sessionCheckIntervalStr)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "invalid -session-check-interval: %v\n", err)
-		os.Exit(1)
+		os.Exit(process.ExitConfig)
 	}
 	openStreamTimeout, err := time.ParseDuration(openStreamTimeoutStr)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "invalid -open-stream-timeout: %v\n", err)
-		os.Exit(1)
+		os.Exit(process.ExitConfig)
 	}
 	udpTimeout, err := time.ParseDuration(udpTimeoutStr)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "invalid -udp-timeout: %v\n", err)
-		os.Exit(1)
+		os.Exit(process.ExitConfig)
 	}
 
 	given := make(map[string]bool)
@@ -355,7 +355,7 @@ Known TLS fingerprints for -utls are:
 	} {
 		if !check.ok {
 			fmt.Fprintln(os.Stderr, check.message)
-			os.Exit(1)
+			os.Exit(process.ExitConfig)
 		}
 	}
 	process.ExitOnSignal()
@@ -364,7 +364,7 @@ Known TLS fingerprints for -utls are:
 	ts, err := client.NewTunnelServer(domainArg, pubkeyHex)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "%v\n", err)
-		os.Exit(1)
+		os.Exit(process.ExitConfig)
 	}
 	ts.DnsttCompat = compatDnstt
 	ts.ClientIDSize = clientIDSize
@@ -400,6 +400,6 @@ Known TLS fingerprints for -utls are:
 	// This checks all settings before it opens the port, and logs them.
 	err = tunnel.ListenAndServe(listenAddr)
 	if err != nil {
-		log.Fatalf("%v", err)
+		process.Fail(err, process.ExitCode(err))
 	}
 }

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"maps"
 	"os"
 	"slices"
@@ -311,7 +312,7 @@ func readDomainFile(name string) ([]byte, error) {
 		return nil, err
 	}
 	if !info.Mode().IsRegular() {
-		return nil, fmt.Errorf("%s is not a regular file", name) // reading it could take forever
+		return nil, &fs.PathError{Op: "read", Path: name, Err: errors.New("is not a regular file")} // reading it could take forever
 	}
 	f, err := os.Open(name)
 	if err != nil {
