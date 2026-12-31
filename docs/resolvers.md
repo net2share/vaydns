@@ -13,11 +13,26 @@ If this happens, use another resolver for that time. To avoid it, try `-rps 700`
 Many resolvers drop queries with names of more than 101 characters, and answer with an error or not at all. With the default of [`-max-qname-len`](client-flags.md#length-of-the-names), `101`, no name is longer. Some need even shorter names: they take at most 60 characters and 5 labels, and drop all others without an answer. If the client does not connect through a resolver that otherwise works, try `-max-qname-len 80`, and then `61`. With 61:
 
 - Names have at most 60 characters. The tunnel domain can have up to 14 characters, or 11 if the server accepts only client IDs of 4 bytes, and up to 4 labels for the resolvers above.
-- Downloads work, but a query has room for only 1 to 6 bytes of data. An upload of 20 kB takes thousands of queries, and larger ones may never finish. Use a tunnel domain that is as short as possible, and `-clientid-size 2`, unless the server accepts only 4.
+- Downloads work, but a query has room for only 1 to 6 bytes of data. An upload of 20 kB takes thousands of queries, and larger ones may never finish. Use a tunnel domain that is as short as possible, and `-clientid-size 2`, unless the server accepts only 4. Five characters less can make 4 bytes out of 1.
+- Do not set a low `-rps`: with 100 queries per second, at most 100 to 600 bytes per second go up, often half of that, and a website may not open at all while something is downloaded.
+- Make the names short only for the resolver that needs it. In a network with such a limit, 3 kB took 7 to 14 seconds through the provider's own resolver with `61`, but did not arrive within 30 seconds through `1.1.1.1` with the same setting. That one takes longer names, so use the default there.
 
 The client logs how much fits into a query as `effective MTU`. It must be at least 25 bytes, otherwise the client exits with an error that says what helps. Below 48, a query has room for only one acknowledgement, which makes downloads slower. With the default, a tunnel domain of up to 13 characters leaves room for 48.
 
 > **How to calculate it:** (`-max-qname-len` - domain) * 63/64 * 5/8 - 5, rounded down after each step. The domain counts with its length and 1 more, so 14 for `t.example.com`: 87, 85, 53, 48. In the place of the 5 at the end, it is 3 with client IDs of 2 bytes, and 13 with `-dnstt-compat`. With `-max-num-labels`, the result of the second step is at most 63 for each label.
+
+## Faster uploads with long names
+
+Where long names get through, `-max-qname-len 253` on the client makes uploads several times as fast, for example of pictures and videos. A query then has room for about five times as much data, and for more than that with a longer tunnel domain. The server needs no other setting. Measured with v0.4.0 on both sides, over UDP, 100 kB up:
+
+| Resolver | default | `-max-qname-len 253` |
+|---|---|---|
+| `8.8.8.8`, with `-rps 700` | 9 to 11 s | 3 s |
+| `1.1.1.1` | 26 s or more | 6 to 10 s |
+| another public resolver | 13 s | 4 s |
+
+- Downloads took about a quarter longer. Small requests took as long as before.
+- If the client does not connect with it, or uploads hang, the resolver drops such names: go back to the default.
 
 ## Record types
 
