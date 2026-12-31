@@ -110,7 +110,8 @@ const (
 	// A rest is one restPart of the time in which it has not answered while others did, but at least the first time and at most
 	// the second one. After it, there is a try, and if that fails, the next rest. So after an answer, all is as before: in a network
 	// where losses come in bursts, each one is silent for a moment again and again, and must not rest for minutes because of that.
-	// One that has never answered rests for as long as it has been silent, so each rest is twice as long as the last one.
+	// One that has never answered rests for as long as it has been silent. But no rest is more than twice as long as the last one:
+	// without a connection to it, there may have been no try in all that time.
 	restPart         = 8
 	minRest, maxRest = 1 * time.Second, 10 * time.Minute
 	// When nobody has answered for so long, it was the network or the server, and that time does not count for a rest.
@@ -981,7 +982,7 @@ func (c *manyConn) startRest(w *way, now time.Time) {
 	if c.memory.backSince.After(silentSince) {
 		silentSince = c.memory.backSince
 	}
-	w.rest = min(max(now.Sub(silentSince)/part, minRest), maxRest)
+	w.rest = min(max(min(now.Sub(silentSince)/part, 2*w.rest), minRest), maxRest)
 	if w.longLost > 0 && w.longChance < byChance { // see check
 		w.rest = maxRest
 	}
@@ -1202,6 +1203,7 @@ func (c *manyConn) gotAnswer(a *ask, size int, now time.Time) {
 	if w.resting {
 		w.resting, w.refused = false, 0
 	}
+	w.rest = 0
 	w.before, w.usual, w.usualRefused = w.answers(), w.share, w.refused
 	w.better = w.cost(1, now) < lookGain*cost
 	if wasKnown && w.failed || w.isLogged {

@@ -2900,6 +2900,49 @@ func TestManyResolversBreaking(t *testing.T) {
 	}
 }
 
+// The connections of a resolver fail for a long time, and only now and then, a query gets into one. Its first rest must not be as
+// long as all that time: there was no try.
+func TestManyResolversRarelyOpen(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		begin := time.Now()
+		one, good := &lineResolver{rtt: 20 * time.Millisecond}, &lineResolver{rtt: 50 * time.Millisecond}
+		var next time.Duration
+		var lost atomic.Int64
+		r := Resolver{Open: func(ctx context.Context) (net.PacketConn, error) {
+			conn, err := one.resolver().Open(ctx)
+			switch now := time.Since(begin); {
+			case now > 9*time.Minute:
+				return conn, err
+			case now < next:
+				return nil, errors.New("no connection")
+			}
+			next += 2 * time.Minute
+			lost.Add(1)
+			return unusableConn{conn}, nil
+		}}
+		l := &lineTunnel{memory: new(resolverMemory), log: new(lines), answers: make(map[string]int)}
+		l.openWith(t, r, good.resolver())
+		defer l.Close()
+		l.run(9*time.Minute, 100*time.Millisecond)
+		if n := lost.Load(); n < 4 {
+			t.Fatalf("only %d connections took a query", n)
+		}
+		l.run(2*time.Minute, 100*time.Millisecond) // there is a new connection within a minute
+		since := time.Now()
+		l.run(time.Minute, 100*time.Millisecond)
+		if n := one.count(since); n < 100 {
+			l.mu.Lock()
+			defer l.mu.Unlock()
+			t.Errorf("it gets only %d queries in a minute, 2 minutes after it works; its rest is %v", n, l.ways[0].rest)
+		}
+	})
+}
+
+// unusableConn is a connection that breaks with the first query.
+type unusableConn struct{ net.PacketConn }
+
+func (c unusableConn) WriteTo([]byte, net.Addr) (int, error) { return 0, errors.New("broken") }
+
 // What the layer for several resolvers costs for each query and its answer. The resolvers answer at
 // once.
 func BenchmarkManyResolvers(b *testing.B) {
