@@ -3,9 +3,14 @@ package kcpcheck
 
 import (
 	"encoding/binary"
+	"math"
 
 	"github.com/xtaci/kcp-go/v5"
 )
+
+// MaxWindow is the largest window that KCP can tell the other side: it has 16 bits for the number. One of 65,536 would become 0, and the
+// other side would send nothing.
+const MaxWindow = math.MaxUint16
 
 // Valid reports whether p is a plain KCP packet with segments that fit into it, so that
 // nothing depends on the checks of kcp-go, which are not the same on every system.

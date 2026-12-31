@@ -20,7 +20,7 @@
 | `-clientid-size N`   | [Deprecated](upgrading.md#moving-to-v05), but works as before in v0.4. Accept only clients with this ClientID size in bytes. Normally, leave it out. With many users, set `4`, see [Client IDs](upgrading.md#client-ids). No effect with `-dnstt-compat`. | `4` and `2` |
 | `-record-type TYPE`  | [Deprecated](resolvers.md#record-types): leave it out, then the server answers all record types, each client with its own. With it, the server answers only this one, and the clients must use the same. With `-dnstt-compat`, it is always `txt`. | all types  |
 | `-queue-size N`      | Packet queue size of the tunnel transport, at least 32            | `512`      |
-| `-kcp-window-size N` | KCP send/receive window size in packets (0 = queue-size/2). Must be <= queue-size. A smaller one helps small requests beside downloads, see [Websites load slowly beside a download](tuning.md#websites-load-slowly-beside-a-download). | `0`        |
+| `-kcp-window-size N` | KCP send/receive window size in packets (0 = queue-size/2). Must be <= queue-size, and is at most 65535. A smaller one helps small requests beside downloads, see [Websites load slowly beside a download](tuning.md#websites-load-slowly-beside-a-download). | `0`        |
 | `-queue-overflow MODE` | Queue overflow behavior: `drop` (silent discard) or `block` (backpressure) | `drop`     |
 | `-log-level LEVEL`   | Log level: debug, info, warning, error                            | `info`     |
 | `-v`                 | Print the version and exit                                        | —          |

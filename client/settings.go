@@ -12,6 +12,7 @@ import (
 	"unicode"
 
 	"github.com/net2share/vaydns/dns"
+	"github.com/net2share/vaydns/internal/kcpcheck"
 	"github.com/net2share/vaydns/turbotunnel"
 	utls "github.com/refraction-networking/utls"
 	log "github.com/sirupsen/logrus"
@@ -235,6 +236,9 @@ func (t *Tunnel) warnings(serve bool) []string {
 	}
 	if serve && t.ReconnectMaxDelay > 0 && t.ReconnectMaxDelay < t.ReconnectMinDelay {
 		list = append(list, fmt.Sprintf("ReconnectMaxDelay (%v) is less than ReconnectMinDelay (%v); using %[2]v for both", t.ReconnectMaxDelay, t.ReconnectMinDelay))
+	}
+	if window := t.wantedKCPWindowSize(); window > kcpcheck.MaxWindow {
+		list = append(list, fmt.Sprintf("a KCP window of %d packets is more than KCP can use; using %d", window, kcpcheck.MaxWindow))
 	}
 	if window, queue := t.effectiveKCPWindowSize(), t.effectivePacketQueueSize(); window > queue && t.effectiveQueueOverflowMode() == turbotunnel.QueueOverflowDrop {
 		list = append(list, fmt.Sprintf("KCPWindowSize (%d) is more than PacketQueueSize (%d): packets that do not fit into the queue are lost, and sent again", window, queue))

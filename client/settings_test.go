@@ -539,6 +539,7 @@ func TestSettingsWarnings(t *testing.T) {
 		{map[string]any{"KCPWindowSize": 512}, nil},
 		{map[string]any{"KCPWindowSize": 513, "QueueOverflowMode": "block"}, nil}, // the packets wait
 		{map[string]any{"KCPWindowSize": 513}, []string{"KCPWindowSize (513) is more than PacketQueueSize (512)"}},
+		{map[string]any{"PacketQueueSize": 131072}, []string{"a KCP window of 65536 packets is more than KCP can use; using 65535"}},
 		{map[string]any{"ReconnectMinDelay": 3 * time.Second, "ReconnectMaxDelay": time.Second}, nil}, // no effect on the steps
 		{map[string]any{"UDPSharedSocket": true}, nil},
 		{map[string]any{"UDPSharedSocket": true, "UDPQueriesPerSocket": 1}, nil},

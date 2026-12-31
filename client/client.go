@@ -39,6 +39,7 @@ import (
 	"time"
 
 	"github.com/net2share/vaydns/dns"
+	"github.com/net2share/vaydns/internal/kcpcheck"
 	"github.com/net2share/vaydns/internal/smux"
 	"github.com/net2share/vaydns/noise"
 	"github.com/net2share/vaydns/turbotunnel"
@@ -591,6 +592,10 @@ func (t *Tunnel) effectiveQueueOverflowMode() turbotunnel.QueueOverflowMode {
 }
 
 func (t *Tunnel) effectiveKCPWindowSize() int {
+	return min(t.wantedKCPWindowSize(), kcpcheck.MaxWindow)
+}
+
+func (t *Tunnel) wantedKCPWindowSize() int {
 	if t.KCPWindowSize > 0 {
 		return t.KCPWindowSize
 	}
