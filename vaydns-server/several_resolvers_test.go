@@ -15,29 +15,37 @@ import (
 	"github.com/net2share/vaydns/turbotunnel"
 )
 
-// smallNetwork is where the queries of smallResolver seem to come from in the next test.
+// smallNetwork is where the queries of smallResolver usually seem to come from.
 var smallNetwork = net.IPv4(192, 0, 2, 1)
 
-// twoNetworks is the UDP socket of a server. Queries for responses of 512 bytes seem to come from
-// smallNetwork. On all systems, tests have only one network.
+// twoNetworks is the UDP socket of a server. Queries for responses of 512 bytes seem to come from small,
+// and all others from large. On all systems, tests have only one network.
 type twoNetworks struct {
 	net.PacketConn
-	refused, answered atomic.Int32 // responses to smallNetwork with an error, and without one
+	large             net.IP
+	small             atomic.Pointer[net.IP]
+	refused, answered atomic.Int32 // responses to small with an error, and without one
 	truncated         atomic.Int32 // of the latter
+	overTCP           atomic.Int32 // queries of smallResolver over TCP
 }
 
 func (c *twoNetworks) ReadFrom(p []byte) (int, net.Addr, error) {
 	n, addr, err := c.PacketConn.ReadFrom(p)
-	if err == nil && n > 12 && binary.BigEndian.Uint16(p[n-8:]) == 512 {
-		addr = &net.UDPAddr{IP: smallNetwork, Port: addr.(*net.UDPAddr).Port}
+	if err != nil {
+		return n, addr, err
 	}
-	return n, addr, err
+	ip := c.large
+	if n > 12 && binary.BigEndian.Uint16(p[n-8:]) == 512 {
+		ip = *c.small.Load()
+	}
+	return n, &net.UDPAddr{IP: ip, Port: addr.(*net.UDPAddr).Port}, nil
 }
 
 func (c *twoNetworks) WriteTo(p []byte, addr net.Addr) (int, error) {
 	udp := addr.(*net.UDPAddr)
-	if !udp.IP.Equal(smallNetwork) {
-		return c.PacketConn.WriteTo(p, addr)
+	real := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: udp.Port}
+	if udp.IP.Equal(c.large) {
+		return c.PacketConn.WriteTo(p, real)
 	}
 	if p[3]&0xf != dns.RcodeNoError {
 		c.refused.Add(1)
@@ -47,13 +55,14 @@ func (c *twoNetworks) WriteTo(p []byte, addr net.Addr) (int, error) {
 			c.truncated.Add(1)
 		}
 	}
-	return c.PacketConn.WriteTo(p, &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: udp.Port})
+	return c.PacketConn.WriteTo(p, real)
 }
 
 // smallNetworkListener is the same for TCP, which only smallResolver uses. When isBlocked is set, nothing
 // arrives any more, as behind a firewall.
 type smallNetworkListener struct {
 	net.Listener
+	networks  *twoNetworks
 	isBlocked *atomic.Bool
 }
 
@@ -62,11 +71,12 @@ func (l smallNetworkListener) Accept() (net.Conn, error) {
 	if err != nil {
 		return nil, err
 	}
-	return smallNetworkConn{conn, l.isBlocked}, nil
+	return smallNetworkConn{conn, l.networks, l.isBlocked}, nil
 }
 
 type smallNetworkConn struct {
 	net.Conn
+	networks  *twoNetworks
 	isBlocked *atomic.Bool
 }
 
@@ -80,7 +90,7 @@ func (c smallNetworkConn) Read(p []byte) (int, error) {
 }
 
 func (c smallNetworkConn) RemoteAddr() net.Addr {
-	return &net.TCPAddr{IP: smallNetwork, Port: c.Conn.RemoteAddr().(*net.TCPAddr).Port}
+	return &net.TCPAddr{IP: *c.networks.small.Load(), Port: c.Conn.RemoteAddr().(*net.TCPAddr).Port}
 }
 
 // A client uses two resolvers at the same time, and one of them accepts only small responses. The
@@ -158,6 +168,12 @@ func TestSmallResolverWhenTCPStops(t *testing.T) {
 // resolvers, and what stops the large one and TCP.
 func newSmallBesideLarge(t *testing.T, withTCP bool) (conn *twoNetworks, stream net.Conn, isStopped, isBlocked *atomic.Bool) {
 	t.Helper()
+	return newSmallBesideLargeFrom(t, withTCP, net.IPv4(127, 0, 0, 1), smallNetwork)
+}
+
+// newSmallBesideLargeFrom is the same, with the addresses that the queries seem to come from.
+func newSmallBesideLargeFrom(t *testing.T, withTCP bool, large, small net.IP) (conn *twoNetworks, stream net.Conn, isStopped, isBlocked *atomic.Bool) {
+	t.Helper()
 	isStopped, isBlocked = new(atomic.Bool), new(atomic.Bool)
 	upstream, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -175,10 +191,11 @@ func newSmallBesideLarge(t *testing.T, withTCP bool) (conn *twoNetworks, stream 
 	}()
 	udp, tcp := listenUDPAndTCP(t)
 	addr := udp.LocalAddr().String()
-	conn = &twoNetworks{PacketConn: udp}
+	conn = &twoNetworks{PacketConn: udp, large: large}
+	conn.small.Store(&small)
 	var listener net.Listener
 	if withTCP {
-		listener = smallNetworkListener{tcp, isBlocked}
+		listener = smallNetworkListener{tcp, conn, isBlocked}
 	}
 	privkey, err := noise.GeneratePrivkey()
 	if err != nil {
@@ -193,21 +210,21 @@ func newSmallBesideLarge(t *testing.T, withTCP bool) (conn *twoNetworks, stream 
 			100, 100, turbotunnel.QueueOverflowDrop, turbotunnel.WireConfig{ClientIDSize: turbotunnel.DefaultClientIDSize})
 	})
 
-	var overTCP, tooLarge atomic.Int32
-	large := newRelay(t, addr, func(answer []byte) []byte {
+	var tooLarge atomic.Int32
+	largeResolver := newRelay(t, addr, func(answer []byte) []byte {
 		if isStopped.Load() {
 			return nil
 		}
 		return answer
 	})
 	tunnel, _ := newOpenTunnel(t, hex.EncodeToString(noise.PubkeyFromPrivkey(privkey)), []client.Resolver{
-		{ResolverType: client.ResolverTypeUDP, ResolverAddr: large},
-		{ResolverType: client.ResolverTypeUDP, ResolverAddr: smallResolver(t, addr, &overTCP, &tooLarge)},
+		{ResolverType: client.ResolverTypeUDP, ResolverAddr: largeResolver},
+		{ResolverType: client.ResolverTypeUDP, ResolverAddr: smallResolver(t, addr, &conn.overTCP, &tooLarge)},
 	})
 	stream = connectTunnel(t, tunnel)
 	// Before the first query over TCP, the server does not know that it can use that.
 	for range 100 {
-		if !withTCP || overTCP.Load() > 0 {
+		if !withTCP || conn.overTCP.Load() > 0 {
 			break
 		}
 		if err := roundTrip(stream, 5000); err != nil {
