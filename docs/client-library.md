@@ -357,7 +357,7 @@ All settings are fields. 0 or an empty text always means the default, so leave o
 | `client.ResolverTypeDOT` | DNS over TLS (RFC 7858) | `1.1.1.1:853` |
 | `client.ResolverTypeDOH` | DNS over HTTPS (RFC 8484) | `https://dns.google/dns-query` |
 
-`ResolverTypeTCP` is for networks where UDP to port 53 does not work and DoT and DoH are blocked. It works like DoT, but without encryption, so it is as easy to recognise and to block as UDP. See the [README](../README.md#transport-pick-one) for which one to choose.
+`ResolverTypeTCP` is for networks where UDP to port 53 does not work and DoT and DoH are blocked. It works like DoT, but without encryption, so it is as easy to recognise and to block as UDP. See [Transport](client-flags.md#transport) for which one to choose.
 
 The first call of `Connect`, `Dial` or `Serve` checks them and makes a copy. Changes after that have no effect; make a new `Tunnel` for other settings. Before anything is sent, a setting that can never work is an error with the name of the field, such as an unknown name, a `KeepAlive` longer than `IdleTimeout`, or a resolver address without a port. A setting that has no effect, or a bad one, is logged as a warning. `Check` returns the same error without connecting, for example for a form that a user fills in.
 
@@ -408,7 +408,7 @@ t.MaxStreamBuffer = 256 << 10 // bytes of each
 
 The defaults are constants, such as `client.DefaultUDPWorkers`, `client.DefaultMaxQnameLen` and `client.DefaultKeepAlive`. Do not copy the numbers: they can change with a new version.
 
-Servers since v0.4.0 answer every record type, so a program can try another one without a change on the server. Older servers, and those with a `-record-type` of their own, answer only one, and `RecordType` must be the same. The types `a` and `aaaa` need v0.3.0 or later on both sides, and `private`, `https`, `ptr` and the numbers v0.4.0 or later. A number, such as `"65400"`, is another type for private use, in case a network blocks `private`, which is 65399. For the size of the client ID, see [the README](../README.md#client-ids).
+Servers since v0.4.0 answer every record type, so a program can try another one without a change on the server. Older servers, and those with a `-record-type` of their own, answer only one, and `RecordType` must be the same. The types `a` and `aaaa` need v0.3.0 or later on both sides, and `private`, `https`, `ptr` and the numbers v0.4.0 or later. A number, such as `"65400"`, is another type for private use, in case a network blocks `private`, which is 65399. For the size of the client ID, see [Client IDs](upgrading.md#client-ids).
 
 `IdleTimeout` and `KeepAlive` have to fit the server, which by default has 10 s and 2 s. A server ends a session when it has heard nothing for its own idle timeout (since v0.3.0, for twice as long). So on a server of v0.2.9 with default settings, a client with a `KeepAlive` of 10 s can lose its session when it is idle, and with more than 10 s it does lose it, and does not notice at first. For longer times, change both sides.
 
@@ -416,7 +416,7 @@ For `DialerControl` and `DialContext`, and for `client.Resolver{Open: ...}`, whi
 
 By default, a worker sends at most 5 UDP queries from one socket, for at most 1.5 seconds, and then opens a new one, so that home routers and firewalls have fewer connections to remember when the tunnel is busy. Do not set `UDPQueriesPerSocket` above 10: on some networks a flow to a resolver goes silent after 11 to 31 queries. With `UDPQueriesPerSocket = 1` each query has a new socket. With `-1` each worker keeps its socket until the socket fails, for a resolver on the same computer such as a pool on `127.0.0.1`. Use it only there: a worker then does not pause after a query without answer, so when a public resolver stops answering, the client goes on with about 200 queries per second (100 workers, 500 ms). `UDPSharedSocket` is something else: a single socket for everything. Fewer source ports make forged answers easier and the traffic easier to recognise and to block.
 
-For TCP and DoT, the client uses more than one connection only if the resolver or the network allows too little on it, see [the README](../README.md#transport-pick-one). For DoH over HTTP/2, it opens up to 4 connections when it is busy, because some resolvers limit the rate of each. Each one has an HTTP transport of its own, and a new one after a reconnect or when it gets no answer any more. With `Fingerprints = "none"`, that is a copy of `http.DefaultTransport`, if this is an `*http.Transport`. Protocols that were added with `RegisterProtocol` and settings that were made through `http2.ConfigureTransports` are not copied; use the `HTTP2` field of `http.Transport` for the latter. With `DialContext` or `DialerControl`, the functions of `http.DefaultTransport` that open connections are not used. Set `RoundTripper` to use a single transport of your own.
+For TCP and DoT, the client uses more than one connection only if the resolver or the network allows too little on it, see [Transport](client-flags.md#transport). For DoH over HTTP/2, it opens up to 4 connections when it is busy, because some resolvers limit the rate of each. Each one has an HTTP transport of its own, and a new one after a reconnect or when it gets no answer any more. With `Fingerprints = "none"`, that is a copy of `http.DefaultTransport`, if this is an `*http.Transport`. Protocols that were added with `RegisterProtocol` and settings that were made through `http2.ConfigureTransports` are not copied; use the `HTTP2` field of `http.Transport` for the latter. With `DialContext` or `DialerControl`, the functions of `http.DefaultTransport` that open connections are not used. Set `RoundTripper` to use a single transport of your own.
 
 A connection can die without a reset, for example when a phone changes from Wi-Fi to mobile data. When nothing answers any more, the client tries a new one, and the session goes on: over TCP and DoT after about 2 seconds, over DoH after 4, and after up to 11 if answers take long. It cannot do that for a `RoundTripper` of yours: over HTTP/2, that would use the dead connection again, even after a reconnect. So let it look for dead connections itself:
 
@@ -430,7 +430,7 @@ resolver.RoundTripper = transport
 
 It then sends a ping whenever nothing has arrived for 5 seconds. That does not happen while a tunnel with the default `KeepAlive` is open, but with a longer one, and after the tunnel is closed until the transport closes its idle connection.
 
-See the [README](../README.md) for the flags of the command-line client. Except for `-listen`, `-pubkey-file`, `-log-level` and `-v`, each is a field with the same default.
+See [Client flags](client-flags.md) for the flags of the command-line client. Except for `-listen`, `-pubkey-file`, `-log-level` and `-v`, each is a field with the same default.
 
 ## TLS fingerprint
 
@@ -805,7 +805,7 @@ The only connections are those to the resolver, and `Protect` keeps them out of 
 
 ## From the old functions to the new ones
 
-Everything that a program for v0.2.9 uses still works, but these functions and fields are deprecated and go away in v0.5, which has one new message format (see [the README](../README.md#moving-to-v05)):
+Everything that a program for v0.2.9 uses still works, but these functions and fields are deprecated and go away in v0.5, which has one new message format (see [Moving to v0.5](upgrading.md#moving-to-v05)):
 
 | Old | New |
 |---|---|
