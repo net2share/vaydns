@@ -94,13 +94,21 @@ func (c *clientConn) WriteTo(p []byte, _ net.Addr) (int, error) {
 }
 
 func (c *clientConn) ReadFrom(p []byte) (int, net.Addr, error) {
+	conn := sessionPacketConn{c.srv.ttConn, c.srv.sessions}
 	for {
+		// As in sendLoop: what goes first, then the rest, and the server hears that it has left.
+		var queue <-chan []byte = c.srv.sessions.lostOnes(c.id)
+		if len(queue) == 0 {
+			queue = c.srv.ttConn.OutgoingQueue(c.id)
+		}
 		select {
 		case <-c.closed:
 			return 0, nil, net.ErrClosed
 		case b := <-c.asked:
 			return copy(p, b), turbotunnel.DummyAddr{}, nil
-		case b := <-c.srv.ttConn.OutgoingQueue(c.id):
+		case <-time.After(5 * time.Millisecond): // look into the other queue again
+		case b := <-queue:
+			conn.left(b, c.id, turbotunnel.DummyAddr{})
 			if c.older != nil && len(b) == len(question(0, 0)) && b[4] == kcp.IKCP_CMD_PUSH {
 				select {
 				case c.older.asked <- b:
