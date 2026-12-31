@@ -4,17 +4,15 @@ The defaults suit most networks. This page is for those where something is slow,
 
 ## Websites load slowly beside a download
 
-First update the server to v0.4.1 or later. Small requests beside a download then take about half to two thirds of the time, with clients of all versions, and the download is faster too.
+First update the server to v0.4.1 or later. It prepares only as much of a download as can leave soon, so that small requests get in between. No client has to change anything. In our tests, with a server 100 ms away and one download running:
 
-If that is not enough, try `-kcp-window-size 128` **on the server**. Up to 256 packets of the download wait there in front of new data, by default, and with few queries per second, that is some seconds for each step of a new connection. No client has to change anything. In our tests with a server of v0.4.1, 100 ms away, and one download running:
-
-| Queries per second that the resolver takes | A small request, 256 / 128 / 64 | The download, 256 / 128 / 64 |
+| Queries per second that the resolver takes | A small request, v0.4.0 / v0.4.1 | The download, v0.4.0 / v0.4.1 |
 |---|---|---|
-| 10 | 45 / 28 / 23 s | 4 / 6 / 6 KB/s |
-| 100 | 3.5 / 2.4 / 1.9 s | 73 / 74 / 73 KB/s |
-| no limit | 0.27 / 0.15 / 0.15 s | 720 / 655 / 362 KB/s |
+| 10 | more than 60 / 25 s | 4 / 6 KB/s |
+| 100 | 13 / 2 s | 41 / 74 KB/s |
+| no limit | 0.4 / 0.3 s | 470 / 720 KB/s |
 
-So `64` only makes sense if all your users have few queries per second, because of the limit of their resolver or a low `-rps`. For all others, it halves the speed of downloads.
+Keep the default of `-kcp-window-size` **on the server**. If you have set `64` or `128` there because small requests were slow with an older version, take it out again. With v0.4.1, a smaller window does not make them faster when there are few queries per second. On a fast path, `64` halves the speed of downloads, and uploads take about 60 % longer. With `128`, a small request there takes 0.1 seconds less, but downloads are 10 % slower, and uploads with many losses take about a quarter longer.
 
 ## Payload sizes
 

@@ -24,6 +24,25 @@ import (
 // the same for all paths.
 const maxWaiting = 16
 
+// At the server, as much data may wait as has left within lately, or maxWaiting packets if that is more. So with many messages, there is always
+// enough for the next ones, and with few, new data does not wait for much longer than that. After an outage, it begins with maxWaiting again.
+// What leaves within oneMoment counts together.
+//
+// Some networks and resolvers let queries through in bunches, for example once a second. A bunch is over in a moment, before new data gets into
+// the line, and more queries of it could have taken some. So twice as much as has left in one moment may wait for the next bunch. That way, the
+// line grows until it is enough. With steady queries, that is less than one of the other two.
+const (
+	lately    = 500 * time.Millisecond
+	oneMoment = lately / 50
+)
+
+// leastEarlier is how much earlier a time from Stamp is at least. On a fast path, it would be less, and there KCP's own times stay.
+const leastEarlier = time.Second
+
+// keepEarlier is for how many confirmed segments we still know what Stamp has done, as a multiple of Line.usual: a second confirmation can
+// come late.
+const keepEarlier = 4
+
 // share is which part of the packets in a long queue may have data, as one of so many.
 const share = 2
 
@@ -80,6 +99,37 @@ type Line struct {
 	heard, back time.Time // when the last packet of the other side came, and the first one after the last silence
 
 	ways []way // at least one
+
+	// Only at the server, because its segments have different sizes, in bytes since the start of the session: what KCP has got, what it has
+	// passed on, and up to where that has left. lastTimes are the moments within lately at which something has left, and before is up to
+	// where everything had left until then.
+	taken, given, departed, before int64
+	lastTimes                      []departure
+
+	// Also only at the server: whether Wait waits, and when something has left last while it did.
+	isWaiting bool
+	held      time.Time
+
+	// Also only at the server, see Stamp: since when some data has waited all the time, when the other side has confirmed what, for the last
+	// usual segments, and by how many ms the times in our segments are earlier than those of KCP. usual is how many packets a new one waits for
+	// at a server without Wait: the window of KCP, and half as many again, because copies wait there too. In tests, clients saw a wait of
+	// this length.
+	usual     uint32
+	busy      time.Time
+	confirmed []confirmation
+	earlier   map[uint32]uint32
+}
+
+// confirmation is a moment at which the other side had all segments before next.
+type confirmation struct {
+	next uint32
+	at   time.Time
+}
+
+// departure is a moment at which data has left.
+type departure struct {
+	end int64 // Line.departed after it
+	at  time.Time
 }
 
 // way is one of several on which segments leave at the same time, because the other side uses more than one resolver. Each takes a time
@@ -108,7 +158,8 @@ type state struct {
 	way       int       // and on which way last
 	front     int64     // as place, but before the line
 	confirmed bool
-	dropped   bool // whether KCP has passed it on again while it waited, see Look
+	end       int64 // where its data ends, see Line.given
+	dropped   bool  // whether KCP has passed it on again while it waited, see Look
 }
 
 // copied is one time that a segment has left. The other side sends the time that KCP has written into it back with the confirmation, so we
@@ -118,7 +169,7 @@ type state struct {
 // If the path gets longer by seconds, many copies leave before the first one is confirmed. So we keep the first times. If many got lost, the
 // last one is confirmed.
 type copied struct {
-	written uint32
+	written uint32 // without the change of Stamp
 	at      time.Time
 	way     int
 }
@@ -130,11 +181,19 @@ func New(segment int) *Line {
 
 // ForServer returns the line of a new session at the server. There, a copy costs something also when nothing waits: the client needs a
 // query to confirm it. With few queries per second, confirmations wait there already, and small requests behind them. So copies go at
-// once only while some confirmations come nearly as soon as ever, and never those of confirmed data. Wait does not wait.
-func ForServer() *Line {
+// once only while some confirmations come nearly as soon as ever, and never those of confirmed data. Wait waits only after SetSegment.
+// window is that of KCP, in packets.
+func ForServer(window int) *Line {
 	l := New(0)
-	l.isServer = true
+	l.isServer, l.usual, l.earlier = true, uint32(window+window/2), make(map[uint32]uint32)
 	return l
+}
+
+// SetSegment sets how much data a packet of KCP has at most, from now on.
+func (l *Line) SetSegment(bytes int) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.segment = bytes
 }
 
 // Queued is for the number of packets in the queue, with those that have no data. In a download with few queries per second, there can be
@@ -150,7 +209,50 @@ func (l *Line) Queued(packets int) {
 func (l *Line) Taken(bytes int) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
+	if l.isServer {
+		if now := time.Now(); l.taken <= l.departed && now.Sub(l.held) > lately {
+			l.busy = now
+		}
+		l.taken += int64(bytes)
+		return
+	}
 	l.waiting += bytes
+}
+
+// Stamp is for a packet of the server that KCP passes on, before Check. It changes the times in it to those that they would have without Wait:
+// KCP would have passed the segment on earlier, when the one usual before it was confirmed, and it would have waited here since then.
+//
+// Clients from v0.3.0 on see from these times how long our packets wait. When a resolver drops most queries, they give a packet of their own
+// more time if ours come late, and otherwise take the loss for a filter and end the session. Without Stamp, a server with short lines would
+// make those up to v0.4.0 do that much more often. Received turns the times in the confirmations back, so KCP and we measure with the real ones.
+func (l *Line) Stamp(p []byte, now time.Time) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	for seg := range kcpcheck.Segments(p) {
+		number := binary.LittleEndian.Uint32(seg[kcp.IKCP_SN_OFFSET:])
+		if seg[4] != kcp.IKCP_CMD_PUSH {
+			continue
+		}
+		if int32(number-l.passed) >= 0 { // new; its copies get the same later on
+			for len(l.confirmed) > 0 && int32(l.confirmed[0].next-(number-l.usual)) <= 0 {
+				l.confirmed = l.confirmed[1:]
+			}
+			since := now
+			switch before := number - l.usual; {
+			case len(l.confirmed) > 0: // for one of the first segments, that is the first confirmation of the session
+				since = l.confirmed[0].at
+			case !l.segments[before].at.IsZero(): // the window is larger, and it is still on its way
+				since = l.segments[before].at
+			}
+			if since.Before(l.busy) {
+				since = l.busy
+			}
+			if d := now.Sub(since); d >= leastEarlier {
+				l.earlier[number] = uint32(d.Milliseconds())
+			}
+		}
+		binary.LittleEndian.PutUint32(seg[8:], binary.LittleEndian.Uint32(seg[8:])-l.earlier[number])
+	}
 }
 
 // Check is for a packet that KCP passes on. If it is useless, because all its data waits already or is confirmed, drop it.
@@ -178,8 +280,13 @@ func (l *Line) Check(p []byte, now time.Time, timeout time.Duration, isEmpty boo
 	hasData := false
 	for seg := range kcpcheck.Segments(p) {
 		number := binary.LittleEndian.Uint32(seg[kcp.IKCP_SN_OFFSET:])
-		s := l.segments[number]
+		s, isKnown := l.segments[number]
 		hasData = hasData || seg[4] == kcp.IKCP_CMD_PUSH
+		if !isKnown && seg[4] == kcp.IKCP_CMD_PUSH && int32(number-l.first) >= 0 { // for the first time here, but there may have been no room before
+			l.given += int64(len(seg) - kcp.IKCP_OVERHEAD)
+			s.end = l.given
+			l.segments[number] = s
+		}
 		switch {
 		case seg[4] != kcp.IKCP_CMD_PUSH:
 			wait, useless = 0, false
@@ -371,8 +478,9 @@ func (l *Line) LeavesBy(p []byte, now time.Time, by int) {
 			l.left = number + 1
 		}
 		s := l.segments[number]
+		l.departs(s.end, now)
 		l.gone, l.frontGone = max(l.gone, s.place), max(l.frontGone, s.front)
-		s.copies[min(s.times, len(s.copies)-1)] = copied{binary.LittleEndian.Uint32(seg[8:]), now, by}
+		s.copies[min(s.times, len(s.copies)-1)] = copied{binary.LittleEndian.Uint32(seg[8:]) + l.earlier[number], now, by}
 		s.at, s.times, s.way = now, s.times+1, by
 		l.segments[number] = s
 	}
@@ -385,7 +493,7 @@ func (l *Line) LeavesBy(p []byte, now time.Time, by int) {
 	}
 }
 
-// Received is for a packet of the other side.
+// Received is for a packet of the other side, before anybody looks at the times in it: it turns back what Stamp has done.
 func (l *Line) Received(p []byte, now time.Time) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
@@ -395,6 +503,7 @@ func (l *Line) Received(p []byte, now time.Time) {
 	l.heard = now
 	for seg := range kcpcheck.Segments(p) {
 		if number := binary.LittleEndian.Uint32(seg[kcp.IKCP_SN_OFFSET:]); seg[4] == kcp.IKCP_CMD_ACK {
+			binary.LittleEndian.PutUint32(seg[8:], binary.LittleEndian.Uint32(seg[8:])+l.earlier[number])
 			if s, ok := l.segments[number]; ok && s.times > 0 && !s.confirmed {
 				for _, c := range s.copies[:min(s.times, len(s.copies))] {
 					if c.written == binary.LittleEndian.Uint32(seg[8:]) && (l.isServer || s.times == 1) {
@@ -410,8 +519,12 @@ func (l *Line) Received(p []byte, now time.Time) {
 		if int32(next-l.left) > 0 { // from the network, so anything can be in it
 			continue
 		}
+		if l.isServer && int32(next-l.first) > 0 {
+			l.confirmed = append(l.confirmed, confirmation{next, now})
+		}
 		for ; int32(next-l.first) > 0; l.first++ {
 			delete(l.segments, l.first)
+			delete(l.earlier, l.first-keepEarlier*l.usual)
 		}
 	}
 }
@@ -445,9 +558,44 @@ func (w *way) measure(took time.Duration) {
 	w.lately[0] = min(w.lately[0], took)
 }
 
+// departs is for data that has left, up to end. If something before that has not, it was lost, and comes again.
+func (l *Line) departs(end int64, now time.Time) {
+	if end <= l.departed {
+		return
+	}
+	l.departed = end
+	if l.isWaiting {
+		l.held = now
+	}
+	l.departedLately(now) // to forget the moments before that
+	if n := len(l.lastTimes); n > 0 && now.Sub(l.lastTimes[n-1].at) < oneMoment {
+		l.lastTimes[n-1].end = end
+		return
+	}
+	l.lastTimes = append(l.lastTimes, departure{end, now})
+}
+
+// departedLately returns how much data has left within lately, and how much of it at most in one moment.
+func (l *Line) departedLately(now time.Time) (all, atOnce int64) {
+	for len(l.lastTimes) > 0 && now.Sub(l.lastTimes[0].at) > lately {
+		l.before, l.lastTimes = l.lastTimes[0].end, l.lastTimes[1:]
+	}
+	before := l.before
+	for _, d := range l.lastTimes {
+		atOnce, before = max(atOnce, d.end-before), d.end
+	}
+	return l.departed - l.before, atOnce
+}
+
+// isFull is for Wait.
 func (l *Line) isFull() bool {
 	l.mu.Lock()
 	defer l.mu.Unlock()
+	if l.isServer {
+		all, atOnce := l.departedLately(time.Now())
+		l.isWaiting = l.segment > 0 && l.taken-l.departed >= max(int64(maxWaiting*l.segment), all, 2*atOnce)
+		return l.isWaiting
+	}
 	return l.segment > 0 && l.waiting >= max(maxWaiting, l.queued/share)*l.segment
 }
 

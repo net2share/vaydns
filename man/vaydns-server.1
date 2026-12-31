@@ -401,11 +401,9 @@ Must not be larger than
 and is at most 65535.
 0 means half of
 .Fl queue-size .
-With
-.Cm 128 ,
-small requests wait less behind downloads.
-A smaller window helps only with few queries per second, and on a fast path, it
-makes downloads much slower.
+Keep the default: since v0.4.1, a smaller window no longer helps small requests
+beside downloads when there are few queries per second, and it makes fast
+downloads and uploads slower.
 Default:
 .Cm 0 .
 .
