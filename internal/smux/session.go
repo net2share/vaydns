@@ -613,6 +613,10 @@ EVENT_LOOP:
 			return
 		case <-s.chShaperPending:
 			for {
+				// VayDNS: as late as possible, because a more urgent frame may come until then.
+				if conn, ok := s.conn.(interface{ WaitForRoom(closed <-chan struct{}) }); ok {
+					conn.WaitForRoom(s.die)
+				}
 				request, ok := s.sq.Pop()
 				if !ok {
 					// notify shaperLoop to accept new requests

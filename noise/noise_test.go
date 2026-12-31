@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"io"
 	"net"
+	"sync/atomic"
 	"testing"
 
 	"github.com/flynn/noise"
@@ -238,6 +239,61 @@ func TestWritesOfMessage(t *testing.T) {
 		}
 		if got := bytes.Join(w, nil); !bytes.Equal(got, append([]byte{byte(n >> 8), byte(n)}, msg...)) {
 			t.Errorf("a message of %d bytes is written as %x", n, got)
+		}
+	}
+}
+
+// writesConn also counts how often it is written to.
+type writesConn struct {
+	net.Conn
+	writes atomic.Int64
+}
+
+func (c *writesConn) Write(p []byte) (int, error) { c.writes.Add(1); return c.Conn.Write(p) }
+
+// The full frames of the client have their length in the same Write, those of the server have not.
+func TestWritesOfFullFrames(t *testing.T) {
+	privkey, err := GeneratePrivkey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	a, b := net.Pipe()
+	defer a.Close()
+	defer b.Close()
+	client, server := &writesConn{Conn: a}, &writesConn{Conn: b}
+	accepted := make(chan io.ReadWriteCloser, 1)
+	go func() {
+		rw, _ := NewServer(server, privkey)
+		accepted <- rw
+	}()
+	fromClient, err := NewClient(client, PubkeyFromPrivkey(privkey))
+	if err != nil {
+		t.Fatal(err)
+	}
+	fromServer := <-accepted
+	if fromServer == nil {
+		t.Fatal("no handshake")
+	}
+	for _, test := range []struct {
+		name     string
+		conn     *writesConn
+		from, to io.ReadWriteCloser
+		length   int
+		expected int64
+	}{
+		{"client, full", client, fromClient, fromServer, 2048, 1},
+		{"client, not full", client, fromClient, fromServer, 2047, 2},
+		{"server, full", server, fromServer, fromClient, 4096, 2},
+		{"server, as the client", server, fromServer, fromClient, 2048, 2},
+	} {
+		before, data := test.conn.writes.Load(), bytes.Repeat([]byte("x"), test.length)
+		go test.from.Write(data)
+		got := make([]byte, test.length)
+		if _, err := io.ReadFull(test.to, got); err != nil || !bytes.Equal(got, data) {
+			t.Fatalf("%s: %v", test.name, err)
+		}
+		if n := test.conn.writes.Load() - before; n != test.expected {
+			t.Errorf("%s: %d writes, expected %d", test.name, n, test.expected)
 		}
 	}
 }

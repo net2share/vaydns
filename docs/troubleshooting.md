@@ -64,6 +64,7 @@ The network may block the resolver, or filter or change DNS messages. Try these 
 - **Everything:** try another resolver. If it is far away, more `-udp-workers` can help, but then the client also reaches the [limit of a resolver](resolvers.md#limits-of-public-resolvers) sooner.
 - **Now slow, now fast, or some connections fail:** if the name of your server (`tns`) has an AAAA record, remove it, see [IPv6](dns-setup.md#ipv6).
 - **Websites, while a download is running:** try `-kcp-window-size 64` on the server, see [Websites load slowly beside a download](tuning.md#websites-load-slowly-beside-a-download).
+- **Websites, while something is uploaded:** update the client to v0.4.1 or later. Fewer packets of the uploads then wait in front of a new connection. The server can stay as it is.
 - **Uploads:** a query has little room for data, and a long tunnel domain leaves even less. Try `-max-qname-len 253`, see [Faster uploads with long names](resolvers.md#faster-uploads-with-long-names). Use a short domain, and do not set a lower `-max-qname-len` than the resolver needs, see [Resolvers that take only short names](resolvers.md#resolvers-that-take-only-short-names).
 - **Downloads:** with `a`, `cname`, `ns`, `mx`, `srv` and `ptr`, an answer carries much less data than with `txt`, see [Record types](resolvers.md#record-types).
 - **With `-dot` or `-tcp`:** some resolvers answer the queries of a connection one after another, see [Notes on resolver software](resolvers.md#notes-on-resolver-software).

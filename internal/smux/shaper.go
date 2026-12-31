@@ -32,9 +32,11 @@ const (
 	// packets.
 	frameCost = 64
 	// firstBytes is how much of a stream goes first. That is enough for the handshakes and the first
-	// request of most connections, but only for one full frame of an upload. Otherwise, new
-	// connections would have to wait while some uploads begin.
+	// request of most connections. Of full frames, which an upload has, it is only one large one, or as
+	// many small ones as firstFull has room for. Otherwise, new connections would have to wait while some
+	// uploads begin.
 	firstBytes = 6 * 1024
+	firstFull  = 4 * 1024
 )
 
 // shaperQueue decides which frame is next. (VayDNS)

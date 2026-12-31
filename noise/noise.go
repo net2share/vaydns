@@ -49,6 +49,9 @@ func readMessage(r io.Reader) ([]byte, error) {
 // keepalive: the header of the frame and the tag.
 const keepaliveLen = 8 + 16
 
+// uploadLen is the size of the message for a full frame of the client.
+const uploadLen = 2048 + 16
+
 // writeMessage writes msg as a length-prefixed message to w. It panics if the
 // length of msg cannot be represented in 16 bits.
 //
@@ -74,15 +77,24 @@ func writeMessage(w io.Writer, msg []byte) error {
 	return err
 }
 
+// writeJoined is writeMessage with one Write. It is for the full frames of the client: an upload would
+// lose one query of 85 for the lengths. Not for the server: its window counts packets, so with fuller
+// ones, small answers would have to wait behind more data of a download.
+func writeJoined(w io.Writer, msg []byte) error {
+	_, err := w.Write(append(binary.BigEndian.AppendUint16(make([]byte, 0, 2+len(msg)), uint16(len(msg))), msg...))
+	return err
+}
+
 // socket is the internal type that represents a Noise-wrapped
 // io.ReadWriteCloser.
 type socket struct {
+	isClient   bool
 	recvPipe   *io.PipeReader
 	sendCipher *noise.CipherState
 	io.ReadWriteCloser
 }
 
-func newSocket(rwc io.ReadWriteCloser, recvCipher, sendCipher *noise.CipherState) *socket {
+func newSocket(isClient bool, rwc io.ReadWriteCloser, recvCipher, sendCipher *noise.CipherState) *socket {
 	pr, pw := io.Pipe()
 	// This loop calls readMessage, decrypts the messages, and feeds them
 	// into recvPipe where they will be returned from Read.
@@ -106,6 +118,7 @@ func newSocket(rwc io.ReadWriteCloser, recvCipher, sendCipher *noise.CipherState
 		}
 	}()
 	return &socket{
+		isClient:        isClient,
 		sendCipher:      sendCipher,
 		recvPipe:        pr,
 		ReadWriteCloser: rwc,
@@ -136,7 +149,11 @@ func (s *socket) Write(p []byte) (int, error) {
 		if err != nil {
 			return total, err
 		}
-		err = writeMessage(s.ReadWriteCloser, msg)
+		write := writeMessage
+		if s.isClient && len(msg) >= uploadLen {
+			write = writeJoined
+		}
+		err = write(s.ReadWriteCloser, msg)
 		if err != nil {
 			return total, err
 		}
@@ -191,7 +208,7 @@ func NewClient(rwc io.ReadWriteCloser, serverPubkey []byte) (io.ReadWriteCloser,
 		return nil, errors.New("unexpected server payload")
 	}
 
-	return newSocket(rwc, recvCipher, sendCipher), nil
+	return newSocket(true, rwc, recvCipher, sendCipher), nil
 }
 
 // NewServer wraps an io.ReadWriteCloser in a Noise protocol as a server, and
@@ -232,7 +249,7 @@ func NewServer(rwc io.ReadWriteCloser, serverPrivkey []byte) (io.ReadWriteCloser
 		return nil, err
 	}
 
-	return newSocket(rwc, recvCipher, sendCipher), nil
+	return newSocket(false, rwc, recvCipher, sendCipher), nil
 }
 
 // GeneratePrivkey generates a private key. The corresponding public key can be

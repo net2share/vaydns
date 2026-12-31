@@ -12,6 +12,7 @@ import (
 	"github.com/xtaci/kcp-go/v5"
 
 	"github.com/net2share/vaydns/dns"
+	"github.com/net2share/vaydns/internal/line"
 	"github.com/net2share/vaydns/turbotunnel"
 )
 
@@ -399,7 +400,7 @@ func TestDataLeavesRoom(t *testing.T) {
 	}
 	defer conn.Close()
 	maxData := tunnel.maxData(domain, mtu)
-	c := kcpConn{conn, maxData}
+	c := kcpConn{conn, maxData, line.New(0)}
 	var received []byte
 	for _, n := range []int{7, 100, 193} {
 		if written, err := c.Write(bytes.Repeat([]byte{byte(n)}, n)); written != n || err != nil {

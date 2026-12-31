@@ -402,3 +402,81 @@ func TestSmallRequestBesideDownloads(t *testing.T) {
 	}
 	t.Logf("answer after %v", time.Since(start))
 }
+
+// roomConn is a connection that has room for the next frame when somebody says so.
+type roomConn struct {
+	net.Conn
+	room chan struct{}
+}
+
+func (c roomConn) WaitForRoom(closed <-chan struct{}) {
+	select {
+	case <-c.room:
+	case <-closed:
+	}
+}
+
+// The next frame is chosen when the connection has room, not before. Otherwise, a small request waits for a frame that has less right
+// to go first.
+func TestChoiceWhenThereIsRoom(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		a, b := net.Pipe()
+		defer b.Close()
+		config := DefaultConfig()
+		config.Version, config.KeepAliveDisabled = 2, true
+		s, err := Client(roomConn{a, make(chan struct{}, 10)}, config)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer s.Close()
+		room := s.conn.(roomConn).room
+		go s.writeFrameInternal(newFrameWith(cmdPSH, 1, 1000), nil, CLSDATA)
+		synctest.Wait() // it could go now, but there is no room
+		go s.writeFrameInternal(newFrameWith(cmdPSH, 3, 10), nil, CLSCTRL)
+		synctest.Wait()
+		for i, expected := range []uint32{3, 1} {
+			room <- struct{}{}
+			var header rawHeader
+			if _, err := io.ReadFull(b, header[:]); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := io.CopyN(io.Discard, b, int64(header.Length())); err != nil {
+				t.Fatal(err)
+			}
+			if header.StreamID() != expected {
+				t.Errorf("frame %d is of stream %d, expected %d", i, header.StreamID(), expected)
+			}
+		}
+	})
+}
+
+func newFrameWith(cmd byte, sid uint32, length int) Frame {
+	f := newFrame(2, cmd, sid)
+	f.data = make([]byte, length)
+	return f
+}
+
+// Of full frames, which an upload has, one large one goes first, or some small ones, also after a small answer. The server has large
+// ones, the client small ones.
+func TestFullFramesThatGoFirst(t *testing.T) {
+	for _, test := range []struct {
+		frameSize, size int
+		before          uint32
+		expected        CLASSID
+	}{
+		{4088, 4088, 0, CLSCTRL},
+		{4088, 4088, 100, CLSCTRL},
+		{4088, 4088, 2056, CLSCTRL},
+		{4088, 4088, 4088, CLSDATA},
+		{4088, 2000, 4088, CLSCTRL},
+		{2040, 2040, 0, CLSCTRL},
+		{2040, 2040, 2040, CLSCTRL},
+		{2040, 2040, 4080, CLSDATA},
+		{2040, 2000, 4080, CLSCTRL},
+	} {
+		s := &stream{frameSize: test.frameSize, numWritten: test.before}
+		if class := s.class(test.size); class != test.expected {
+			t.Errorf("%d bytes after %d, with frames of %d: class %v, expected %v", test.size, test.before, test.frameSize, class, test.expected)
+		}
+	}
+}

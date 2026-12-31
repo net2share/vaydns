@@ -1,8 +1,8 @@
 This is [smux](https://github.com/xtaci/smux) v1.5.50 without its tests, with a few changes, marked with "VayDNS".
 
-`shaper.go`: another rule decides which frame is next. In smux, each stream has one turn after the other. Then each step of a new connection (open, SOCKS, login, TLS, request) waits for 4 KB of every upload: beside 8 uploads with 7 KB/s together, that took 28 seconds. Here:
+`shaper.go`: another rule decides which frame is next. In smux, each stream has one turn after the other. Then each step of a new connection (open, SOCKS, login, TLS, request) waits for a frame of every upload: beside 8 uploads with 7 KB/s together and frames of 4 KB, that took 28 seconds. Here:
 
-1. Control frames and the first 6 KB of each stream go first, in the order in which they came.
+1. Control frames and the first 6 KB of each stream go first, in the order in which they came. Of the client's full frames (2 KB), which only uploads have, it is 4 KB.
 2. All other data shares the path equally, by bytes: a frame is due after as many times its own size as such frames are waiting now.
 3. So a small frame, such as a key press, does not wait for a large one of each upload.
 4. A frame of this data that has waited three times as long goes before everything. So uploads keep about 30 % of the path beside any number of new connections (22 % beside 1,000).
@@ -11,6 +11,8 @@ This is [smux](https://github.com/xtaci/smux) v1.5.50 without its tests, with a 
 The price: beside many small connections at a time, such as those of a port scanner, uploads get less than with turns: 85 instead of 98 % of the path at 5 connections, 50 instead of 91 % at 30, 30 instead of 76 % at 100. Beside 30 HTTP requests at a time, it is 37 instead of 86 %. The server uses the same rule for downloads. The fix for https://github.com/xtaci/smux/issues/131, which v1.5.64 has, is not needed with it.
 
 Also in `shaper.go`: a `Write` that has reached its deadline leaves its place to the next one of its stream, so that a program with short deadlines sends something too. v1.5.64 does not have this. And `sendLoop` lets new frames into the queue when it is not full any more, not only when it is empty.
+
+`session.go`, `sendLoop`: if the connection below has `WaitForRoom`, it is called before the choice of each frame. In the client, KCP takes a whole window of packets, and with few queries per second, they wait for seconds in front of the wire, where no order helps. So the client lets frames wait here instead, see `internal/line`.
 
 `stream.go`: the changes are for streams whose session ends. Without them, `Read` could return `io.EOF` although the peer had not sent everything, and an error although it had, in the second case without the rest of the data. Newer versions have the first of these.
 
@@ -24,4 +26,4 @@ Also in `shaper.go`: a `Write` that has reached its deadline leaves its place to
 
 Newer versions do not suit VayDNS as they are. Since v1.5.54, `Write` does not end when the peer closes the stream. So each cancelled download would stay open in the server until the session ends.
 
-Go back to the original package when a release does not let new connections wait for a turn of each upload, lets the next `Write` take the place of one that has reached its deadline, sends window updates whatever the deadline of `Read`, `Write` ends when the peer closes the stream, and the changes in `stream.go` are not needed any more. `shaper_test.go`, `TestWriteAfterPeerClosed`, `TestAnswerBeforeStreamIsOpen`, `write_test.go`, `deadline_test.go` and, in the client, `TestReadAfterSession` check that.
+Go back to the original package when a release does not let new connections wait for a turn of each upload, lets the next `Write` take the place of one that has reached its deadline, sends window updates whatever the deadline of `Read`, asks the connection below for room before it chooses a frame (`WaitForRoom`), `Write` ends when the peer closes the stream, and the changes in `stream.go` are not needed any more. `shaper_test.go`, `TestWriteAfterPeerClosed`, `TestAnswerBeforeStreamIsOpen`, `write_test.go`, `deadline_test.go` and, in the client, `TestReadAfterSession` check that.

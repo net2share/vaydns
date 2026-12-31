@@ -554,7 +554,11 @@ func (s *stream) writeV2(b []byte) (n int, err error) {
 
 // class returns the class of the next size bytes. (VayDNS)
 func (s *stream) class(size int) CLASSID {
-	if int64(atomic.LoadUint32(&s.numWritten))+int64(size) <= firstBytes {
+	first := int64(firstBytes)
+	if size == s.frameSize && 2*size <= firstFull { // only for the small ones of the client
+		first = firstFull
+	}
+	if int64(atomic.LoadUint32(&s.numWritten))+int64(size) <= first {
 		return CLSCTRL
 	}
 	return CLSDATA

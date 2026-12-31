@@ -40,6 +40,7 @@ import (
 
 	"github.com/net2share/vaydns/dns"
 	"github.com/net2share/vaydns/internal/kcpcheck"
+	"github.com/net2share/vaydns/internal/line"
 	"github.com/net2share/vaydns/internal/smux"
 	"github.com/net2share/vaydns/noise"
 	"github.com/net2share/vaydns/turbotunnel"
@@ -1002,6 +1003,7 @@ func (t *Tunnel) initiateKCPConn(mtu int) (int, error) {
 
 func (t *Tunnel) openKCP(tr *transport, mtu int) (*kcp.UDPSession, *liveness, error) {
 	live := newLiveness()
+	live.line = line.New(mtu - kcp.IKCP_OVERHEAD)
 	live.log, live.quiet = t.logger(), min(t.effectiveKeepAlive(), 365*24*time.Hour)+outageAfter
 	live.datagrams.Store(overUDP(tr.resolverConn))
 	live.stuck.queries, live.stuck.last = &tr.dnsPacketConn.queries, &cmp.Or(t.original, t).lastStuck
@@ -1053,7 +1055,7 @@ func (t *Tunnel) InitiateNoiseChannel() error {
 	if used { // another handshake would break the session
 		return errors.New("KCP connection already has a noise channel")
 	}
-	rw, err := noiseHandshake(kcpConn{conn, maxData}, resolverConn, t.TunnelServer.decodedPubKey(), t.HandshakeTimeout)
+	rw, err := noiseHandshake(kcpConn{conn, maxData, line.New(0)}, resolverConn, t.TunnelServer.decodedPubKey(), t.HandshakeTimeout)
 	t.mu.Lock()
 	replaced := t.kcpConn != conn
 	if err == nil && !replaced {
@@ -1080,10 +1082,10 @@ func (t *Tunnel) smuxConfig() *smux.Config {
 	config.KeepAliveInterval = t.effectiveKeepAlive()
 	config.KeepAliveTimeout = math.MaxInt64 // liveness.watch ends it instead
 	config.MaxReceiveBuffer, config.MaxStreamBuffer = t.effectiveBuffers()
-	// Other streams have to wait until a frame is sent. With the default of 32
-	// KB, an upload would make every small request wait for seconds. With its
-	// header of 8 bytes, a full frame fits into one Noise message of 4096.
-	config.MaxFrameSize = 4096 - 8
+	// Other streams have to wait until a frame is sent, which takes about 85 queries for 2 KB. With the
+	// default of 32 KB, an upload would make every small request wait for seconds. Most requests fit into
+	// one frame: each has about 30 bytes of headers, and the last packet of each is not full.
+	config.MaxFrameSize = 2048 - 8
 	return config
 }
 

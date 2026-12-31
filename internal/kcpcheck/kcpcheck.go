@@ -3,6 +3,7 @@ package kcpcheck
 
 import (
 	"encoding/binary"
+	"iter"
 	"math"
 
 	"github.com/xtaci/kcp-go/v5"
@@ -23,6 +24,19 @@ func Valid(p []byte) bool {
 // KCP sends.
 func Exact(p []byte) bool {
 	return rest(p) == 0
+}
+
+// Segments returns the segments of a valid packet.
+func Segments(p []byte) iter.Seq[[]byte] {
+	return func(yield func([]byte) bool) {
+		for len(p) >= kcp.IKCP_OVERHEAD {
+			n := kcp.IKCP_OVERHEAD + int(binary.LittleEndian.Uint32(p[20:]))
+			if !yield(p[:n]) {
+				return
+			}
+			p = p[n:]
+		}
+	}
 }
 
 // rest returns how many bytes follow the last segment of p, or -1 if p is not valid.
