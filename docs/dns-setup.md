@@ -44,7 +44,9 @@ If the DNS record of the tunnel points to an address that is not the main one of
 
 ## IPv6
 
-Normally, leave out an AAAA record for `tns`. Public resolvers reach the server over IPv4. If there is an AAAA record, they send a part of the queries over IPv6, about half of them in one of our tests. If the server does not answer there, these queries are lost, and the tunnel is slow or fails now and then.
+Normally, leave out an AAAA record for `tns`. Without it, resolvers send all queries over IPv4. With it, they use both ways: in one of our tests, about half of the queries came over IPv6. If the server does not answer there, these queries are lost, and the tunnel is slow or fails now and then.
+
+Only a server without a public IPv4 address needs the AAAA record, instead of the A record. Resolvers that have no IPv6 cannot reach such a server. This is only about the way from the resolver to the server: a client can use the IPv6 address of a resolver in any case.
 
 If you want an AAAA record, all of this must be right:
 
