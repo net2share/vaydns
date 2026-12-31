@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/net2share/vaydns/internal/kcpcheck"
+	"github.com/net2share/vaydns/internal/line"
 	"github.com/net2share/vaydns/internal/smux"
 	"github.com/xtaci/kcp-go/v5"
 )
@@ -91,6 +92,11 @@ type liveness struct {
 
 	stuck stuck
 
+	line *line.Line // the data that waits for a query, and what is on its way
+	// writing is held from the check for room in the queue until the packet is in it, because KCP and the timers of held copies
+	// write at the same time. A packet that is lost there after line has counted it would be waited for.
+	writing sync.Mutex
+
 	datagrams atomic.Bool // whether queries are sent over UDP, for skipLateTime
 
 	// Only for skipLateTime: when the last packet arrived, and the first one after the last
@@ -108,7 +114,7 @@ type liveness struct {
 func newLiveness() *liveness {
 	// A moment ago, because the clock of Windows can stand still for 16 ms, and now must
 	// not return 0, which has another meaning for wait and lost.
-	return &liveness{start: time.Now().Add(-1), setInterval: func(int) {}, timeout: func() time.Duration { return 0 }, stuck: stuck{queries: new(queryCount), last: new(atomic.Pointer[time.Time])}}
+	return &liveness{start: time.Now().Add(-1), line: line.New(0), setInterval: func(int) {}, timeout: func() time.Duration { return 0 }, stuck: stuck{queries: new(queryCount), last: new(atomic.Pointer[time.Time])}}
 }
 
 func (l *liveness) now() int64 { return int64(time.Since(l.start)) }
@@ -350,6 +356,7 @@ func (c livePacketConn) ReadFrom(p []byte) (int, net.Addr, error) {
 		}
 		if n >= kcp.IKCP_OVERHEAD && binary.LittleEndian.Uint32(p) == conv {
 			c.received()
+			c.line.Received(p[:n], time.Now())
 			c.survived(p[:n])
 			if c.stuck.receive(p[:n], time.Now(), c.timeout()) {
 				c.isStuck()
@@ -429,17 +436,7 @@ func (l *liveness) isUsual(age time.Duration) bool {
 }
 
 // segments returns the segments of a valid packet.
-func segments(p []byte) iter.Seq[[]byte] {
-	return func(yield func([]byte) bool) {
-		for len(p) >= kcp.IKCP_OVERHEAD {
-			n := kcp.IKCP_OVERHEAD + int(binary.LittleEndian.Uint32(p[20:]))
-			if !yield(p[:n]) {
-				return
-			}
-			p = p[n:]
-		}
-	}
-}
+func segments(p []byte) iter.Seq[[]byte] { return kcpcheck.Segments(p) }
 
 // lastSegment returns the last segment with this command in a valid packet, or nil.
 func lastSegment(p []byte, cmd byte) (last []byte) {
@@ -454,6 +451,23 @@ func lastSegment(p []byte, cmd byte) (last []byte) {
 // WriteTo is called by KCP, and remembers the data for again.
 func (c livePacketConn) WriteTo(p []byte, addr net.Addr) (int, error) {
 	if len(p) >= kcp.IKCP_OVERHEAD {
+		c.writing.Lock()
+		defer c.writing.Unlock()
+		isEmpty := true // without the queue
+		if dns, ok := c.PacketConn.(*DNSPacketConn); ok {
+			queue := dns.OutgoingQueue(addr)
+			if len(queue) == cap(queue) && dns.drops {
+				return len(p), nil // it would be lost there, and KCP sends it again
+			}
+			isEmpty = len(queue) == 0
+		}
+		if wait, useless := c.line.Check(p, time.Now(), c.timeout(), isEmpty); useless {
+			return len(p), nil
+		} else if wait > 0 {
+			later := line.Later(p, wait)
+			time.AfterFunc(wait, func() { c.WriteTo(later, addr) })
+			return len(p), nil
+		}
 		if number, again := c.stuck.send(p, time.Now()); again {
 			c.repeat(number, addr)
 		}
@@ -580,6 +594,9 @@ func (c liveChannel) Read(p []byte) (int, error) {
 	c.wait.Store(0)
 	return n, err
 }
+
+// WaitForRoom is called by smux before it chooses the next frame, so that a small request does not have to wait behind uploads.
+func (c liveChannel) WaitForRoom(closed <-chan struct{}) { c.line.Wait(closed) }
 
 // Write also notices when the tunnel is idle: then smux writes only keepalives.
 func (c liveChannel) Write(p []byte) (int, error) {

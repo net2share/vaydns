@@ -84,8 +84,8 @@ func TestSmuxFrameSize(t *testing.T) {
 			if _, err := stream.Write(make([]byte, upload)); err != nil {
 				t.Fatal(err)
 			}
-			// Larger frames would also need a second Noise message each.
-			if n := <-largest; n == 0 || n > 4096 {
+			// A small request waits for one frame of each step, and with larger ones, that takes twice as long.
+			if n := <-largest; n == 0 || n > 2048 {
 				t.Errorf("largest frame: %d bytes", n)
 			}
 		})
@@ -267,11 +267,15 @@ func newTunnelInMemory(t *testing.T) (*Tunnel, *kcp.Listener, []byte) {
 	addr := turbotunnel.DummyAddr{}
 	client := turbotunnel.NewQueuePacketConn(addr, 0, 0, "")
 	server := turbotunnel.NewQueuePacketConn(addr, 0, 0, "")
+	dnsConn := &DNSPacketConn{QueuePacketConn: client}
 	for from, to := range map[*turbotunnel.QueuePacketConn]*turbotunnel.QueuePacketConn{client: server, server: client} {
 		go func() {
 			for {
 				select {
 				case p := <-from.OutgoingQueue(addr):
+					if from == client {
+						dnsConn.leaves(p, 0) // as sendLoop does
+					}
 					to.QueueIncoming(p, addr)
 				case <-from.Closed():
 					return
@@ -283,7 +287,7 @@ func newTunnelInMemory(t *testing.T) (*Tunnel, *kcp.Listener, []byte) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	tunnel := withSettings(&Tunnel{transport: transport{remoteAddr: addr, dnsPacketConn: &DNSPacketConn{QueuePacketConn: client}}})
+	tunnel := withSettings(&Tunnel{transport: transport{remoteAddr: addr, dnsPacketConn: dnsConn}})
 	tunnel.TunnelServer.PubKey = noise.EncodeKey(noise.PubkeyFromPrivkey(privkey))
 	t.Cleanup(func() { tunnel.Close(); ln.Close(); server.Close() })
 	return tunnel, ln, privkey

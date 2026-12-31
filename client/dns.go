@@ -21,6 +21,7 @@ import (
 	"github.com/net2share/vaydns/internal/recordtype"
 	"github.com/net2share/vaydns/internal/survive"
 	"github.com/net2share/vaydns/turbotunnel"
+	"github.com/xtaci/kcp-go/v5"
 )
 
 const (
@@ -255,6 +256,7 @@ type DNSPacketConn struct {
 	// Sending on pollChan permits sendLoop to send an empty polling query.
 	// sendLoop also does its own polling according to a time schedule.
 	pollChan chan struct{}
+	drops    bool // whether a packet of KCP is lost when the queue is full
 	// urgent has a packet that sendLoop sends before all others.
 	urgent chan []byte
 	// rateLimiter throttles outgoing DNS queries (nil = unlimited).
@@ -340,6 +342,7 @@ func newDNSPacketConn(transport net.PacketConn, addr net.Addr, domain dns.Name, 
 		domain:          domain,
 		rrType:          rrType,
 		pollChan:        make(chan struct{}, pollLimit),
+		drops:           overflowMode != turbotunnel.QueueOverflowBlock,
 		urgent:          make(chan []byte, 1),
 		rateLimiter:     rateLimiter,
 		maxQnameLen:     maxQnameLen,
@@ -994,6 +997,14 @@ func (c *DNSPacketConn) waitForRoom() {
 	}
 }
 
+// leaves tells the session of p that sendLoop has taken it from the queue.
+func (c *DNSPacketConn) leaves(p []byte, queued int) {
+	if live := c.live.Load(); live != nil && len(p) >= kcp.IKCP_OVERHEAD && binary.LittleEndian.Uint32(p) == live.conv.Load() {
+		live.line.Queued(queued)
+		live.line.Leaves(p, time.Now())
+	}
+}
+
 // noteTaken is for a transport, after it has taken a message from its outgoing queue.
 func noteTaken(taken chan<- struct{}) {
 	select {
@@ -1063,6 +1074,7 @@ func (c *DNSPacketConn) sendLoop() {
 			case <-closed:
 				return
 			case p = <-outgoing:
+				c.leaves(p, len(outgoing))
 			default:
 			}
 		}
@@ -1072,6 +1084,7 @@ func (c *DNSPacketConn) sendLoop() {
 				return
 			case p = <-c.urgent:
 			case p = <-outgoing:
+				c.leaves(p, len(outgoing))
 			case <-searchAgain:
 				c.search.wakeUp() // for the select above
 				continue

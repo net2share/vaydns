@@ -13,9 +13,8 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/xtaci/kcp-go/v5"
-
 	"github.com/net2share/vaydns/dns"
+	"github.com/net2share/vaydns/internal/line"
 	"github.com/net2share/vaydns/internal/recordtype"
 	"github.com/net2share/vaydns/noise"
 )
@@ -323,12 +322,22 @@ func untilDone(ctx context.Context, conn io.Closer, f func() error) error {
 // kcpConn is the connection of KCP for the Noise channel, with at most maxData bytes of data in a
 // packet.
 type kcpConn struct {
-	*kcp.UDPSession
+	kcpSession
 	maxData int
+	line    *line.Line
+}
+
+// kcpSession is what kcpConn needs of a *kcp.UDPSession.
+type kcpSession interface {
+	net.Conn
+	WriteBuffers(v [][]byte) (n int, err error)
 }
 
 func (c kcpConn) Write(p []byte) (int, error) {
-	return c.WriteBuffers(slices.Collect(slices.Chunk(p, c.maxData)))
+	c.line.Taken(len(p)) // before KCP has it, because the first packet can leave during the Write
+	n, err := c.WriteBuffers(slices.Collect(slices.Chunk(p, c.maxData)))
+	c.line.Taken(n - len(p))
+	return n, err
 }
 
 // createSession creates a session over tr. It gives up when ctx is done. started is called
@@ -346,7 +355,7 @@ func (t *Tunnel) createSession(ctx context.Context, tr *transport, mtu int, star
 	started(path, live)
 	var rw io.ReadWriteCloser
 	err = untilDone(ctx, conn, func() (err error) {
-		rw, err = noiseHandshake(kcpConn{conn, t.maxData(tr.dnsPacketConn.domain, mtu)}, tr.resolverConn, t.TunnelServer.decodedPubKey(), t.HandshakeTimeout)
+		rw, err = noiseHandshake(kcpConn{conn, t.maxData(tr.dnsPacketConn.domain, mtu), live.line}, tr.resolverConn, t.TunnelServer.decodedPubKey(), t.HandshakeTimeout)
 		return err
 	})
 	if err != nil {
