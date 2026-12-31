@@ -28,6 +28,10 @@ type twoNetworks struct {
 	refused, answered atomic.Int32 // responses to small with an error, and without one
 	truncated         atomic.Int32 // of the latter
 	overTCP           atomic.Int32 // queries of smallResolver over TCP
+
+	// If it is not 0, small has so many networks: queries over UDP come from each of them in turn, and those over TCP from the
+	// last one, which asks over UDP only after a while.
+	many, next atomic.Int32
 }
 
 func (c *twoNetworks) ReadFrom(p []byte) (int, net.Addr, error) {
@@ -38,6 +42,13 @@ func (c *twoNetworks) ReadFrom(p []byte) (int, net.Addr, error) {
 	ip := c.large
 	if n > 12 && binary.BigEndian.Uint16(p[n-8:]) == 512 {
 		ip = *c.small.Load()
+		if many := c.many.Load(); many > 0 {
+			n := c.next.Add(1)
+			if n < 20*many {
+				many--
+			}
+			ip = net.IPv4(198, 18, byte(n%many), 1)
+		}
 	}
 	return n, &net.UDPAddr{IP: ip, Port: addr.(*net.UDPAddr).Port}, nil
 }
@@ -91,7 +102,11 @@ func (c smallNetworkConn) Read(p []byte) (int, error) {
 }
 
 func (c smallNetworkConn) RemoteAddr() net.Addr {
-	return &net.TCPAddr{IP: *c.networks.small.Load(), Port: c.Conn.RemoteAddr().(*net.TCPAddr).Port}
+	ip := *c.networks.small.Load()
+	if many := c.networks.many.Load(); many > 0 {
+		ip = net.IPv4(198, 18, byte(many-1), 1)
+	}
+	return &net.TCPAddr{IP: ip, Port: c.Conn.RemoteAddr().(*net.TCPAddr).Port}
 }
 
 // A client uses two resolvers at the same time, and one of them accepts only small responses. The
@@ -197,6 +212,27 @@ func TestSmallResolverWhenTCPHangs(t *testing.T) {
 				t.Errorf("the data needed %v", d)
 			}
 		})
+	}
+}
+
+// A large resolver that accepts only small responses over UDP asks from many networks, but has one TCP connection, from one of them. The
+// server must learn that TCP works for all of them, and not refuse their queries. That one can be the last to ask over UDP.
+func TestSmallResolverWithManyNetworks(t *testing.T) {
+	conn, stream, isStopped, _ := newSmallBesideLarge(t, true)
+	conn.many.Store(48)
+	isStopped.Store(true)
+	for start := time.Now(); ; {
+		refused, answered := conn.refused.Load(), conn.answered.Load()
+		if err := roundTrip(stream, 20000); err != nil {
+			t.Fatalf("after %v: %v", time.Since(start), err)
+		}
+		refused, answered = conn.refused.Load()-refused, conn.answered.Load()-answered
+		if answered > 20 && refused*50 <= answered { // some are under way when the resolver is told
+			return
+		}
+		if time.Since(start) > 15*time.Second {
+			t.Fatalf("the server still refuses %d of %d queries", refused, refused+answered)
+		}
 	}
 }
 

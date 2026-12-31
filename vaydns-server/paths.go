@@ -316,6 +316,9 @@ func (p *clientPaths) tryNew(id turbotunnel.ClientID, addr net.Addr, now time.Ti
 
 // toldNetwork records a truncated response to the resolver at addr.
 func (p *clientPaths) toldNetwork(id turbotunnel.ClientID, addr net.Addr, now time.Time) {
+	if p.tcp != nil {
+		p.tcp.tells(networkOf(addr))
+	}
 	p.get(id, func(path *clientPath) {
 		network := path.refresh(addr)
 		if network.truncated++; network.truncated == 1 {
@@ -324,12 +327,20 @@ func (p *clientPaths) toldNetwork(id turbotunnel.ClientID, addr net.Addr, now ti
 	})
 }
 
-// arrived records a query over TCP from the resolver at addr.
-func (p *clientPaths) arrived(id turbotunnel.ClientID, addr net.Addr) {
+// arrived records a query over TCP from the resolver at addr. told is the network that was told to use it for this answer, or nil. A
+// large resolver has many networks, and often asks over TCP from another one. TCP works for the one that was told as well: else the
+// server would never learn that, and refuse nearly all of its queries.
+func (p *clientPaths) arrived(id turbotunnel.ClientID, addr net.Addr, told *netip.Prefix) {
+	networks := []netip.Prefix{networkOf(addr)}
+	if told != nil && told.IsValid() && *told != networks[0] && p.tcp.proves(networks[0], *told) {
+		networks = append(networks, *told)
+	}
 	p.get(id, func(path *clientPath) {
 		path.triedNew = time.Time{}
-		if network := path.of(addr); network != nil {
-			network.truncated, network.stopped = 0, time.Time{}
+		for i := range path.networks {
+			if network := &path.networks[i]; slices.Contains(networks, network.prefix) {
+				network.truncated, network.stopped = 0, time.Time{}
+			}
 		}
 	})
 }

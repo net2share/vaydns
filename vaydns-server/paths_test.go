@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/netip"
+	"slices"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -537,7 +539,7 @@ func TestClientPathsTCPStops(t *testing.T) {
 	}
 	arrives := func(network int) { // as in tcpQueries.receive and recvLoop
 		queries.networks.Set(networkOf(addrIn(network)), true, tcpWorksTime)
-		paths.arrived(id, addrIn(network))
+		paths.arrived(id, addrIn(network), nil)
 		paths.overTCP(id, now, nil)
 	}
 	arrives(1)
@@ -585,6 +587,79 @@ func TestClientPathsTCPStops(t *testing.T) {
 	isInUse = false
 	paths.get(id, func(path *clientPath) { path.of(addrIn(3)).fullSize = now.Add(-tcpWorksTime) })
 	works("the other network is not in use any more", id, 1, true)
+}
+
+// A resolver can ask over TCP from another network than the one that was told to. The query counts for that one, too, but not if several
+// networks were told so for the same question: some of them may belong to a resolver for which TCP does not work. And not if it comes
+// from a network that never asks over UDP: that is another resolver, to which the client has sent the same question. If it asks over UDP
+// later, the query counts from then on: a large resolver can use one TCP connection for all its networks.
+func TestClientPathsTCPFromAnotherNetwork(t *testing.T) {
+	const id = turbotunnel.ClientID("ab")
+	now := time.Unix(1e9, 0)
+	for _, test := range []struct {
+		name   string
+		told   []int // the networks that were told to use TCP for the question
+		from   int   // the one that has used it
+		learnt []int // for which TCP works after that
+		later  []int // and when the one that has used it is told to use it as well
+	}{
+		{"the same one", []int{1}, 1, []int{1}, []int{1}},
+		{"another one", []int{1}, 9, []int{1, 9}, []int{1, 9}},
+		{"another one, which has asked only over TCP so far", []int{1}, 8, []int{8}, []int{1, 8}},
+		{"told twice", []int{1, 1}, 9, []int{1, 9}, []int{1, 9}},
+		{"one of two", []int{1, 2}, 2, []int{2}, []int{2}},
+		{"another one than the two", []int{1, 2}, 8, []int{8}, []int{8}},
+		{"another one than the two, one of them told twice", []int{1, 2, 1}, 9, []int{9}, []int{9}},
+	} {
+		queries, _ := newTestTCPQueries(t, 10, time.Minute)
+		paths := newClientPaths(queries)
+		paths.toldNetwork("cd", addrIn(9), now) // a client of the same large resolver
+		ans := emptyAnswer()
+		for _, network := range test.told {
+			for range 2 { // the second one is for another question
+				paths.toldNetwork(id, addrIn(network), now)
+			}
+			ans.tell(addrIn(network))
+		}
+		queries.works(networkOf(addrIn(test.from))) // as in tcpQueries.receive
+		paths.arrived(id, addrIn(test.from), ans.told.Load())
+		for _, network := range []int{1, 2, 8, 9} {
+			expected := slices.Contains(test.learnt, network)
+			if works := queries.worksFor(addrIn(network)); works != expected {
+				t.Errorf("%s: TCP works for network %d: %v", test.name, network, works)
+			}
+			paths.get(id, func(path *clientPath) {
+				if n := path.of(addrIn(network)); n != nil && (n.truncated == 0) != expected {
+					t.Errorf("%s: network %d still waits for %d queries over TCP", test.name, network, n.truncated)
+				}
+			})
+		}
+		paths.toldNetwork("ef", addrIn(test.from), now)
+		for _, network := range []int{1, 2, 8, 9} {
+			if works := queries.worksFor(addrIn(network)); works != slices.Contains(test.later, network) {
+				t.Errorf("%s: after a query over UDP from there, TCP works for network %d: %v", test.name, network, works)
+			}
+		}
+	}
+}
+
+// What a network has shown that never asks over UDP takes only so much memory.
+func TestTCPNetworkMemory(t *testing.T) {
+	queries, _ := newTestTCPQueries(t, 10, time.Minute)
+	from := networkOf(addrIn(200))
+	for i := range 2 * maxTold {
+		queries.proves(from, netip.PrefixFrom(netip.AddrFrom4([4]byte{10, byte(i >> 8), byte(i), 0}), 24))
+	}
+	for range 3 {
+		queries.proves(from, netip.PrefixFrom(netip.AddrFrom4([4]byte{10, 0, 0, 0}), 24))
+	}
+	if n := len(queries.asker(from).told); n != maxTold {
+		t.Errorf("%d networks", n)
+	}
+	queries.tells(from)
+	if n := len(queries.asker(from).told); n != 0 {
+		t.Errorf("%d networks after the first query over UDP", n)
+	}
 }
 
 // askFullSize sends as many queries for full-size responses as a network needs to count as one that works.
@@ -683,7 +758,7 @@ func TestClientPathsTryNew(t *testing.T) {
 	now = now.Add(time.Second)
 	try("a minute later", id, 4, true)
 	try("another one after that", id, 6, false)
-	paths.arrived(id, addrIn(4))
+	paths.arrived(id, addrIn(4), nil)
 	try("after a query over TCP", id, 6, true)
 
 	// Without the one that asks for full size, each network is tried once a minute, but not more often.
