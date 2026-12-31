@@ -414,6 +414,27 @@ func TestNext(t *testing.T) {
 	}
 }
 
+func TestIsLostOften(t *testing.T) {
+	l := ForServer()
+	now := time.Unix(1e9, 0)
+	p := data(0)
+	l.Check(p, now, time.Second, true)
+	for i := range often + 1 {
+		if l.IsLostOften(p) != (i >= often) {
+			t.Errorf("when it has left %d times: %v", i, i < often)
+		}
+		l.Leaves(p, now)
+	}
+	ack := packet(kcp.IKCP_CMD_ACK, 0, 0)
+	if l.IsLostOften(ack) {
+		t.Error("an acknowledgement with the same number is not lost data")
+	}
+	l.Received(ack, now)
+	if l.IsLostOften(p) {
+		t.Error("it is confirmed, so it is not lost")
+	}
+}
+
 // KCP can put a segment that waits already into a packet with another one that has to go. The first copy still has the same place: when
 // it leaves, those behind it have not left.
 func TestWaitsTwice(t *testing.T) {

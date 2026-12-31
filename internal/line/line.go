@@ -307,6 +307,22 @@ func (l *Line) Next(p []byte, timeout time.Duration) time.Duration {
 	return time.Duration(min(times, maxNext)) * max(longest, leastNext)
 }
 
+// often is after how many times that it has left a packet is one that was lost often.
+const often = 4
+
+// IsLostOften returns whether p has a segment that has left often and is not confirmed.
+func (l *Line) IsLostOften(p []byte) bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	for seg := range kcpcheck.Segments(p) {
+		s := l.segments[binary.LittleEndian.Uint32(seg[kcp.IKCP_SN_OFFSET:])]
+		if seg[4] == kcp.IKCP_CMD_PUSH && s.times >= often && !s.confirmed {
+			return true
+		}
+	}
+	return false
+}
+
 // ToFront is for a packet that Check has let pass. If all its data has left before, it was lost, and the other side cannot use the later
 // data without it. Then ToFront returns true, and the packet has to leave before the line.
 func (l *Line) ToFront(p []byte) bool {
