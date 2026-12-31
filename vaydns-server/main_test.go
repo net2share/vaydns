@@ -61,7 +61,7 @@ func TestStart(t *testing.T) {
 		{"-clientid-size 2 -dnstt-compat", "clientid-size=8 compat=true", true},
 		{"-clientid-size 0", "-clientid-size must be positive", false},
 		{"-keepalive 0", started, true}, // the default
-		{"-keepalive 0 -idle-timeout 2s", "-keepalive (2s) must be less than -idle-timeout (2s)", false},
+		{"-keepalive 0 -idle-timeout 2s", "-idle-timeout (2s) must be more than -keepalive (2s)", false},
 		{"-keepalive -1s", "-keepalive (-1s) must not be negative", false},
 		{"-keepalive 10s", "-keepalive (10s) must be less than -idle-timeout (10s)", false},
 		{"-mtu 4096", "effective MTU 3785", true},
@@ -92,8 +92,8 @@ func TestStart(t *testing.T) {
 		// The defaults with -dnstt-compat are 10s and 2m.
 		{"-dnstt-compat -keepalive 10s", started, true},
 		{"-dnstt-compat -keepalive 2m", "-keepalive (2m0s) must be less than -idle-timeout (2m0s)", false},
-		{"-dnstt-compat -idle-timeout 10s", "-keepalive (10s) must be less than -idle-timeout (10s)", false},
-		{"-dnstt-compat -keepalive 0 -idle-timeout 10s", "-keepalive (10s) must be less than -idle-timeout (10s)", false},
+		{"-dnstt-compat -idle-timeout 10s", "-idle-timeout (10s) must be more than -keepalive (10s)", false},
+		{"-dnstt-compat -keepalive 0 -idle-timeout 10s", "-idle-timeout (10s) must be more than -keepalive (10s)", false},
 		{"-udp 127.0.0.1:PORT -fallback 127.0.0.1:PORT", itself, false},
 		{"-udp :PORT -fallback 127.0.0.1:PORT", itself, false},
 		{"-udp :PORT -fallback OWN:PORT", itself, false},

@@ -39,7 +39,7 @@ Unless a crash or a signal such as `Ctrl+C` ends them, both programs end with on
 
 | Code | Meaning |
 |---|---|
-| `0` | Stopped by `SIGTERM`, as the first process of a container and on Windows also by `Ctrl+C`, or the output of `-h`, `-v` or `-gen-key` is complete |
+| `0` | Stopped by `SIGTERM`, as the first process of a container and on Windows also by `Ctrl+C`, or the output of `-h`, `-v`, `-gen-key` or `-check` is complete |
 | `78` | A setting is wrong, and another start does not help until somebody changes it: a flag, a value, or what is in a file, such as a key that is not one |
 | `1` | Anything else, which the next start may not have: a file cannot be read, a port is taken, or a name cannot be resolved at the moment |
 
