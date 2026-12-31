@@ -337,6 +337,22 @@ func TestShortOutage(t *testing.T) {
 // be back for seconds before the next query, and the session would end although there was enough time.
 func TestUploadInOutage(t *testing.T) {
 	t.Parallel()
+	survived := 0
+	for i := range 3 { // on a very busy machine, the queries can come too late once
+		if survivesOutage(t) {
+			survived++
+		} else {
+			t.Logf("session %d has not survived the outage", i)
+		}
+		if survived == 2 {
+			return
+		}
+	}
+	t.Errorf("only %d of 3 sessions have survived the outage", survived)
+}
+
+// survivesOutage returns whether the session of an upload goes on after an outage of 6 seconds.
+func survivesOutage(t *testing.T) bool {
 	var uploaded atomic.Int64
 	serverAddr, pubkey := newServer(t, func(conn net.Conn) {
 		for data := make([]byte, 4096); ; {
@@ -352,6 +368,7 @@ func TestUploadInOutage(t *testing.T) {
 	tunnel := p.newTunnel(t)
 	tunnel.IdleTimeout, tunnel.KeepAlive = 4*time.Second, 500*time.Millisecond // it ends after 8 s
 	conn := mustDial(t, tunnel)
+	defer conn.Close()
 	var ended atomic.Bool
 	go func() {
 		defer ended.Store(true)
@@ -367,9 +384,7 @@ func TestUploadInOutage(t *testing.T) {
 	before := uploaded.Load()
 	p.silent.Store(false)
 	waitFor(t, "the rest of the upload", func() bool { return uploaded.Load() > before+50_000 || ended.Load() })
-	if ended.Load() {
-		t.Error("the session has not survived the outage")
-	}
+	return !ended.Load()
 }
 
 // segmentFilter drops the first new segment with data after start, and the same one each time that

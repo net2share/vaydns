@@ -1,10 +1,12 @@
 package main
 
 import (
+	"bytes"
 	"cmp"
 	"errors"
 	"fmt"
 	"net"
+	"runtime"
 	"strings"
 	"sync/atomic"
 	"syscall"
@@ -18,14 +20,24 @@ import (
 	"github.com/net2share/vaydns/dns"
 )
 
-// recordLog records what is logged during the test, down to level.
+// recordLog records what is logged during the test, down to level. A test does not wait for the sessions of its server, and they can write
+// their last lines later. So this waits for those of the tests before.
 func recordLog(t *testing.T, level log.Level) *logtest.Hook {
+	t.Helper()
+	waitFor(t, "the end of the sessions of earlier tests", func() bool { return !hasSessions() })
 	logger := log.StandardLogger()
 	oldLevel := log.GetLevel()
 	oldHooks := logger.ReplaceHooks(log.LevelHooks{})
 	t.Cleanup(func() { log.SetLevel(oldLevel); logger.ReplaceHooks(oldHooks) })
 	log.SetLevel(level)
 	return logtest.NewGlobal()
+}
+
+// hasSessions returns whether any server in this process has a session or a stream.
+func hasSessions() bool {
+	stacks := make([]byte, 1<<22)
+	stacks = stacks[:runtime.Stack(stacks, true)]
+	return bytes.Contains(stacks, []byte("vaydns-server.acceptSessions.func")) || bytes.Contains(stacks, []byte("vaydns-server.acceptStreams.func"))
 }
 
 func logged(hook *logtest.Hook, text string) (n int) {
