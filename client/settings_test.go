@@ -16,6 +16,7 @@ import (
 	"reflect"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"testing"
@@ -164,15 +165,16 @@ func TestSettingsParallel(t *testing.T) {
 				}
 			}))
 			done := make(chan error, 10)
+			var steps sync.WaitGroup
 			for range 3 {
 				go func() { done <- tunnel.ListenAndServe("127.0.0.1:0") }()
-				go func() {
+				steps.Go(func() {
 					err := tunnel.InitiateResolverConnection()
 					if err == nil {
 						tunnel.InitiateDNSPacketConn(tunnel.TunnelServer.Addr)
 						tunnel.InitiateKCPConn(0)
 					}
-				}()
+				})
 			}
 			for range 3 {
 				mustWait(t, listening)
@@ -181,7 +183,9 @@ func TestSettingsParallel(t *testing.T) {
 			for range 3 {
 				mustEndWith(t, done, net.ErrClosed)
 			}
+			steps.Wait()
 			tunnel.Close() // what the steps have opened after the first one
+			nothingLeft(t) // it would write into the log of the next tests
 			log.StandardLogger().ReplaceHooks(hooks)
 		}
 	}

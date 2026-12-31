@@ -262,12 +262,18 @@ func TestForgedAnswersFirst(t *testing.T) {
 			time.AfterFunc(100*time.Millisecond, func() { r.answer(addr, id, dns.RcodeNoError) })
 		}
 	}()
-	for id := range uint16(queries) {
-		c.WriteTo(binary.BigEndian.AppendUint16(nil, id), resolver.LocalAddr())
-	}
+	// If a timer is late, more queries wait for their real answer. So not all are sent at once, and there is always a socket for each.
+	underWay := make(chan struct{}, workers+workers/2)
+	go func() {
+		for id := range uint16(queries) {
+			underWay <- struct{}{}
+			c.WriteTo(binary.BigEndian.AppendUint16(nil, id), resolver.LocalAddr())
+		}
+	}()
 	got := make(map[uint16]bool)
 	for len(got) < queries {
 		got[r.received()] = true
+		<-underWay
 	}
 	if limit := c.maxCredit(); limit != workers/2 || c.credit.Load() > limit {
 		t.Errorf("%d workers may go on, expected at most %d", c.credit.Load(), workers/2)
