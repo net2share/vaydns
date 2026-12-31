@@ -94,7 +94,7 @@ For another way, replace `-udp 8.8.8.8:53`:
 | DNS over TLS (DoT), encrypted | `-dot dns.google:853` | [dnsprivacy.org](https://dnsprivacy.org/public_resolvers/#dns-over-tls-dot) |
 | DNS over TCP, if UDP does not work | `-tcp 8.8.8.8:53` | many of those for UDP |
 
-[Transport](client-flags.md#transport) says when to use which.
+[Transport](client-flags.md#transport) says when to use which. You can also give several of these flags, [to use several resolvers together](resolvers.md#several-resolvers). Then the tunnel goes on when one of them fails.
 
 ## 5. Test
 

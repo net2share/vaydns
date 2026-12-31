@@ -303,3 +303,29 @@ func TestRateLimiterAfterReplace(t *testing.T) {
 		}
 	}
 }
+
+// A copy that has reserved its place goes before those that wait, and counts for the limit.
+func TestReserve(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		limiter := NewRateLimiter(10)
+		for range 100 { // until it is even
+			limiter.Wait()
+		}
+		waits := []time.Duration{limiter.reserve(), limiter.reserve()}
+		begin := time.Now()
+		limiter.Wait()
+		waits = append(waits, time.Since(begin))
+		for i, expected := range []time.Duration{100, 200, 300} {
+			if d := waits[i] - expected*time.Millisecond; d < -time.Millisecond || d > time.Millisecond {
+				t.Errorf("place %d: after %v", i, waits[i])
+			}
+		}
+		time.Sleep(time.Minute)
+		if d := limiter.reserve(); d != 0 {
+			t.Errorf("after a pause: %v", d)
+		}
+		if d := (*RateLimiter)(nil).reserve(); d != 0 {
+			t.Errorf("without a limit: %v", d)
+		}
+	})
+}

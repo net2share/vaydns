@@ -127,6 +127,7 @@ type TLSPacketConn struct {
 	blocked     bool          // whether sendLoop waits because pass has not passed one
 	lastWarning time.Time     // about the end of a connection
 	retired     bool          // see retire
+	resting     bool          // see rest
 
 	// what has happened on all connections since second, see tcpLimit.second
 	second    time.Time
@@ -423,7 +424,9 @@ func (c *TLSPacketConn) sendLoop() {
 		case <-timer:
 		case p := <-outgoing:
 			c.connMu.Lock()
-			c.unsent = append(c.unsent, sentMessage{p: p})
+			if !c.resting {
+				c.unsent = append(c.unsent, sentMessage{p: p})
+			}
 			c.connMu.Unlock()
 		}
 	}
@@ -685,9 +688,35 @@ func (c *TLSPacketConn) sendAgain(conn *tcpConn) {
 		queued = max(queued, muchToDo)
 	}
 	again = again[max(len(again)-queued, 0):]
+	if c.resting {
+		again = nil
+	}
 	c.toRepeat = append(slices.Clone(again), c.toRepeat...)
 	c.toRepeat = c.toRepeat[:min(len(c.toRepeat), maxToRepeat)] // KCP repeats the older ones.
 	conn.underWay = nil
+}
+
+// hasUnsent returns whether a message waits for a connection. passed gets a value when one has passed.
+func (c *TLSPacketConn) hasUnsent() bool {
+	c.connMu.Lock()
+	defer c.connMu.Unlock()
+	return len(c.unsent)+len(c.OutgoingQueue(turbotunnel.DummyAddr{})) > 0
+}
+
+// rest drops all messages without an answer, and all that come until wake. It is for a tunnel with several
+// resolvers, when another one has got them. Otherwise, c would connect again and again to send them to
+// a resolver that ends each connection.
+func (c *TLSPacketConn) rest() {
+	c.connMu.Lock()
+	defer c.connMu.Unlock()
+	c.unsent, c.toRepeat, c.resting = nil, nil, true
+}
+
+// wake ends rest.
+func (c *TLSPacketConn) wake() {
+	c.connMu.Lock()
+	defer c.connMu.Unlock()
+	c.resting = false
 }
 
 // open opens a connection when there is none.

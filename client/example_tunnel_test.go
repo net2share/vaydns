@@ -12,7 +12,6 @@ import (
 	"os"
 	"os/signal"
 	"sync"
-	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -160,25 +159,20 @@ func ExampleConnectError() {
 // An app that shows whether the tunnel works, and takes the next resolver after three
 // failures.
 func ExampleTunnel_onState() {
-	resolvers := []client.Resolver{
-		{ResolverType: client.ResolverTypeUDP, ResolverAddr: "8.8.8.8:53"},
-		{ResolverType: client.ResolverTypeDOT, ResolverAddr: "1.1.1.1:853"},
-	}
-	var current atomic.Int64
+	var resolvers []client.Resolver
+	findResolvers := func() []client.Resolver { return resolvers }
+
 	failures := 0
-	tunnel := &client.Tunnel{
-		TunnelServer: server,
-		Resolver: client.Resolver{Open: func(ctx context.Context) (net.PacketConn, error) {
-			return resolvers[int(current.Load())%len(resolvers)].PacketConn(ctx)
-		}},
-		OnState: func(state client.State, err error) {
-			fmt.Println("the tunnel is", state, err)
-			if err == nil {
-				failures = 0
-			} else if failures++; failures%3 == 0 {
-				current.Add(1)
+	tunnel := &client.Tunnel{TunnelServer: server, Resolvers: resolvers}
+	tunnel.OnState = func(state client.State, err error) {
+		fmt.Println("the tunnel is", state, err)
+		if err == nil {
+			failures = 0
+		} else if failures++; failures%3 == 0 {
+			if err := tunnel.SetResolvers(findResolvers()); err != nil { // your function
+				fmt.Println(err)
 			}
-		},
+		}
 	}
 	defer tunnel.Close()
 	fmt.Println(tunnel.ListenAndServe("127.0.0.1:7000"))
@@ -380,7 +374,7 @@ func ExampleTunnel_settings() {
 	ts.ClientIDSize = 3     // deprecated, but works as before in v0.4: must be the same as on the server; leave it 0 (the default) unless the server uses another size than 4, or 2 as before v0.3.0: the client finds out which of these two it is
 	ts.MaxQnameLen = 80     // QNAME length constraint, for resolvers that need shorter names than the default
 	ts.MaxNumLabels = 2     // label count constraint
-	ts.RPS = 200            // rate limit queries/second
+	ts.RPS = 200            // limit of queries/second, for all resolvers together
 	ts.MTU = 40             // most data in a query, if less than fits (at least 25)
 	ts.RecordType = "cname" // DNS record type for downstream data: txt, null, cname, a, aaaa, mx, ns, srv, caa, private, https, ptr, or 65280 to 65534 (default: "txt")
 

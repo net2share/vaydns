@@ -130,8 +130,10 @@ func (f *forwarder) next(ctx context.Context) (conn net.Conn, waited bool, err e
 func (f *forwarder) accept() (net.Conn, error) {
 	conn, err := f.tryAccept()
 	if errors.Is(err, syscall.EMFILE) || errors.Is(err, syscall.ENFILE) {
-		if c, ok := f.link.transport().resolverConn.(*UDPPacketConn); ok {
-			c.closeLate()
+		if conns := f.link.transport().udpConns(); len(conns) > 0 {
+			for _, c := range conns {
+				c.closeLate()
+			}
 			conn, err = f.tryAccept()
 		}
 	}
@@ -159,11 +161,27 @@ func (l *link) transport() *transport {
 // are too few for that, the workers get as many as the local connections.
 func (tr *transport) reservedFiles(locals int) int {
 	const least = 16
-	c, ok := tr.resolverConn.(*UDPPacketConn)
-	if !ok {
+	conns := tr.udpConns()
+	if len(conns) == 0 {
 		return least
 	}
-	return min(max(least, locals), c.numWorkers) - int(c.sockets.Load())
+	workers, sockets := 0, 0
+	for _, c := range conns {
+		workers += c.numWorkers
+		sockets += int(c.sockets.Load())
+	}
+	return min(max(least, locals), workers) - sockets
+}
+
+// udpConns returns the connections to the resolvers that use a socket for each query.
+func (tr *transport) udpConns() []*UDPPacketConn {
+	switch c := tr.resolverConn.(type) {
+	case *UDPPacketConn:
+		return []*UDPPacketConn{c}
+	case *manyConn:
+		return c.udpConns()
+	}
+	return nil
 }
 
 // checkFreeFiles returns an error if fewer than n more files can be opened.

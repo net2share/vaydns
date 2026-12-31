@@ -376,13 +376,13 @@ func TestTCP(t *testing.T) {
 	}
 }
 
-// The client needs exactly one resolver.
-func TestOneTransport(t *testing.T) {
+// The client needs at least one resolver. An error says which of them it is about.
+func TestWrongResolver(t *testing.T) {
 	for args, expected := range map[string]string{
-		"":                                  "one of -doh, -dot, -tcp, or -udp is required",
-		"-tcp 127.0.0.1:9 -udp 127.0.0.1:9": "only one of -doh, -dot, -tcp, and -udp may be given",
-		"-tcp 127.0.0.1:9 -dot 127.0.0.1:9": "only one of -doh, -dot, -tcp, and -udp may be given",
-		"-tcp 127.0.0.1":                    "missing port in address",
+		"":               "one of -doh, -dot, -tcp, or -udp is required",
+		"-udp= -tcp=":    "one of -doh, -dot, -tcp, or -udp is required",
+		"-tcp 127.0.0.1": "invalid -tcp \\\"127.0.0.1\\\": address 127.0.0.1: missing port in address",
+		"-udp 127.0.0.1:9 -tcp 127.0.0.1:9 -dot 127.0.0.1": "-dot: invalid address \\\"127.0.0.1\\\": address 127.0.0.1: missing port in address",
 	} {
 		var output strings.Builder
 		for lines := startClient(t, "", strings.Fields(args)...); lines.Scan(); {
@@ -390,6 +390,29 @@ func TestOneTransport(t *testing.T) {
 		}
 		if !strings.Contains(output.String(), expected) {
 			t.Errorf("%q: expected %q, got:\n%s", args, expected, output.String())
+		}
+	}
+}
+
+// All resolver flags together make one list, and the client connects although only one of the resolvers
+// works.
+func TestSeveralResolvers(t *testing.T) {
+	var sockets []net.PacketConn
+	args := []string{"-tcp", "127.0.0.1:9"} // nobody is there
+	for range 3 {
+		socket, err := net.ListenPacket("udp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer socket.Close()
+		sockets = append(sockets, socket)
+		args = append(args, "-udp", socket.LocalAddr().String())
+	}
+	startClient(t, "", args...)
+	for i, socket := range sockets {
+		socket.SetReadDeadline(time.Now().Add(20 * time.Second))
+		if _, _, err := socket.ReadFrom(make([]byte, 4096)); err != nil {
+			t.Errorf("resolver %d gets no query: %v", i, err)
 		}
 	}
 }

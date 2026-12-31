@@ -66,6 +66,8 @@ func TestCopySettings(t *testing.T) {
 			f.Set(reflect.ValueOf(func(State, error) {}))
 		case reflect.Pointer:
 			f.Set(reflect.New(f.Type().Elem()))
+		case reflect.Slice:
+			f.Set(reflect.MakeSlice(f.Type(), 2, 2))
 		default:
 			t.Fatalf("unknown kind of field %s", field.Name)
 		}

@@ -49,6 +49,8 @@ type UDPPacketConn struct {
 	numWorkers      int
 	isAnswer        *answerFilter
 	taken           chan struct{}        // for waitForRoom
+	unusable        func(answer []byte)  // see connectOptions
+	busyWorkers     atomic.Int32         // those that wait for an answer or pause
 	perSocket       int                  // queries from one socket, set before the first WriteTo
 	keptTime        time.Duration        // see the constant; the tests change it
 	sockets         atomic.Int32         // that the workers have open
@@ -107,6 +109,7 @@ func newUDPPacketConn(ctx context.Context, remoteAddr net.Addr, open func(contex
 		ignoreErrors:    ignoreErrors,
 		forgedStats:     o.forgedStats,
 		isAnswer:        o.isAnswer,
+		unusable:        o.unusable,
 		numWorkers:      numWorkers,
 		idle:            make(map[*keptSocket]bool),
 		taken:           make(chan struct{}, 1),
@@ -144,7 +147,12 @@ func (c *UDPPacketConn) sendLoop() {
 		}
 	}()
 
+	isBusy := false
 	for {
+		if isBusy {
+			isBusy = false
+			c.busyWorkers.Add(-1)
+		}
 		var p []byte
 		var tooOld <-chan time.Time // for the socket that the worker has kept
 		if kept != nil && c.timed() {
@@ -162,6 +170,8 @@ func (c *UDPPacketConn) sendLoop() {
 		case p = <-outgoing:
 			noteTaken(c.taken)
 		}
+		isBusy = true
+		c.busyWorkers.Add(1)
 		previous, previousInTime := answered, inTime
 		answered = new(atomic.Bool)
 		var err error
@@ -203,6 +213,11 @@ func (c *UDPPacketConn) sendLoop() {
 // waitForRoom waits until no message waits for a worker, see DNSPacketConn.waitForRoom.
 func (c *UDPPacketConn) waitForRoom(closed, replaced <-chan struct{}) {
 	waitUntilTaken(c.OutgoingQueue(c.remoteAddr), c.taken, closed, replaced, c.Closed())
+}
+
+// busy returns how many queries wait for a worker or have one.
+func (c *UDPPacketConn) busy() int {
+	return int(c.busyWorkers.Load()) + len(c.OutgoingQueue(c.remoteAddr))
 }
 
 // warn logs a network error, but not more often than networkErrorWarnInterval
@@ -394,6 +409,11 @@ func (c *UDPPacketConn) maxCredit() int32 { return int32(c.numWorkers+1) / 2 }
 
 // usable returns whether to pass a response on, and its ID.
 func (c *UDPPacketConn) usable(p []byte) (id uint16, ok bool) {
+	defer func() {
+		if !ok && c.unusable != nil {
+			c.unusable(p)
+		}
+	}()
 	defer func() {
 		if v := recover(); v != nil { // see package survive
 			logAnswerPanic(c.forgedStats.logger(), v)

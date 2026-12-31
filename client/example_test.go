@@ -4,9 +4,8 @@ import (
 	"context"
 	"errors"
 	"net"
-	"sync"
+	"sync/atomic"
 	"syscall"
-	"time"
 
 	"github.com/net2share/vaydns/client"
 )
@@ -81,12 +80,15 @@ func ExampleResolver_open() {
 }
 
 func ExampleResolver_PacketConn() {
-	resolvers := []client.Resolver{
-		{ResolverType: client.ResolverTypeUDP, ResolverAddr: "8.8.8.8:53"},
-		{ResolverType: client.ResolverTypeDOT, ResolverAddr: "1.1.1.1:853"},
-	}
+	dot := client.Resolver{ResolverType: client.ResolverTypeDOT, ResolverAddr: "1.1.1.1:853"}
 	resolver := client.Resolver{
-		Open: func(ctx context.Context) (net.PacketConn, error) { return openAll(ctx, resolvers) },
+		Open: func(ctx context.Context) (net.PacketConn, error) {
+			conn, err := dot.PacketConn(ctx) // dot is another Resolver
+			if err != nil {
+				return nil, err
+			}
+			return &countingConn{PacketConn: conn}, nil
+		},
 	}
 	tunnel, err := client.NewTunnel(resolver, server)
 	if err != nil {
@@ -95,101 +97,50 @@ func ExampleResolver_PacketConn() {
 	tunnel.ListenAndServe(listenAddr)
 }
 
-// roundRobin sends every query to the next resolver. One that does not answer gets only
-// a few.
-type roundRobin struct {
-	net.PacketConn // for the other methods, which the tunnel does not use
-	ctx            context.Context
-	cancel         context.CancelFunc // ends all goroutines and connections
-	answers        chan []byte
-
-	mu    sync.Mutex
-	conns []*member
-	next  int
-}
-
-type member struct {
+// countingConn counts the queries.
+type countingConn struct {
 	net.PacketConn
-	unanswered int // queries since the last answer
+	queries atomic.Int64
 }
 
-// openAll returns as soon as one resolver is connected. The others are added when they are.
-func openAll(ctx context.Context, resolvers []client.Resolver) (net.PacketConn, error) {
-	c := &roundRobin{answers: make(chan []byte)}
-	c.ctx, c.cancel = context.WithCancel(ctx) // with what PacketConn needs from the tunnel
-	connected := make(chan net.PacketConn, len(resolvers))
-	for _, r := range resolvers {
-		go c.use(r, connected)
-	}
-	select {
-	case c.PacketConn = <-connected:
-		return c, nil
-	case <-ctx.Done():
-	case <-time.After(10 * time.Second):
-	}
-	c.cancel()
-	return nil, errors.New("no resolver can be reached")
+func (c *countingConn) WriteTo(p []byte, addr net.Addr) (int, error) {
+	c.queries.Add(1)
+	return c.PacketConn.WriteTo(p, addr)
 }
 
-// use connects to a resolver, sooner or later, and passes on its answers.
-func (c *roundRobin) use(r client.Resolver, connected chan<- net.PacketConn) {
-	conn, err := r.PacketConn(c.ctx)
-	for err != nil {
-		select {
-		case <-c.ctx.Done():
-			return
-		case <-time.After(5 * time.Second):
-			conn, err = r.PacketConn(c.ctx)
+func ExampleTunnel_resolvers() {
+	tunnel := &client.Tunnel{
+		TunnelServer: server,
+		Resolvers: []client.Resolver{ // instead of Resolver
+			{ResolverType: client.ResolverTypeUDP, ResolverAddr: "8.8.8.8:53"},
+			{ResolverType: client.ResolverTypeDOT, ResolverAddr: "1.1.1.1:853"},
+		},
+	}
+	tunnel.ListenAndServe(listenAddr)
+}
+
+func ExampleTunnel_SetResolvers() {
+	change := func() error {
+		list := []client.Resolver{
+			{ResolverType: client.ResolverTypeUDP, ResolverAddr: "8.8.8.8:53"},
+			{ResolverType: client.ResolverTypeDOT, ResolverAddr: "1.1.1.1:853"},
 		}
-	}
-	context.AfterFunc(c.ctx, func() { conn.Close() }) // also ends ReadFrom
-	m := &member{PacketConn: conn}
-	c.mu.Lock()
-	c.conns = append(c.conns, m)
-	c.mu.Unlock()
-	connected <- conn
-	for {
-		p := make([]byte, 4096)
-		n, _, err := conn.ReadFrom(p)
-		if err != nil {
-			return
-		}
-		c.mu.Lock()
-		m.unanswered = 0
-		c.mu.Unlock()
-		select {
-		case c.answers <- p[:n]:
-		case <-c.ctx.Done():
-			return
-		}
-	}
-}
+		tunnel := &client.Tunnel{TunnelServer: server, Resolvers: list}
 
-func (c *roundRobin) WriteTo(p []byte, addr net.Addr) (int, error) {
-	var m *member
-	c.mu.Lock()
-	for range c.conns {
-		c.next = (c.next + 1) % len(c.conns)
-		m = c.conns[c.next]
-		m.unanswered++
-		if m.unanswered < 50 || m.unanswered%20 == 0 {
-			break
+		// Later, the app has found another one.
+		list = append(list, client.Resolver{ResolverType: client.ResolverTypeUDP, ResolverAddr: "9.9.9.9:53"})
+		if err := tunnel.SetResolvers(list); err != nil {
+			return err // a setting can never work, and nothing has changed
 		}
-	}
-	c.mu.Unlock()
-	return m.WriteTo(p, addr)
-}
 
-func (c *roundRobin) ReadFrom(p []byte) (int, net.Addr, error) {
-	select {
-	case answer := <-c.answers:
-		return copy(p, answer), nil, nil
-	case <-c.ctx.Done():
-		return 0, nil, net.ErrClosed
+		// And the user does not want the first one any more.
+		list = list[1:]
+		if err := tunnel.SetResolvers(list); err != nil {
+			return err
+		}
+		return nil
 	}
-}
-
-func (c *roundRobin) Close() error {
-	c.cancel()
-	return nil
+	if err := change(); err != nil {
+		return
+	}
 }

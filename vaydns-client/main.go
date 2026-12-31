@@ -2,7 +2,7 @@
 //
 // Usage:
 //
-//	vaydns-client [-doh URL|-dot ADDR|-tcp ADDR|-udp ADDR] [-pubkey HEX|-pubkey-file FILENAME] -domain DOMAIN -listen LOCALADDR
+//	vaydns-client {-doh URL|-dot ADDR|-tcp ADDR|-udp ADDR}... [-pubkey HEX|-pubkey-file FILENAME] -domain DOMAIN -listen LOCALADDR
 package main
 
 import (
@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"os"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 
@@ -38,7 +39,7 @@ func readKeyFromFile(filename string) ([]byte, error) {
 // flagNames has the flags for the settings of the library, which calls them by its fields.
 // The domain and the key are not among them: NewTunnelServer has other messages for these.
 var flagNames = map[string]string{
-	"ResolverAddr":         "-udp", // or another one, see main
+	"ResolverAddr":         "-udp", // or another one, see nameResolvers
 	"Fingerprints":         "-utls",
 	"RecordType":           "-record-type",
 	"DnsttCompat":          "-dnstt-compat",
@@ -71,6 +72,36 @@ func withFlagNames(message string) string {
 	return word.ReplaceAllStringFunc(message, func(w string) string { return cmp.Or(flagNames[w], w) })
 }
 
+// resolverFlag is a flag that adds a resolver of one type each time it is given. An empty value takes
+// the ones before it back, as it did when only the last value counted.
+type resolverFlag struct {
+	resolverType client.ResolverType
+	list         *[]client.Resolver
+}
+
+func (f resolverFlag) String() string { return "" }
+
+func (f resolverFlag) Set(addr string) error {
+	if addr == "" {
+		*f.list = slices.DeleteFunc(*f.list, func(r client.Resolver) bool { return r.ResolverType == f.resolverType })
+		return nil
+	}
+	*f.list = append(*f.list, client.Resolver{ResolverType: f.resolverType, ResolverAddr: addr})
+	return nil
+}
+
+// nameResolvers makes messages of the library about the resolvers use the flags they come from.
+func nameResolvers(resolvers []client.Resolver) {
+	if len(resolvers) == 1 {
+		flagNames["ResolverAddr"] = "-" + string(resolvers[0].ResolverType)
+		return
+	}
+	flagNames["ResolverAddr"] = "address"
+	for i, r := range resolvers {
+		flagNames[fmt.Sprintf("Resolvers[%d]", i)] = "-" + string(r.ResolverType)
+	}
+}
+
 // formatter is for the log, where warnings and errors about the settings end up too.
 type formatter struct{ log.TextFormatter }
 
@@ -81,14 +112,11 @@ func (f *formatter) Format(entry *log.Entry) ([]byte, error) {
 
 func main() {
 	var showVersion bool
-	var dohURL string
-	var dotAddr string
-	var tcpAddr string
+	var resolvers []client.Resolver
 	var domainArg string
 	var listenAddr string
 	var pubkeyFilename string
 	var pubkeyString string
-	var udpAddr string
 	var utlsDistribution string
 	var maxQnameLen int
 	var maxNumLabels int
@@ -114,7 +142,7 @@ func main() {
 
 	flag.Usage = func() {
 		fmt.Fprintf(flag.CommandLine.Output(), `Usage:
-  %[1]s [-doh URL|-dot ADDR|-tcp ADDR|-udp ADDR] -pubkey-file PUBKEYFILE -domain DOMAIN -listen LOCALADDR
+  %[1]s {-doh URL|-dot ADDR|-tcp ADDR|-udp ADDR}... -pubkey-file PUBKEYFILE -domain DOMAIN -listen LOCALADDR
 
 Examples:
   %[1]s -doh https://resolver.example/dns-query -pubkey-file server.pub -domain t.example.com -listen 127.0.0.1:7000
@@ -156,12 +184,12 @@ Known TLS fingerprints for -utls are:
 			fmt.Fprintln(flag.CommandLine.Output(), line.String())
 		}
 	}
-	flag.StringVar(&dohURL, "doh", "", "URL of DoH resolver")
-	flag.StringVar(&dotAddr, "dot", "", "address of DoT resolver")
+	flag.Var(resolverFlag{client.ResolverTypeDOH, &resolvers}, "doh", "`URL` of a DoH resolver; -doh, -dot, -tcp and -udp can be given several times, and mixed, to use all these resolvers together; with -tcp or -udp, everybody on the way can see the tunnel domain")
+	flag.Var(resolverFlag{client.ResolverTypeDOT, &resolvers}, "dot", "`address` of a DoT resolver")
 	flag.StringVar(&pubkeyString, "pubkey", "", fmt.Sprintf("server public key (%d hex digits)", noise.KeyLen*2))
 	flag.StringVar(&pubkeyFilename, "pubkey-file", "", "read server public key from file")
-	flag.StringVar(&udpAddr, "udp", "", "address of UDP DNS resolver")
-	flag.StringVar(&tcpAddr, "tcp", "", "address of TCP DNS resolver")
+	flag.Var(resolverFlag{client.ResolverTypeUDP, &resolvers}, "udp", "`address` of a UDP DNS resolver (not encrypted)")
+	flag.Var(resolverFlag{client.ResolverTypeTCP, &resolvers}, "tcp", "`address` of a TCP DNS resolver (not encrypted)")
 	flag.StringVar(&utlsDistribution, "utls",
 		client.DefaultFingerprints,
 		"choose TLS fingerprint from weighted distribution")
@@ -169,7 +197,7 @@ Known TLS fingerprints for -utls are:
 	flag.StringVar(&listenAddr, "listen", "", "TCP address to listen on for local connections (e.g., 127.0.0.1:7000)")
 	flag.IntVar(&maxQnameLen, "max-qname-len", client.DefaultMaxQnameLen, "maximum total QNAME length in wire format (0 = default, 253 with -dnstt-compat)")
 	flag.IntVar(&maxNumLabels, "max-num-labels", 0, "maximum number of data labels in query name (0 = unlimited)")
-	flag.Float64Var(&rpsLimit, "rps", 0, "limit outgoing DNS queries per second (0 = unlimited)")
+	flag.Float64Var(&rpsLimit, "rps", 0, "limit outgoing DNS queries per second, for all resolvers together (0 = unlimited)")
 	flag.StringVar(&idleTimeoutStr, "idle-timeout", client.DefaultIdleTimeout.String(), "session idle timeout (e.g. 10s, 1m); reconnects after 1.5 times this without data from the server")
 	flag.StringVar(&keepAliveStr, "keepalive", client.DefaultKeepAlive.String(), "keepalive ping interval (e.g. 2s, 500ms); must be less than idle-timeout")
 	flag.StringVar(&reconnectMinStr, "reconnect-min", client.DefaultReconnectDelay.String(), "minimum delay before retrying session creation (e.g. 500ms, 1s)")
@@ -242,41 +270,11 @@ Known TLS fingerprints for -utls are:
 		os.Exit(process.ExitConfig)
 	}
 
-	// Select resolver transport.
-	var resolverType client.ResolverType
-	var resolverAddr string
-	transportCount := 0
-	if dohURL != "" {
-		resolverType = client.ResolverTypeDOH
-		resolverAddr = dohURL
-		flagNames["ResolverAddr"] = "-doh"
-		transportCount++
-	}
-	if dotAddr != "" {
-		resolverType = client.ResolverTypeDOT
-		resolverAddr = dotAddr
-		flagNames["ResolverAddr"] = "-dot"
-		transportCount++
-	}
-	if tcpAddr != "" {
-		resolverType = client.ResolverTypeTCP
-		resolverAddr = tcpAddr
-		flagNames["ResolverAddr"] = "-tcp"
-		transportCount++
-	}
-	if udpAddr != "" {
-		resolverType = client.ResolverTypeUDP
-		resolverAddr = udpAddr
-		transportCount++
-	}
-	if transportCount == 0 {
+	if len(resolvers) == 0 {
 		fmt.Fprintf(os.Stderr, "one of -doh, -dot, -tcp, or -udp is required\n")
 		os.Exit(process.ExitConfig)
 	}
-	if transportCount > 1 {
-		fmt.Fprintf(os.Stderr, "only one of -doh, -dot, -tcp, and -udp may be given\n")
-		os.Exit(process.ExitConfig)
-	}
+	nameResolvers(resolvers)
 
 	// Parse durations.
 	idleTimeout, err := time.ParseDuration(idleTimeoutStr)
@@ -373,17 +371,16 @@ Known TLS fingerprints for -utls are:
 	ts.RPS = rpsLimit
 	ts.RecordType = recordTypeStr
 
+	for i := range resolvers {
+		r := &resolvers[i]
+		r.Fingerprints = utlsDistribution
+		r.UDPWorkers = udpWorkers
+		r.UDPSharedSocket = udpSharedSocket
+		r.UDPTimeout = udpTimeout
+		r.UDPAcceptErrors = udpAcceptErrors
+		r.UDPQueriesPerSocket = udpQueriesPerSocket
+	}
 	tunnel := &client.Tunnel{
-		Resolver: client.Resolver{
-			ResolverType:        resolverType,
-			ResolverAddr:        resolverAddr,
-			Fingerprints:        utlsDistribution,
-			UDPWorkers:          udpWorkers,
-			UDPSharedSocket:     udpSharedSocket,
-			UDPTimeout:          udpTimeout,
-			UDPAcceptErrors:     udpAcceptErrors,
-			UDPQueriesPerSocket: udpQueriesPerSocket,
-		},
 		TunnelServer:         ts,
 		IdleTimeout:          idleTimeout,
 		KeepAlive:            keepAlive,
@@ -395,6 +392,12 @@ Known TLS fingerprints for -utls are:
 		PacketQueueSize:      queueSize,
 		KCPWindowSize:        kcpWindowSize,
 		QueueOverflowMode:    turbotunnel.QueueOverflowMode(queueOverflowStr),
+	}
+
+	if len(resolvers) == 1 {
+		tunnel.Resolver = resolvers[0]
+	} else {
+		tunnel.Resolvers = resolvers
 	}
 
 	// This checks all settings before it opens the port, and logs them.

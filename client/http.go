@@ -750,6 +750,16 @@ func (c *HTTPPacketConn) send(conn *dohConn, p []byte) (int, error) {
 	return resp.ProtoMajor, nil
 }
 
+// most returns how many requests may be under way.
+func (c *HTTPPacketConn) most() int {
+	c.connsLock.Lock()
+	defer c.connsLock.Unlock()
+	if !c.http2 || c.limit.rest() > 0 {
+		return c.perConn
+	}
+	return c.perConn * len(c.conns)
+}
+
 // next returns the connection for the next request, which counts as under way from
 // then on, or nil if none is free or if limit.mayTry forbids another request: the one with the fewest requests, or the first
 // one after a refusal or if that has been enough for some time. If all working connections are busy, and the resolver
