@@ -105,6 +105,59 @@ func TestCopiesDoNotWait(t *testing.T) {
 	})
 }
 
+// With few queries per second, a packet waits in the queue for many seconds, and KCP makes a copy of it again and again. That must not look as if it was
+// sent and lost each time, or the client ends a session that is fine. Only what has left is an attempt.
+func TestWaitingIsNotStuck(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		queue := turbotunnel.NewQueuePacketConn(turbotunnel.DummyAddr{}, 0, 0, "")
+		defer queue.Close()
+		dnsConn := &DNSPacketConn{QueuePacketConn: queue}
+		live := newLiveness()
+		live.conv.Store(testConv)
+		live.line, live.timeout = line.New(100), func() time.Duration { return 300 * time.Millisecond }
+		live.stuck.queries = &dnsConn.queries
+		dnsConn.live.Store(live)
+		conn := livePacketConn{dnsConn, live}
+		outgoing := queue.OutgoingQueue(turbotunnel.DummyAddr{})
+		answer := func() bool {
+			p := dataSegment(0, "")
+			p[4] = kcp.IKCP_CMD_WINS
+			return live.stuck.receive(p, time.Now(), live.timeout())
+		}
+		// second lets KCP make three copies in a second, while other queries are answered, and returns whether the session counts as stuck.
+		second := func() (isStuck bool) {
+			for range 3 {
+				conn.WriteTo(dataSegment(0, "data"), turbotunnel.DummyAddr{})
+				dnsConn.queries.sent.Add(1)
+				dnsConn.queries.answered.Add(1)
+				isStuck = answer() || isStuck
+				time.Sleep(time.Second / 3)
+			}
+			return isStuck
+		}
+		answer() // the time before the first answer is no pause
+		live.line.Taken(4)
+		for i := range 60 {
+			if second() {
+				t.Fatalf("stuck after %d seconds, but the packet has not left yet", i)
+			}
+		}
+		for i := range 30 { // now it leaves again and again, and never arrives
+			for len(outgoing) > 0 {
+				dnsConn.leaves(<-outgoing, len(outgoing))
+				dnsConn.queries.sent.Add(1)
+			}
+			if second() {
+				if i < 5 {
+					t.Errorf("stuck %d seconds after it has left for the first time", i)
+				}
+				return
+			}
+		}
+		t.Error("not stuck although it leaves again and again")
+	})
+}
+
 // What the full queue has dropped does not wait. After an outage, KCP repeats all of it at once, and all of it must go: one packet for
 // each timeout of KCP would take minutes, in which smux sends nothing.
 func TestFullQueue(t *testing.T) {
