@@ -370,6 +370,9 @@ func TestNumbersBeginAgain(t *testing.T) {
 		if len(l.segments) != 1 {
 			t.Errorf("%d segments are on their way", len(l.segments))
 		}
+		if !l.IsConfirmed(data(begin, 1)) || l.IsConfirmed(data(1, 2)) {
+			t.Error("those before 2 are confirmed, and 2 is not")
+		}
 		l.Taken(full)
 		l.pass(data(3), 0, false, "a new segment")
 		time.Sleep(blink)
@@ -797,4 +800,33 @@ func TestRoomInLongQueue(t *testing.T) {
 	if l.Taken(full); !l.isFull() {
 		t.Error("room for more than 100 packets")
 	}
+}
+
+// Only a packet that has nothing for the other side is confirmed.
+func TestIsConfirmed(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		l := newTestLine(t)
+		l.send(0, 5)
+		l.Received(ack(1, 3), time.Now()) // 0 and 3
+		for _, test := range []struct {
+			p        []byte
+			expected bool
+			what     string
+		}{
+			{data(0), true, "one before all that are missing"},
+			{data(3), true, "one after a missing one"},
+			{data(0, 3), true, "two of them"},
+			{data(1), false, "a missing one"},
+			{data(0, 1), false, "a missing one after another one"},
+			{data(1, 3), false, "a missing one before another one"},
+			{data(5), false, "a new one"},
+			{ack(0, 0), false, "an acknowledgement"},
+			{append(ack(0, 0), data(0)...), false, "an acknowledgement before data"},
+			{allBefore(0), false, "a packet without data"},
+		} {
+			if l.IsConfirmed(test.p) != test.expected {
+				t.Errorf("%s: confirmed %v, expected %v", test.what, !test.expected, test.expected)
+			}
+		}
+	})
 }

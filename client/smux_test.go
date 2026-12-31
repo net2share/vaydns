@@ -284,7 +284,9 @@ func newTunnelInMemory(t *testing.T) (*Tunnel, *kcp.Listener, []byte) {
 					}
 				case p := <-from.OutgoingQueue(addr):
 					if from == client {
-						dnsConn.leaves(p, 0) // as sendLoop does
+						if !dnsConn.leaves(p, 0) { // as sendLoop does
+							continue
+						}
 					}
 					to.QueueIncoming(p, addr)
 				case <-from.Closed():
