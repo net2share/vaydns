@@ -12,6 +12,7 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -336,6 +337,55 @@ func TestFailedHandshakeClosesConnection(t *testing.T) {
 				t.Error("the connection is still open")
 			}
 		})
+	}
+}
+
+// notedConn notes that the program of the tunnel gets its connection back.
+type notedConn struct {
+	net.Conn
+	closed atomic.Bool
+}
+
+func (c *notedConn) Close() error {
+	c.closed.Store(true)
+	return c.Conn.Close()
+}
+
+// The first request makes a connection to see whether the resolver speaks HTTP/2. If it ends before it uses the
+// connection, and there is no other request, the connection is closed with the others.
+func TestUTLSClosesFirstConnection(t *testing.T) {
+	for _, proto := range []string{"HTTP/1.1", "HTTP/2"} {
+		srv := newDoHServer(t, proto, slowAnswer)
+		var conns []*notedConn
+		dial := func(ctx context.Context, network, addr string) (net.Conn, error) {
+			conn, err := directDial(ctx, network, addr)
+			if err != nil {
+				return nil, err
+			}
+			conns = append(conns, &notedConn{Conn: conn})
+			return conns[len(conns)-1], nil
+		}
+		rt := newUTLSRoundTripper(&utls.Config{InsecureSkipVerify: true}, newTLSHello(&utls.HelloFirefox_120, nil), dial, func() http.RoundTripper { return newDoHTransport(nil) })
+		ctx, cancel := context.WithCancel(t.Context())
+		req, err := http.NewRequestWithContext(ctx, "GET", srv.URL, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if rt.inner, err = rt.makeRoundTripper(req); err != nil {
+			t.Fatal(err)
+		}
+		cancel()
+		if _, err := rt.RoundTrip(req); !errors.Is(err, context.Canceled) {
+			t.Errorf("%s: %v", proto, err)
+		}
+		if len(conns) != 1 {
+			t.Fatalf("%s: %d connections", proto, len(conns))
+		}
+		for end := time.Now().Add(long); !conns[0].closed.Load(); time.Sleep(10 * time.Millisecond) {
+			if rt.CloseIdleConnections(); time.Now().After(end) {
+				t.Fatalf("%s: the connection is still open", proto)
+			}
+		}
 	}
 }
 
