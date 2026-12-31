@@ -100,7 +100,7 @@ These flags apply to all transports (UDP, TCP, DoH, DoT) on the client side. The
 | `-max-qname-len N`  | Max total QNAME length in wire format (0 = default)                         | `101`   |
 | `-max-num-labels N` | Max data labels before the tunnel domain (0 = unlimited, 1 = most DNS-like) | `0`     |
 
-Lower values make uploads slower, but work with more resolvers. See [Resolvers that take only short names](resolvers.md#resolvers-that-take-only-short-names). The size of the answers is set on the server, with [`-mtu`](tuning.md#payload-sizes).
+Lower values make uploads slower, but work with more resolvers, see [Resolvers that take only short names](resolvers.md#resolvers-that-take-only-short-names). `253` makes them several times as fast where such names get through, see [Faster uploads with long names](resolvers.md#faster-uploads-with-long-names). The size of the answers is set on the server, with [`-mtu`](tuning.md#payload-sizes).
 
 ## Record type, query limit and other flags
 
