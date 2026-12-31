@@ -74,10 +74,11 @@ func TestRefusedSegment(t *testing.T) {
 		{"it never gets through", 2, 0, 0, 0, 0, 9 * time.Second}, // it is a second between two packets
 		{"with fewer attempts", 1, 0, 0, 0, 0, 9 * time.Second},
 		{"half of the others get lost", 1, 5, 0, 0, 0, 19 * time.Second},
+		{"half of them, and many attempts", 5, 5, 0, 0, 0, 19 * time.Second},
 		{"most of the others get lost", 1, 9, 0, 0, 0, 0},
 		{"slow path", 1, 0, 6 * time.Second, 0, 0, 14 * time.Second}, // the last 6 attempts do not count
 		{"no attempts", 0, 0, 0, 0, 0, 0},
-		{"after an outage", 2, 0, 0, 12 * time.Second, 0, 20 * time.Second},
+		{"after an outage", 2, 0, 0, 12 * time.Second, 0, 22 * time.Second},
 		{"it arrives after an outage", 2, 0, 0, 18 * time.Second, 19 * time.Second, 0},
 		{"it arrives", 2, 0, 0, 0, 7 * time.Second, 0},
 	} {
