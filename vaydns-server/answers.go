@@ -1,6 +1,8 @@
 package main
 
 import (
+	"net"
+	"net/netip"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -30,13 +32,23 @@ type answer struct {
 	question string
 	time     time.Time // of the first query
 
-	truncated atomic.Pointer[time.Time] // when a resolver was told to use TCP
+	truncated atomic.Pointer[time.Time]    // when a resolver was told to use TCP
+	told      atomic.Pointer[netip.Prefix] // the network that was told so, or an invalid one if there were several
 
 	// Only the sendLoop of the client uses these.
 	ready   bool
 	payload []byte
 	before  int // how often the data was sent before, see clientPaths.sent
 	again   int // how often the answer has gone out once more
+}
+
+// tell records that the resolver at addr is told to use TCP for the answer.
+func (a *answer) tell(addr net.Addr) {
+	network := networkOf(addr)
+	if told := a.told.Load(); told != nil && *told != network {
+		network = netip.Prefix{}
+	}
+	a.told.Store(&network)
 }
 
 // recentAnswers finds the answers to recent questions. Each answerSpace has its own, because an answer

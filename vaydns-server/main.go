@@ -1152,7 +1152,7 @@ func recvLoop(domains *domains, dnsConn survive.Reader, ttConn *turbotunnel.Queu
 			}
 			paths.query(clientID, nameLen(name))
 			if overTCP {
-				paths.arrived(clientID, addr)
+				paths.arrived(clientID, addr, ans.told.Load())
 				paths.overTCP(clientID, now, ans.truncated.Load())
 			}
 			// Pull out the packets contained in the payload.
@@ -1635,6 +1635,7 @@ func sendResponse(dnsConn net.PacketConn, paths *clientPaths, rec *record) error
 			rec.Resp.Flags |= 0x0200 // TC = 1
 			if now := time.Now(); rec.Answer != nil {
 				rec.Answer.truncated.CompareAndSwap(nil, &now)
+				rec.Answer.tell(rec.Addr)
 				paths.toldToUseTCP(rec.ClientID, now)
 				paths.toldNetwork(rec.ClientID, rec.Addr, now)
 			}

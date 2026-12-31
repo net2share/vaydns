@@ -6,6 +6,7 @@ import (
 	"io"
 	"net"
 	"net/netip"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -64,6 +65,7 @@ type tcpQueries struct {
 	// The networks of resolvers that have used TCP (true) or have been told to
 	// (false).
 	networks *ttlcache.Cache[netip.Prefix, bool]
+	askers   *ttlcache.Cache[netip.Prefix, *tcpNetwork]
 	used     atomic.Bool // whether any query has come over TCP
 	tries    int
 	firstTry time.Time
@@ -85,10 +87,59 @@ func newTCPQueries(listener net.Listener, maxConns int, timeout time.Duration) *
 		conns:    make(map[*tcpConn]time.Time),
 		networks: ttlcache.New(ttlcache.WithCapacity[netip.Prefix, bool](1<<14),
 			ttlcache.WithDisableTouchOnHit[netip.Prefix, bool]()),
+		askers: ttlcache.New(ttlcache.WithCapacity[netip.Prefix, *tcpNetwork](1<<14),
+			ttlcache.WithTTL[netip.Prefix, *tcpNetwork](tcpWorksTime)),
 	}
 	go t.accept()
 	return t
 }
+
+// tcpNetwork is a network that asks over TCP, or that was told to.
+type tcpNetwork struct {
+	overUDP bool // whether it was told to, so that we know that it also asks over UDP
+	// Until then, those that were told to use TCP for questions that this one has asked over TCP. It can be of the same large resolver,
+	// or of another one that always uses TCP, to which the client has sent the same question. The first one asks over UDP soon, too.
+	told []netip.Prefix
+}
+
+// maxTold is how many networks a tcpNetwork remembers at most. If a resolver has more, the others are learnt with their next try.
+const maxTold = 64
+
+// asker returns what we know about a network. The caller holds mu.
+func (t *tcpQueries) asker(network netip.Prefix) *tcpNetwork {
+	if item := t.askers.Get(network); item != nil {
+		return item.Value()
+	}
+	return t.askers.Set(network, &tcpNetwork{}, ttlcache.DefaultTTL).Value()
+}
+
+// tells records that a network is told to use TCP.
+func (t *tcpQueries) tells(network netip.Prefix) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	a := t.asker(network)
+	for _, told := range a.told {
+		t.works(told)
+	}
+	a.overUDP, a.told = true, nil
+}
+
+// proves records that the network from has asked over TCP what the network told was told to ask there. It returns whether this shows that
+// told can use TCP. If not, it can still do so later, see tcpNetwork.
+func (t *tcpQueries) proves(from, told netip.Prefix) bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	a := t.asker(from)
+	if a.overUDP {
+		t.works(told)
+	} else if len(a.told) < maxTold && !slices.Contains(a.told, told) {
+		a.told = append(a.told, told)
+	}
+	return a.overUDP
+}
+
+// works records that resolvers in a network can use TCP.
+func (t *tcpQueries) works(network netip.Prefix) { t.networks.Set(network, true, tcpWorksTime) }
 
 // worksFor returns whether the resolver at addr can use TCP.
 func (t *tcpQueries) worksFor(addr net.Addr) bool {
@@ -231,7 +282,7 @@ func (t *tcpQueries) receive(conn *tcpConn) {
 			return
 		}
 		t.used.Store(true)
-		t.networks.Set(networkOf(conn.RemoteAddr()), true, tcpWorksTime)
+		t.works(networkOf(conn.RemoteAddr()))
 		t.mu.Lock()
 		if _, ok := t.conns[conn]; ok {
 			t.conns[conn] = time.Now()
