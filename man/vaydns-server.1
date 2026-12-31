@@ -394,7 +394,8 @@ Default:
 .It Fl kcp-window-size Ar N
 KCP send and receive window size in packets.
 Must not be larger than
-.Fl queue-size .
+.Fl queue-size ,
+and is at most 65535.
 0 means half of
 .Fl queue-size .
 With

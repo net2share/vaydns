@@ -83,6 +83,7 @@ import (
 	"github.com/net2share/vaydns/internal/buildinfo"
 	"github.com/net2share/vaydns/internal/cut"
 	"github.com/net2share/vaydns/internal/datagram"
+	"github.com/net2share/vaydns/internal/kcpcheck"
 	"github.com/net2share/vaydns/internal/process"
 	"github.com/net2share/vaydns/internal/smux"
 	"github.com/net2share/vaydns/internal/survive"
@@ -2279,6 +2280,10 @@ Example:
 		if kcpWindowSize > queueSize {
 			fmt.Fprintf(os.Stderr, "-kcp-window-size (%d) must be <= -queue-size (%d)\n", kcpWindowSize, queueSize)
 			os.Exit(process.ExitConfig)
+		}
+		if kcpWindowSize > kcpcheck.MaxWindow {
+			log.Warnf("a KCP window of %d packets is more than KCP can use; using %d", kcpWindowSize, kcpcheck.MaxWindow)
+			kcpWindowSize = kcpcheck.MaxWindow
 		}
 		queueOverflowMode, err := turbotunnel.ParseQueueOverflowMode(queueOverflowStr)
 		if err != nil {
