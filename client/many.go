@@ -1001,7 +1001,7 @@ func (c *manyConn) startRest(w *way, now time.Time) {
 		if w.rtt > 0 && w.longLost > 0 { // not proven yet
 			what = "has answered only short queries so far, which are not enough for the tunnel"
 		}
-		c.say(logger.Warnf, "resolver %s %s; trying it again after %v, then less and less often", w.name, what, w.rest)
+		c.say(logger.Warnf, "resolver %s %s; trying it again after %v, then less and less often", w.name, what, w.rest.Round(time.Second))
 	}
 }
 
