@@ -2,6 +2,7 @@ package main
 
 import (
 	"bufio"
+	"math/rand/v2"
 	"net"
 	"os"
 	"os/exec"
@@ -153,15 +154,26 @@ func runServerProgram(t *testing.T, started, args string) (output string) {
 	return output
 }
 
-// freePort returns a UDP port that nobody uses at the moment.
+// freePort returns a port that is free for UDP and TCP. It is none of those that Linux, macOS and Windows give to programs that
+// ask for any port, so no other test takes it before the server is started.
 func freePort(t *testing.T) string {
 	t.Helper()
-	conn, err := net.ListenPacket("udp", ":0")
-	if err != nil {
-		t.Fatal(err)
+	for range 100 {
+		port := strconv.Itoa(10000 + rand.IntN(20000))
+		conn, err := net.ListenPacket("udp", ":"+port)
+		if err != nil {
+			continue
+		}
+		conn.Close()
+		ln, err := net.Listen("tcp", ":"+port)
+		if err != nil {
+			continue
+		}
+		ln.Close()
+		return port
 	}
-	defer conn.Close()
-	return strconv.Itoa(conn.LocalAddr().(*net.UDPAddr).Port)
+	t.Fatal("no port is free")
+	return ""
 }
 
 func TestIsListenAddr(t *testing.T) {
