@@ -170,7 +170,8 @@ func TestCheckExample(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, example, _ := strings.Cut(string(page), "## Checking the settings\n")
+	text := strings.ReplaceAll(string(page), "\r\n", "\n") // Git on Windows may change them
+	_, example, _ := strings.Cut(text, "## Checking the settings\n")
 	_, example, _ = strings.Cut(example, "```json\n")
 	example, _, _ = strings.Cut(example, "```")
 	out, errs, _ := runCheck(t, "-check", "-udp", ":53", "-upstream", "127.0.0.1:8000")
