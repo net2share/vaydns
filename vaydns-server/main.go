@@ -2018,7 +2018,7 @@ Example:
 	var logLevel string
 	flag.StringVar(&logLevel, "log-level", "info", "log level (debug, info, warning, error)")
 	flag.BoolVar(&showVersion, "v", false, "print version and exit")
-	flag.Parse()
+	process.ParseFlags()
 
 	if showVersion {
 		fmt.Println(buildinfo.Version(version))
@@ -2028,7 +2028,7 @@ Example:
 	level, err := log.ParseLevel(logLevel)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "invalid log level: %s\n", logLevel)
-		os.Exit(1)
+		os.Exit(process.ExitConfig)
 	}
 	log.SetLevel(level)
 	log.SetFormatter(&log.TextFormatter{FullTimestamp: true, TimestampFormat: "2006-01-02 15:04:05"})
@@ -2038,7 +2038,7 @@ Example:
 		recordType, err = dns.ParseRecordType(recordTypeStr)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "%v\n", err)
-			os.Exit(1)
+			os.Exit(process.ExitConfig)
 		}
 	}
 
@@ -2046,11 +2046,11 @@ Example:
 		// -gen-key mode.
 		if flag.NArg() != 0 || privkeyString != "" || udpAddr != "" || fallbackAddrString != "" || len(domainArgs) > 0 || domainFile != "" || upstream != "" || idleTimeoutStr != defaultIdleTimeout.String() || keepAliveStr != defaultKeepAlive.String() {
 			flag.Usage()
-			os.Exit(1)
+			os.Exit(process.ExitConfig)
 		}
 		if err := generateKeypair(privkeyFilename, pubkeyFilename, force); err != nil {
 			fmt.Fprintf(os.Stderr, "cannot generate keypair: %v%s\n", err, process.AccessHint(err))
-			os.Exit(1)
+			os.Exit(process.ExitCode(err))
 		}
 	} else {
 		// Ordinary server mode.
@@ -2059,26 +2059,26 @@ Example:
 		if flag.NArg() != 0 {
 			fmt.Fprintf(os.Stderr, "unexpected positional arguments\n")
 			flag.Usage()
-			os.Exit(1)
+			os.Exit(process.ExitConfig)
 		}
 		if len(domainArgs) > 0 && domainFile != "" {
 			fmt.Fprintf(os.Stderr, "only one of -domain and -domain-file may be used\n")
-			os.Exit(1)
+			os.Exit(process.ExitConfig)
 		}
 		if domainFile == "" && (len(domainArgs) == 0 || slices.Contains(domainArgs, "")) {
 			fmt.Fprintf(os.Stderr, "the -domain option is required, or -domain-file\n")
-			os.Exit(1)
+			os.Exit(process.ExitConfig)
 		}
 		if upstream == "" {
 			fmt.Fprintf(os.Stderr, "the -upstream option is required\n")
-			os.Exit(1)
+			os.Exit(process.ExitConfig)
 		}
 		var names []dns.Name
 		for _, arg := range domainArgs {
 			name, err := parseDomain(arg)
 			if err != nil {
 				fmt.Fprintf(os.Stderr, "invalid domain %+q: %v\n", arg, err)
-				os.Exit(1)
+				os.Exit(process.ExitConfig)
 			}
 			names = append(names, name)
 		}
@@ -2087,16 +2087,16 @@ Example:
 			domainFileContent, err = readDomainFile(domainFile)
 			if err != nil {
 				fmt.Fprintf(os.Stderr, "cannot read the domains: %v%s\n", err, process.AccessHint(err))
-				os.Exit(1)
+				os.Exit(process.ExitCode(err))
 			}
 			names, err = parseDomainFile(domainFileContent)
 			if err != nil {
 				fmt.Fprintf(os.Stderr, "cannot read the domains: %s: %v\n", domainFile, err)
-				os.Exit(1)
+				os.Exit(process.ExitConfig)
 			}
 			if len(names) == 0 {
 				fmt.Fprintf(os.Stderr, "cannot read the domains: %s: there is no domain\n", domainFile)
-				os.Exit(1)
+				os.Exit(process.ExitConfig)
 			}
 		}
 		// We keep upstream as a string in order to eventually pass it
@@ -2107,7 +2107,7 @@ Example:
 		if network, path := splitUpstream(upstream); network == "unix" {
 			if err := checkSocketPath(path); err != nil {
 				fmt.Fprintf(os.Stderr, "-upstream %s: %v\n", upstream, err)
-				os.Exit(1)
+				os.Exit(process.ExitConfig)
 			}
 			warnMissingSocket(path)
 		} else {
@@ -2116,7 +2116,7 @@ Example:
 				// host:port format is required in all cases, so
 				// this is a fatal error.
 				fmt.Fprintf(os.Stderr, "cannot parse upstream address %+q: %v\n", upstream, err)
-				os.Exit(1)
+				os.Exit(process.ExitConfig)
 			}
 			upstreamIPAddr, err := net.ResolveIPAddr("ip", upstreamHost)
 			if err != nil {
@@ -2134,18 +2134,18 @@ Example:
 				// IP. This is a fatal error as we will not be
 				// able to dial this address.
 				fmt.Fprintf(os.Stderr, "cannot parse upstream address %+q: missing host in address\n", upstream)
-				os.Exit(1)
+				os.Exit(process.ExitConfig)
 			}
 		}
 
 		if udpAddr == "" {
 			fmt.Fprintf(os.Stderr, "the -udp option is required\n")
-			os.Exit(1)
+			os.Exit(process.ExitConfig)
 		}
 		dnsConn, err := listenDNS(udpAddr)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "opening UDP listener: %v\n", err)
-			os.Exit(1)
+			os.Exit(process.ExitCode(err))
 		}
 		var dnsListener net.Listener
 		switch tcpAddr {
@@ -2159,7 +2159,7 @@ Example:
 			dnsListener, err = net.Listen("tcp", tcpAddr)
 			if err != nil {
 				fmt.Fprintf(os.Stderr, "opening TCP listener: %v\n", err)
-				os.Exit(1)
+				os.Exit(process.ExitCode(err))
 			}
 		}
 
@@ -2172,42 +2172,42 @@ Example:
 			fallbackAddr, err = net.ResolveUDPAddr("udp", fallbackAddrString)
 			if err != nil {
 				fmt.Fprintf(os.Stderr, "cannot resolve fallback address %+q: %v\n", fallbackAddrString, err)
-				os.Exit(1)
+				os.Exit(process.ExitCode(err))
 			}
 			// Without the addresses, the check is only less complete.
 			local, _ := net.InterfaceAddrs()
 			if isListenAddr(fallbackAddr, dnsConn.LocalAddr().(*net.UDPAddr), local) {
 				fmt.Fprintf(os.Stderr, "-fallback %+q is an address that the server itself listens on\n", fallbackAddrString)
-				os.Exit(1)
+				os.Exit(process.ExitConfig)
 			}
 		}
 
 		if pubkeyFilename != "" {
 			fmt.Fprintf(os.Stderr, "-pubkey-file may only be used with -gen-key\n")
-			os.Exit(1)
+			os.Exit(process.ExitConfig)
 		}
 		if force {
 			fmt.Fprintf(os.Stderr, "-force may only be used with -gen-key\n")
-			os.Exit(1)
+			os.Exit(process.ExitConfig)
 		}
 
 		var privkey []byte
 		if privkeyFilename != "" && privkeyString != "" {
 			fmt.Fprintf(os.Stderr, "only one of -privkey and -privkey-file may be used\n")
-			os.Exit(1)
+			os.Exit(process.ExitConfig)
 		} else if privkeyFilename != "" {
 			var err error
 			privkey, err = readKeyFromFile(privkeyFilename)
 			if err != nil {
 				fmt.Fprintf(os.Stderr, "cannot read privkey from file: %v%s\n", err, process.AccessHint(err))
-				os.Exit(1)
+				os.Exit(process.ExitCode(err))
 			}
 		} else if privkeyString != "" {
 			var err error
 			privkey, err = noise.DecodeKey(privkeyString)
 			if err != nil {
 				fmt.Fprintf(os.Stderr, "privkey format error: %v\n", err)
-				os.Exit(1)
+				os.Exit(process.ExitConfig)
 			}
 		}
 		if len(privkey) == 0 {
@@ -2224,12 +2224,12 @@ Example:
 		idleTimeout, err := time.ParseDuration(idleTimeoutStr)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "invalid -idle-timeout: %v\n", err)
-			os.Exit(1)
+			os.Exit(process.ExitConfig)
 		}
 		keepAlive, err := time.ParseDuration(keepAliveStr)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "invalid -keepalive: %v\n", err)
-			os.Exit(1)
+			os.Exit(process.ExitConfig)
 		}
 		explicitFlags := make(map[string]bool)
 		flag.Visit(func(f *flag.Flag) {
@@ -2251,11 +2251,11 @@ Example:
 		}
 		if keepAlive < 0 {
 			fmt.Fprintf(os.Stderr, "-keepalive (%s) must not be negative\n", keepAlive)
-			os.Exit(1)
+			os.Exit(process.ExitConfig)
 		}
 		if keepAlive >= idleTimeout {
 			fmt.Fprintf(os.Stderr, "-keepalive (%s) must be less than -idle-timeout (%s)\n", keepAlive, idleTimeout)
-			os.Exit(1)
+			os.Exit(process.ExitConfig)
 		}
 		if maxUDPPayload > maxClientPayload {
 			log.Warnf("-mtu %d is more than the %[2]d bytes that clients accept; using %[2]d", maxUDPPayload, maxClientPayload)
@@ -2263,11 +2263,11 @@ Example:
 		}
 		if queueSize < 32 {
 			fmt.Fprintf(os.Stderr, "-queue-size (%d) must be at least 32\n", queueSize)
-			os.Exit(1)
+			os.Exit(process.ExitConfig)
 		}
 		if kcpWindowSize < 0 {
 			fmt.Fprintf(os.Stderr, "-kcp-window-size (%d) must be >= 0\n", kcpWindowSize)
-			os.Exit(1)
+			os.Exit(process.ExitConfig)
 		}
 		if kcpWindowSize == 0 {
 			kcpWindowSize = queueSize / 2
@@ -2277,12 +2277,12 @@ Example:
 		}
 		if kcpWindowSize > queueSize {
 			fmt.Fprintf(os.Stderr, "-kcp-window-size (%d) must be <= -queue-size (%d)\n", kcpWindowSize, queueSize)
-			os.Exit(1)
+			os.Exit(process.ExitConfig)
 		}
 		queueOverflowMode, err := turbotunnel.ParseQueueOverflowMode(queueOverflowStr)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "invalid -queue-overflow: %v\n", err)
-			os.Exit(1)
+			os.Exit(process.ExitConfig)
 		}
 		log.Infof("transport config: queue-size=%d kcp-window-size=%d queue-overflow=%s", queueSize, kcpWindowSize, queueOverflowMode)
 
@@ -2297,7 +2297,7 @@ Example:
 		} else {
 			if clientIDSize <= 0 && explicitFlags["clientid-size"] {
 				fmt.Fprintf(os.Stderr, "-clientid-size must be positive\n")
-				os.Exit(1)
+				os.Exit(process.ExitConfig)
 			}
 			if explicitFlags["clientid-size"] {
 				log.Warnf("-clientid-size is deprecated, but works as before in v0.4, so keep it if you need it; v0.5 will ignore it")
@@ -2310,7 +2310,7 @@ Example:
 		log.Infof("wire config: clientid-size=%s compat=%v", idSizes(wireConfig), wireConfig.Compat)
 		served, err := newDomains(names)
 		if err != nil {
-			log.Fatalf("%v", err)
+			process.Fail(err, process.ExitConfig)
 		}
 		served.file, served.seen = domainFile, string(domainFileContent)
 		for _, d := range served.current.Load().domains {

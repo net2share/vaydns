@@ -549,6 +549,36 @@ Print the version and exit.
 .El
 .
 .
+.Sh EXIT STATUS
+.
+Unless a crash or a signal such as
+.Dv SIGINT
+ends it,
+.Nm
+ends with one of these:
+.
+.Bl -tag -width 2n
+.It 0
+.Nm
+was stopped by
+.Dv SIGTERM ,
+or the output of
+.Fl h
+or
+.Fl v
+is complete.
+.It 78
+A setting is wrong: a flag, a value, or what is in a file.
+Another start does not help until somebody changes it.
+.It 1
+Anything else, which the next start may not have:
+a file cannot be read, a port is taken, or a name cannot be resolved at the moment.
+.El
+.
+.Pp
+Up to v0.4.0, a wrong setting was 1 as well, and a wrong flag 2.
+.
+.
 .Sh EXAMPLES
 .
 Tunnel through the DNS over HTTPS resolver at
