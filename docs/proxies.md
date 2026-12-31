@@ -1,6 +1,6 @@
 # Proxies
 
-VayDNS is only a tunnel — pair it with a proxy server for web browsing. Where nothing else is said, the server and the client run as in [Getting started](getting-started.md).
+VayDNS is only a tunnel — pair it with a proxy server for web browsing. [DNSTM](run-a-server.md) sets up a SOCKS5 proxy with a login, which refuses addresses on the server and in private networks. The proxies on this page are for a server that you set up by hand. Where nothing else is said, the server and the client run as in [Getting started](getting-started.md).
 
 ## HTTP proxy (Ncat)
 
@@ -16,7 +16,7 @@ curl --proxy http://127.0.0.1:7000/ https://wtfismyip.com/text
 
 ## SOCKS5 proxy (SSH)
 
-Server-side SOCKS (accessible to anyone with tunnel access):
+Server-side SOCKS. Everyone who can use the tunnel can use it, also to connect to localhost ports on the server:
 
 ```sh
 # Server
@@ -26,7 +26,7 @@ ssh -N -D 127.0.0.1:8000 -o NoHostAuthenticationForLocalhost=yes 127.0.0.1
 curl --proxy socks5h://127.0.0.1:7000/ https://wtfismyip.com/text
 ```
 
-Client-side SOCKS (private, SSH through the tunnel). Ensure `AllowTcpForwarding yes` (default) is set in sshd_config. The `HostKeyAlias` option lets SSH verify the host key when connecting through the tunnel:
+Client-side SOCKS (private, SSH through the tunnel). To give SSH to other people, use [sshtun-user](https://github.com/net2share/sshtun-user#readme): its users can only open tunnels, so they need `ssh -N` as below. Ensure `AllowTcpForwarding yes` (default) is set in sshd_config. The `HostKeyAlias` option lets SSH verify the host key when connecting through the tunnel:
 
 ```sh
 # Server — forward directly to SSH
@@ -38,13 +38,13 @@ ssh -N -D 127.0.0.1:7000 -o HostKeyAlias=tunnel-server -p 8000 127.0.0.1
 curl --proxy socks5h://127.0.0.1:7000/ https://wtfismyip.com/text
 ```
 
-sshd sees all users of the tunnel as one address, the one of the tunnel server. Since OpenSSH 9.8, it refuses connections from an address for a while after failed logins, so one user with a wrong key can lock out the others. If sshd accepts only keys (`PasswordAuthentication no` and `KbdInteractiveAuthentication no`), you can exempt the tunnel server in `sshd_config`:
+sshd sees all users of the tunnel as one address, the one of the tunnel server. Since OpenSSH 9.8, it refuses connections from an address for a while after failed logins, so one user with a wrong key can lock out the others. You can exempt the tunnel server in `sshd_config`:
 
 ```
 PerSourcePenaltyExemptList 127.0.0.1
 ```
 
-sshd before 9.8 refuses to start with this line. If sshd runs on another machine, use the address of the tunnel server instead. Do not use it with password logins, because it also removes the limit on password guessing through the tunnel.
+sshd before 9.8 refuses to start with this line. If sshd runs on another machine, use the address of the tunnel server instead. This also removes the limit on password guessing through the tunnel, so let sshd accept only keys (`PasswordAuthentication no` and `KbdInteractiveAuthentication no`), or use long random passwords. sshd uses only the first such list that it reads. If DNSTM or sshtun-user has set up sshd, the exemption is there already, in `/etc/ssh/sshd_config.d/99-tunnel-penalties.conf`: add other addresses there.
 
 ## Tor bridge
 

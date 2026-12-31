@@ -1,6 +1,6 @@
 # Tuning
 
-The defaults suit most networks. This page is for those where something is slow, or where a router or resolver has a limit.
+The defaults suit most networks. This page is for those where something is slow, or where a router or resolver has a limit. If DNSTM runs your server, see [Change settings with DNSTM](run-a-server.md#change-settings-with-dnstm) for the flags of the server.
 
 ## Websites load slowly beside a download
 

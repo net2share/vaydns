@@ -1,5 +1,7 @@
 # Server flags
 
+If DNSTM runs your server, it sets these flags, see [Change settings with DNSTM](run-a-server.md#change-settings-with-dnstm).
+
 | Flag                 | Description                                | Default    |
 | -------------------- | ------------------------------------------ | ---------- |
 | `-udp ADDR`          | Listen address for UDP DNS. On a server with several addresses, name the right one, see [DNS setup](dns-setup.md#a-server-with-several-ip-addresses). | (required) |
@@ -39,7 +41,7 @@ vaydns-server -check -udp :53 -privkey-file server.key -domain t.example.com -up
 ```
 
 - **If everything is right,** it prints all that it knows as JSON and ends with `0`. Apart from `deprecated`, the names stay the same in later versions, but there can be more, so programs should ignore those that they do not know.
-- **If something is wrong,** it prints no JSON. As with a real start, the message is on standard error, and in some cases the help text follows, see [Exit codes](service.md#exit-codes). The [exit code](service.md#exit-codes) is that of a real start as well: `78`, or `1` if it could not read a file. The first flag in the message is the one that it is about. Only the message about an argument too many has no flag, and together with `-gen-key` there is only the help text.
+- **If something is wrong,** it prints no JSON. As with a real start, the message is on standard error, and in some cases the help text follows, see [Exit codes](#exit-codes). The [exit code](#exit-codes) is that of a real start as well: `78`, or `1` if it could not read a file. The first flag in the message is the one that it is about. Only the message about an argument too many has no flag, and together with `-gen-key` there is only the help text.
 
 ```json
 {
@@ -130,3 +132,19 @@ vaydns-server -check -udp :53 -privkey-file server.key -domain t.example.com -up
 - **Run it as the user of the server,** for example with `sudo -u vaydns`. As root, it can read every file, also those that the server cannot.
 - It does not find out whether a port is taken, whether a name can be resolved, and whether the server may use port 53.
 - It needs v0.4.1. An older version does not know the flag and ends with `2`.
+
+## Exit codes
+
+Unless a crash or a signal such as `Ctrl+C` ends them, `vaydns-server` and `vaydns-client` end with one of these:
+
+| Code | Meaning |
+|---|---|
+| `0` | Stopped by `SIGTERM`, as the first process of a container and on Windows also by `Ctrl+C`, or the output of `-h`, `-v`, `-gen-key` or `-check` is complete |
+| `78` | A setting is wrong, and another start does not help until somebody changes it: a flag, a value, or what is in a file, such as a key that is not one |
+| `1` | Anything else, which the next start may not have: a file cannot be read, a port is taken, or a name cannot be resolved at the moment |
+
+The message on standard error says what it was. It is at the end, but for an unknown flag, a missing value, a word instead of a number, or an argument too many, it is the first line, and the help text follows. `-gen-key` with an argument, or with a flag for a start such as `-udp`, gives only the help text. With systemd, `RestartPreventExitStatus=78` in the section `[Service]` keeps it from starting a wrongly configured server again and again.
+
+A file that is missing gives `1`, because it may come later, for example with its disk. So with a mistake in the path of the key file, systemd goes on trying. Set a pause for that, such as `RestartSec=5`. Without one, systemd gives up after five quick starts, and the server stays off, also when the file comes later. If a file is on a disk that is mounted late, `RequiresMountsFor=/path/of/the/file` in the section `[Unit]` makes systemd wait for it.
+
+Up to v0.4.0, a wrong setting was `1` as well, and a wrong flag `2`. A script that looks for exactly these has to change. One that only tells `0` from the rest does not.

@@ -1,6 +1,6 @@
 # Getting started
 
-These steps set up a tunnel by hand and test it. For the server, there is also a [container image](docker.md).
+These steps set up a tunnel by hand and test it. For a server that runs all the time, [DNSTM](run-a-server.md) does most of it for you. There is also a [container image](docker.md).
 
 ## 1. Get the programs
 
@@ -104,6 +104,20 @@ ncat -v 127.0.0.1 7000
 What you type here appears at the Ncat listener on the server, and the other way round. For browsing, put a [proxy](proxies.md) in the place of the listener.
 
 If it does not work, see [Troubleshooting](troubleshooting.md).
+
+## If you have a dnst:// link
+
+DNSTM creates such links. `vaydns-client` does not read them. If the link shows no names and values, ask for the readable form (`sudo dnstm tunnel share -t TAG --readable`, and for a tunnel to SSH also `--user USER --password-stdin`). Then copy the values:
+
+| In the link | For the client |
+| --- | --- |
+| the name after `dnst://`, up to the next `/` | `-domain` |
+| `pubkey`, `record-type`, `clientid-size`, `idle-timeout`, `keepalive` | the flag with the same name |
+| `dnstt-compat=true` | `-dnstt-compat`, without a value |
+| `user`, `password`, or `pk` for an SSH key | the login of the proxy or of SSH, not for `vaydns-client` |
+| what follows the `#` | only a name for the tunnel |
+
+The resolver and the address after `-listen` are not in the link: you choose them. For browsing, see [Browsing](run-a-server.md#browsing). A `%` with two digits or letters in the link stands for another character, such as `%2B` for `+`. Keep the link private, because it contains the login.
 
 ## Files for OpenWrt
 

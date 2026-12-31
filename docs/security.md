@@ -21,7 +21,7 @@ An observer at the resolver level can see KCP headers but cannot read smux frame
 
 [Step 2](getting-started.md#2-generate-keys) of Getting started saves the keys to files. If one of the files exists and is not empty, both stay as they are. `-force` replaces them. On Windows, a new file gets the permissions of its folder, not those of the one that it replaces: if you restricted those, set them again.
 
-You can also use the keys as text:
+You can also use the keys as text. Other users of the machine can see the private key in the list of processes then, so prefer the files:
 
 ```sh
 ./vaydns-server -gen-key
@@ -41,3 +41,5 @@ DoH/DoT hides tunnel traffic from local network observers — they can see you'r
 Observers between the resolver and the tunnel server (including the resolver itself) can identify the tunnel and its destination, but cannot read the encrypted contents.
 
 An observer watching traffic leaving the tunnel server can see any unencrypted data the server forwards (e.g., to a proxy). To protect this leg, use end-to-end encryption (HTTPS, SSH, etc.) inside the tunnel.
+
+VayDNS does not make you anonymous. Whoever runs the server can see which sites you connect to. And whoever knows the domain and the public key can connect to the program behind the server, so give them only to people who may use it, or let that program ask for a login.

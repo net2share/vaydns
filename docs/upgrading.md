@@ -1,5 +1,7 @@
 # Upgrading and compatibility
 
+**If DNSTM runs your server,** do not replace `vaydns-server` yourself. `sudo dnstm update --force` installs the version that this DNSTM release was made for, which can be older than the newest one. The advice for clients below is for you as well.
+
 ## Updating to v0.4.0
 
 Replace the program files and start them again. No setting has to change, and v0.4.0 works with v0.3.0 and older versions in both directions. If you come from a version before v0.3.0, read [the next section](#updating-to-v030) as well.
@@ -27,6 +29,8 @@ Update servers first, then clients. Old and new versions work together, except w
 | a program with the client library | See [what has changed](client-library.md#from-the-old-functions-to-the-new-ones). |
 
 ## Moving to v0.5
+
+With DNSTM, all VayDNS tunnels of a server use the same program, so wait for the DNSTM release that brings v0.5. Do not give your users a client with v0.5 before that: it does not work with older servers.
 
 v0.5 will have one new message format instead of two old ones, ours and that of dnstt. With only one, we can make it harder to filter. The new format does not work with older clients or servers. So update both sides at the same time, or run two servers for a while:
 
