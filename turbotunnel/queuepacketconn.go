@@ -88,6 +88,9 @@ func (c *QueuePacketConn) QueueIncoming(p []byte, addr net.Addr) {
 	}
 }
 
+// Drops returns whether a full queue loses packets, instead of letting the writer wait.
+func (c *QueuePacketConn) Drops() bool { return c.overflowMode != QueueOverflowBlock }
+
 // OutgoingQueue returns the queue of outgoing packets corresponding to addr,
 // creating it if necessary. The contents of the queue will be packets that are
 // written to the address in question using WriteTo.

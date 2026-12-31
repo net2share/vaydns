@@ -36,6 +36,7 @@ type answer struct {
 	ready   bool
 	payload []byte
 	before  int // how often the data was sent before, see clientPaths.sent
+	again   int // how often the answer has gone out once more
 }
 
 // recentAnswers finds the answers to recent questions. Each answerSpace has its own, because an answer

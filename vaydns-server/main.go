@@ -1365,6 +1365,7 @@ func sendLoop(dnsConn net.PacketConn, paths *clientPaths, ttConn *turbotunnel.Qu
 		}
 
 		recs := []*record{rec} // the queries that wait for this answer
+		wasReady := rec.Answer != nil && rec.Answer.ready
 		if rec.Answer != nil && !rec.Answer.ready {
 			// If it's a non-error response, we can fill the Answer
 			// section with downstream packets.
@@ -1396,51 +1397,57 @@ func sendLoop(dnsConn net.PacketConn, paths *clientPaths, ttConn *turbotunnel.Qu
 				timer.Reset(wait)
 			}
 			unstash, outgoing := ttConn.Unstash(rec.ClientID), ttConn.OutgoingQueue(rec.ClientID)
+			lost := sessions.lostOnes(rec.ClientID)
 			for {
 				var p []byte
 				// Prioritize taking a packet first from the
-				// stash, then from the outgoing queue, then
+				// stash, then one that was lost, then from the outgoing queue, then
 				// finally check for the expiration of the timer
 				// or for a receive on ch (indicating a new
 				// query that we must respond to).
 				select {
-				case p = <-unstash:
+				case p = <-unstash: // before all others: the next one that does not fit needs its place
 				default:
 					select {
-					case p = <-unstash:
-					case p = <-outgoing:
+					case p = <-lost:
 					default:
 						select {
-						case p = <-unstash:
+						case p = <-lost:
 						case p = <-outgoing:
-						case <-timer.C:
-						case nextRec = <-ch:
-							if nextRec == nil {
-								break
-							}
-							if left := time.Until(nextRec.EndWait); left > 0 {
-								if payload.Len() == 0 && nextRec.EndWait.Before(until) { // else it is not waiting, or not for so long
-									timer.Reset(left)
+						default:
+							select {
+							case p = <-lost:
+							case p = <-outgoing:
+							case <-timer.C:
+							case nextRec = <-ch:
+								if nextRec == nil {
+									break
 								}
-								nextRec = nil
-								continue
-							}
-							if nextRec.Answer == nil {
-								break
-							}
-							// A repeated query is no reason
-							// to end the wait.
-							if nextRec.Answer == rec.Answer && len(recs) < maxRepeated {
-								recs = append(recs, nextRec)
-								nextRec = nil
-								continue
-							}
-							if nextRec.Answer.ready {
-								if err := sendResponse(dnsConn, paths, nextRec); err != nil {
-									return err
+								if left := time.Until(nextRec.EndWait); left > 0 {
+									if payload.Len() == 0 && nextRec.EndWait.Before(until) { // else it is not waiting, or not for so long
+										timer.Reset(left)
+									}
+									nextRec = nil
+									continue
 								}
-								nextRec = nil
-								continue
+								if nextRec.Answer == nil {
+									break
+								}
+								// A repeated query is no reason
+								// to end the wait.
+								if nextRec.Answer == rec.Answer && len(recs) < maxRepeated {
+									recs = append(recs, nextRec)
+									nextRec = nil
+									continue
+								}
+								if nextRec.Answer.ready {
+									sessions.leavesAgain(nextRec)
+									if err := sendResponse(dnsConn, paths, nextRec); err != nil {
+										return err
+									}
+									nextRec = nil
+									continue
+								}
 							}
 						}
 					}
@@ -1450,6 +1457,7 @@ func sendLoop(dnsConn net.PacketConn, paths *clientPaths, ttConn *turbotunnel.Qu
 					// added, which is longer than the others. It can never go out here,
 					// and must not hold up the packets behind it. If the client still
 					// needs it, KCP sends it again, perhaps for another query.
+					sessions.leaves(p, rec.ClientID, rec.Addr)
 					continue
 				}
 				// We wait for the first packet in a bundle
@@ -1486,6 +1494,7 @@ func sendLoop(dnsConn net.PacketConn, paths *clientPaths, ttConn *turbotunnel.Qu
 					tooSmall = length == 0 && !slices.ContainsFunc(recs, (*record).isFullSize)
 					break
 				}
+				sessionPacketConn{ttConn, sessions}.left(p, rec.ClientID, rec.Addr)
 			}
 			timer.Stop()
 			rec.Answer.payload = bytes.Clone(payload.Bytes()) // without spare capacity
@@ -1502,7 +1511,10 @@ func sendLoop(dnsConn net.PacketConn, paths *clientPaths, ttConn *turbotunnel.Qu
 			}
 		}
 
-		for _, rec := range recs {
+		for i, rec := range recs {
+			if i > 0 || wasReady {
+				sessions.leavesAgain(rec)
+			}
 			if err := sendResponse(dnsConn, paths, rec); err != nil {
 				return err
 			}

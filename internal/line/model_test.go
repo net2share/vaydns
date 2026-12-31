@@ -4,6 +4,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"math/rand/v2"
+	"slices"
 	"testing"
 	"time"
 
@@ -19,17 +20,22 @@ type model struct {
 	now   time.Time
 	begin time.Time
 
-	room       int // of the queue
-	queue      [][]byte
-	held       []heldPacket
-	interval   time.Duration // between two messages
-	next       time.Time     // for the next one
-	slower     int           // in an outage, so many times as long, because the workers wait for answers
-	loss       float64
-	path       time.Duration
-	outage     time.Duration // since the beginning
-	outageOver time.Duration
-	arrivals   []arrival
+	room         int // of the queue
+	queue        [][]byte
+	held         []heldPacket
+	interval     time.Duration // between two messages
+	next         time.Time     // for the next one
+	slower       int           // in an outage, so many times as long, because the workers wait for answers
+	loss         float64
+	path         time.Duration
+	path2        time.Duration // of a second resolver, or 0; every other message goes there
+	messages     int
+	early        bool // KCP repeats a segment once as soon as a later one is confirmed
+	copies       int  // how many segments have left again while new ones waited
+	segmentsLeft map[uint32]int
+	outage       time.Duration // since the beginning
+	outageOver   time.Duration
+	arrivals     []arrival
 
 	// KCP
 	total, sent, una uint32
@@ -61,6 +67,7 @@ type arrival struct {
 type kcpSegment struct {
 	again time.Time
 	rto   time.Duration
+	early bool
 }
 
 func (m *model) isOutage() bool {
@@ -102,13 +109,19 @@ func (m *model) step(d time.Duration) {
 			for ; m.una < a.una; m.una++ {
 				m.segments[m.una%256] = nil
 			}
+			for number := m.una; m.early && number < min(a.number, m.sent); number++ {
+				if s := m.segments[number%256]; s != nil && !s.early {
+					s.early, s.rto, s.again = true, m.timeout, m.now.Add(m.timeout)
+					m.write(data(number))
+				}
+			}
 		default:
 			m.got[a.number] = true
 			for m.got[m.gotAll] {
 				m.gotAll++
 			}
 			if !m.isOutage() && m.rng.Float64() >= m.loss {
-				m.arrivals = append(m.arrivals, arrival{m.now.Add(m.delay()), a.number, true, m.gotAll})
+				m.arrivals = append(m.arrivals, arrival{m.now.Add(m.delay(m.rng.IntN(2))), a.number, true, m.gotAll})
 			}
 		}
 	}
@@ -130,7 +143,7 @@ func (m *model) step(d time.Duration) {
 	}
 	for m.sent < m.total && m.sent-m.una < 256 && !m.isFull() {
 		m.Taken(full)
-		m.segments[m.sent%256] = &kcpSegment{m.now.Add(m.timeout), m.timeout}
+		m.segments[m.sent%256] = &kcpSegment{m.now.Add(m.timeout), m.timeout, false}
 		m.write(data(m.sent))
 		m.sent++
 	}
@@ -141,10 +154,20 @@ func (m *model) step(d time.Duration) {
 	for ; len(m.queue) > 0 && !m.next.After(m.now); m.next = m.next.Add(interval) {
 		p := m.queue[0]
 		m.queue = m.queue[1:]
-		m.Leaves(p, m.now)
+		by := 0
+		if m.messages++; m.path2 > 0 {
+			by = m.messages % 2
+		}
+		for seg := range kcpcheck.Segments(p) {
+			number := binary.LittleEndian.Uint32(seg[12:])
+			if m.segmentsLeft[number]++; m.segmentsLeft[number] > 1 && slices.ContainsFunc(m.queue, m.isNew) { // else it takes nobody's place
+				m.copies++
+			}
+		}
+		m.LeavesBy(p, m.now, by)
 		if !m.isOutage() && m.rng.Float64() >= m.loss {
 			for seg := range kcpcheck.Segments(p) {
-				m.arrivals = append(m.arrivals, arrival{m.now.Add(m.delay()), binary.LittleEndian.Uint32(seg[12:]), false, 0})
+				m.arrivals = append(m.arrivals, arrival{m.now.Add(m.delay(by)), binary.LittleEndian.Uint32(seg[12:]), false, 0})
 			}
 		}
 	}
@@ -153,8 +176,18 @@ func (m *model) step(d time.Duration) {
 	}
 }
 
-func (m *model) delay() time.Duration {
-	return m.path/2 + time.Duration(m.rng.Int64N(int64(m.path/8)))
+// isNew returns whether p has a segment that has never left.
+func (m *model) isNew(p []byte) bool {
+	return m.segmentsLeft[binary.LittleEndian.Uint32(p[kcp.IKCP_SN_OFFSET:])] == 0
+}
+
+// delay is how long a message or its answer takes with one of the resolvers.
+func (m *model) delay(by int) time.Duration {
+	path := m.path
+	if by == 1 && m.path2 > 0 {
+		path = m.path2
+	}
+	return path/2 + time.Duration(m.rng.Int64N(int64(path/8)))
 }
 
 // check returns what is wrong: each segment that KCP still wants waits at most once, and is held back at most once. If it does neither,
@@ -182,14 +215,17 @@ func (m *model) check() error {
 }
 
 // newModel returns a random one, and what it is. Without line, every packet of KCP goes at once.
-func newModel(seed uint64, withoutLine bool) (m *model, name string) {
+func newModel(seed uint64, isServer, withoutLine bool) (m *model, name string) {
 	rng := rand.New(rand.NewPCG(seed, 1))
-	m = &model{Line: New(full), rng: rng, withoutLine: withoutLine, got: map[uint32]bool{}}
+	m = &model{Line: New(full), rng: rng, withoutLine: withoutLine, got: map[uint32]bool{}, segmentsLeft: map[uint32]int{}}
 	m.begin = time.Now()
 	m.now, m.next = m.begin, m.begin
 	m.total = []uint32{40, 300, 1200}[rng.IntN(3)]
 	m.room = []int{32, 64, 512}[rng.IntN(3)]
 	m.interval = time.Second / time.Duration([]int{100, 200, 700}[rng.IntN(3)])
+	if isServer { // there, the window of KCP limits what waits
+		m.Line, m.room = ForServer(), 512
+	}
 	m.slower = 1 + rng.IntN(5)
 	m.loss = []float64{0, 0.002, 0.05}[rng.IntN(3)]
 	m.path = time.Duration([]int{30, 100, 300}[rng.IntN(3)]) * time.Millisecond
@@ -200,17 +236,17 @@ func newModel(seed uint64, withoutLine bool) (m *model, name string) {
 	if rng.IntN(2) == 0 { // the outage is near the end, so nothing new comes after what gets lost in it
 		m.total = uint32(m.outage/m.interval) + 20 + rng.Uint32N(200)
 	}
-	return m, fmt.Sprintf("seed %d: %d segments, room for %d, one each %v, loss %v, path %v, outage of %v after %v", seed, m.total, m.room, m.interval, m.loss, m.path, length, m.outage)
+	return m, fmt.Sprintf("seed %d, server %v: %d segments, room for %d, one each %v, loss %v, path %v, outage of %v after %v", seed, isServer, m.total, m.room, m.interval, m.loss, m.path, length, m.outage)
 }
 
 // In an outage, KCP repeats everything again and again. That must not fill the queue with copies, and afterwards, all that is missing
 // has to go as soon as KCP wants it. Then a transfer takes about as long as if nothing was held back.
 func TestOutages(t *testing.T) {
-	for i := range uint64(60) {
-		seed := i + i/30*70 // 0 to 29, and 100 to 129
+	for i := range uint64(120) {
+		seed, isServer := i/2+i/60*70, i%2 > 0 // 0 to 29, and 100 to 129
 		var took [2]time.Duration
 		for j, withoutLine := range []bool{true, false} {
-			m, name := newModel(seed, withoutLine)
+			m, name := newModel(seed, isServer, withoutLine)
 			for m.una < m.total {
 				m.step(5 * time.Millisecond)
 				if err := m.check(); err != nil && !withoutLine {
@@ -220,11 +256,47 @@ func TestOutages(t *testing.T) {
 					t.Fatalf("%s: only %d confirmed, %d wait, %d held back", name, m.una, len(m.queue), len(m.held))
 				}
 			}
-			if m.waiting != 0 && !withoutLine {
+			if m.waiting != 0 && !withoutLine && !isServer {
 				t.Errorf("%s: %d bytes wait at the end", name, m.waiting)
 			}
 			if took[j] = m.now.Sub(m.begin); j == 1 && took[1] > took[0]+10*time.Second+(m.outageOver-m.outage)/4 { // KCP waits longer after each attempt
 				t.Errorf("%s: it took %v, and %v if nothing is held back", name, took[1], took[0])
+			}
+		}
+	}
+}
+
+// With two resolvers, nearly every segment on the longer way is overtaken, and KCP repeats it. Those copies must not take the place of
+// new data, but what is lost has to go again.
+func TestTwoWays(t *testing.T) {
+	for _, path2 := range []int{170, 220} {
+		for _, loss := range []float64{0, 0.003, 0.05} {
+			var took [2]time.Duration
+			var copies [2]int
+			const seeds = 5
+			for j, withoutLine := range []bool{true, false} {
+				for seed := range uint64(seeds) {
+					m, _ := newModel(seed, true, withoutLine)
+					m.total, m.room, m.interval, m.loss = 1200, 512, time.Second/200, loss
+					m.path, m.path2, m.early = 100*time.Millisecond, time.Duration(path2)*time.Millisecond, true
+					m.timeout, m.outage, m.outageOver = 500*time.Millisecond, 0, 0
+					for m.una < m.total {
+						m.step(time.Millisecond)
+						if err := m.check(); err != nil && !withoutLine {
+							t.Fatalf("100 and %d ms, loss %v, seed %d: %v", path2, loss, seed, err)
+						}
+						if m.now.Sub(m.begin) > time.Minute {
+							t.Fatalf("100 and %d ms, loss %v, seed %d: only %d confirmed", path2, loss, seed, m.una)
+						}
+					}
+					took[j] += m.now.Sub(m.begin) / seeds
+					copies[j] += m.copies
+				}
+			}
+			t.Logf("100 and %d ms, loss %v: %v and %d copies, before %v and %d", path2, loss, took[1].Round(10*time.Millisecond), copies[1]/seeds, took[0].Round(10*time.Millisecond), copies[0]/seeds)
+			lost := int(3 * loss * 1200)
+			if copies[1]/seeds > 1200/50+lost || took[1] > took[0]*11/10 {
+				t.Errorf("100 and %d ms, loss %v: %d copies in %v, and %d in %v without the line", path2, loss, copies[1]/seeds, took[1], copies[0]/seeds, took[0])
 			}
 		}
 	}

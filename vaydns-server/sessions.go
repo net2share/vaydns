@@ -8,12 +8,14 @@ import (
 	"io"
 	"math/rand/v2"
 	"net"
+	"net/netip"
 	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/net2share/vaydns/internal/kcpcheck"
+	"github.com/net2share/vaydns/internal/line"
 	"github.com/net2share/vaydns/turbotunnel"
 	log "github.com/sirupsen/logrus"
 	"github.com/xtaci/kcp-go/v5"
@@ -119,6 +121,9 @@ func (c sessionPacketConn) ReadFrom(p []byte) (int, net.Addr, error) {
 				c.sessions.updateClock(a, p[:n])
 			}
 			if c.sessions.seen(a) {
+				if l := c.sessions.line(a); l != nil {
+					l.Received(p[:n], time.Now())
+				}
 				return n, addr, err
 			}
 			// First, because a client takes the question for a sign that we have its session.
@@ -163,12 +168,262 @@ func opensSession(p []byte) bool {
 		binary.LittleEndian.Uint32(p[kcp.IKCP_SN_OFFSET:]) < maxFirstSN
 }
 
+// maxLostPackets is how many packets of a client can go before others: as many as the usual window of KCP has segments. If there are
+// more, the rest waits behind the others.
+const maxLostPackets = 256
+
+// WriteTo passes on what KCP sends. But KCP repeats much that is not lost: its timeout does not know how long packets wait here, and
+// confirmations at the resolver, and with several resolvers, segments overtake each other. See line.Line.
 func (c sessionPacketConn) WriteTo(p []byte, addr net.Addr) (int, error) {
-	if a, ok := addr.(sessionAddr); ok {
-		c.sessions.keep(p, a)
-		addr = a.clientID
+	a, ok := addr.(sessionAddr)
+	if !ok {
+		return c.QueuePacketConn.WriteTo(p, addr)
 	}
-	return c.QueuePacketConn.WriteTo(p, addr)
+	c.sessions.keep(p, a)
+	if l := c.sessions.line(a); l != nil && kcpcheck.Valid(p) {
+		return len(p), c.write(p, a, l, time.Time{})
+	}
+	return c.QueuePacketConn.WriteTo(p, a.clientID)
+}
+
+// write is for a packet that KCP sends now, or for one that was held back until a time, which may be a little later than now.
+func (c sessionPacketConn) write(p []byte, addr sessionAddr, l *sessionLine, heldUntil time.Time) error {
+	// Both kinds come at the same time, and the room must still be there after Check.
+	l.writing.Lock()
+	defer l.writing.Unlock()
+	for seg := range kcpcheck.Segments(p) {
+		window, una := seg[6:8], seg[kcp.IKCP_SN_OFFSET+4:kcp.IKCP_SN_OFFSET+8]
+		if !heldUntil.IsZero() { // else the client could stop, because there was no room for its data at that time
+			copy(window, l.window[:])
+			copy(una, l.una[:])
+		} else {
+			copy(l.window[:], window)
+			copy(l.una[:], una)
+		}
+	}
+	// This also keeps the queue, as long as KCP sends something: the client can be away for minutes.
+	queue := c.OutgoingQueue(addr.clientID)
+	if acks := leadingAcks(p); acks > 0 && len(queue) > 0 {
+		// They do not wait behind a download: the client repeats what it has lost only when it hears of later data.
+		select {
+		case l.lost <- bytes.Clone(p[:acks]):
+			if p = p[acks:]; len(p) == 0 {
+				return nil
+			}
+		default:
+		}
+	}
+	if !l.Repeats(p) {
+		return c.writePart(p, addr, l, heldUntil, queue)
+	}
+	// KCP puts small segments together, also one that was lost with others that still wait or are new. It must not wait with them.
+	for seg := range kcpcheck.Segments(p) {
+		if err := c.writePart(seg, addr, l, heldUntil, queue); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// writePart is for write, which has locked l.writing.
+func (c sessionPacketConn) writePart(p []byte, addr sessionAddr, l *sessionLine, heldUntil time.Time, queue <-chan []byte) error {
+	if len(queue) == cap(queue) && c.Drops() {
+		return nil // it would be lost there, and KCP sends it again
+	}
+	now, timeout := time.Now(), l.timeout()
+	if heldUntil.After(now) {
+		now = heldUntil // before that, Check would take it for a second copy
+	}
+	wait, useless := l.Check(p, now, timeout, len(queue)+len(l.lost) == 0)
+	switch {
+	case useless:
+	case wait > 0:
+		c.writeLater(p, addr, l, now.Add(wait))
+	case len(l.lost) < cap(l.lost) && l.ToFront(p):
+		select {
+		case l.lost <- bytes.Clone(p):
+		default: // another session of the client was faster, so it is lost like one that finds the queue full
+		}
+		// The next one can get lost as well, and KCP notices only the first time early that something was lost.
+		if wait := l.Next(p, timeout); wait > 0 {
+			c.writeLater(p, addr, l, now.Add(wait))
+		}
+	default:
+		_, err := c.QueuePacketConn.WriteTo(p, addr.clientID)
+		return err
+	}
+	return nil
+}
+
+// leadingAcks returns how many bytes of p are acknowledgements. KCP puts them before the data.
+func leadingAcks(p []byte) (n int) {
+	for seg := range kcpcheck.Segments(p) {
+		if seg[4] != kcp.IKCP_CMD_ACK {
+			break
+		}
+		n += len(seg)
+	}
+	return n
+}
+
+// left is for a packet that has left the queue, to go out in a response to resolver.
+func (c sessionPacketConn) left(p []byte, clientID turbotunnel.ClientID, resolver net.Addr) {
+	if l, addr := c.sessions.leaves(p, clientID, resolver); l != nil {
+		if wait, ok := l.Look(p); ok {
+			c.writeLater(p, addr, l, time.Now().Add(wait))
+		}
+	}
+}
+
+// heldPacket is a packet that was held back at a time, until about another one.
+type heldPacket struct {
+	p         []byte
+	at, until time.Time
+}
+
+// writeLater calls write at that time or a little sooner, if the session is still there. In a download, many packets are held back all the
+// time, also when the client is silent, and a timer for each would cost more than all the rest. So those whose time is nearly over go together.
+//
+// Only the data goes again. The acknowledgements in p have got a place already, and with them, Check would let each copy pass: while a
+// client is silent, hundreds would come together, and it would get nothing else for a while when it is back.
+func (c sessionPacketConn) writeLater(p []byte, addr sessionAddr, l *sessionLine, until time.Time) {
+	h := heldPacket{at: time.Now(), until: until}
+	for seg := range kcpcheck.Segments(p) {
+		if seg[4] == kcp.IKCP_CMD_PUSH {
+			h.p = append(h.p, seg...)
+		}
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.held = append(l.held, h)
+	c.setTimer(addr, l, h.until)
+}
+
+// setTimer is for a packet in l.held. The caller has locked l.mu.
+func (c sessionPacketConn) setTimer(addr sessionAddr, l *sessionLine, at time.Time) {
+	if !l.next.IsZero() && !at.Before(l.next) {
+		return
+	}
+	l.next = at
+	if l.timer == nil {
+		l.timer = time.AfterFunc(time.Until(at), func() { c.writeHeld(addr, l) })
+	} else {
+		l.timer.Reset(time.Until(at))
+	}
+}
+
+func (c sessionPacketConn) writeHeld(addr sessionAddr, l *sessionLine) {
+	isOpen, now := c.sessions.line(addr) == l, time.Now()
+	l.mu.Lock()
+	held := l.held
+	l.held, l.next = nil, time.Time{}
+	if !isOpen {
+		held = nil
+	}
+	n := 0
+	for _, h := range held {
+		if now.Add(h.until.Sub(h.at) / 8).Before(h.until) {
+			l.held = append(l.held, h)
+			c.setTimer(addr, l, h.until)
+		} else {
+			held[n] = h
+			n++
+		}
+	}
+	l.mu.Unlock()
+	for _, h := range held[:n] {
+		c.write(line.Later(h.p, now.Sub(h.at)), addr, l, h.until)
+	}
+}
+
+// sessionLine knows what waits in the queue for the client of a session, and what is on its way to it. Packets that were lost on the way
+// go before the others, because the client cannot use the later ones without them.
+type sessionLine struct {
+	*line.Line
+	conn *kcp.UDPSession
+	lost chan []byte // what goes before the queue, the same for all sessions of a client
+
+	writing sync.Mutex // from the look for room in the queue until the packet is there
+	window  [2]byte    // in the newest packet of KCP: how much room it has for data of the client
+	una     [4]byte    // and which data it has
+
+	mu    sync.Mutex
+	held  []heldPacket
+	timer *time.Timer // calls writeHeld at next
+	next  time.Time   // or zero
+
+	ways    map[netip.Prefix]int // the number of each network that queries come from
+	last    netip.Prefix         // nearly always the same one
+	lastWay int
+}
+
+func (l *sessionLine) timeout() time.Duration {
+	return time.Duration(l.conn.GetRTO()) * time.Millisecond
+}
+
+// maxWays is for how many networks we know the time that a packet takes. A large resolver asks from many, which are alike.
+const maxWays = 32
+
+func (l *sessionLine) way(addr net.Addr) int {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	network := networkOf(addr)
+	if network == l.last {
+		return l.lastWay
+	}
+	way, ok := l.ways[network]
+	if !ok && len(l.ways) < maxWays {
+		if l.ways == nil {
+			l.ways = make(map[netip.Prefix]int)
+		}
+		way = len(l.ways)
+		l.ways[network] = way
+	}
+	l.last, l.lastWay = network, way
+	return way
+}
+
+// line returns the sessionLine of an open session, or nil.
+func (t *sessionTable) line(addr sessionAddr) *sessionLine {
+	l, _ := t.lines.Load(addr)
+	line, _ := l.(*sessionLine)
+	return line
+}
+
+// lostOnes returns the queue of the packets for a client that go before others. It is nil if it has no session.
+func (t *sessionTable) lostOnes(clientID turbotunnel.ClientID) chan []byte {
+	l, _ := t.lost.Load(clientID)
+	lost, _ := l.(chan []byte)
+	return lost
+}
+
+// maxAgain is how often leavesAgain counts a response.
+const maxAgain = 3
+
+// leavesAgain is for a response that goes out once more, because its question has come again, perhaps through another resolver.
+// Only the first few times count: whoever sees the question can repeat it, and copies of lost segments would wait as long as that goes on.
+func (t *sessionTable) leavesAgain(rec *record) {
+	if rec.Answer.again++; rec.Answer.again > maxAgain {
+		return
+	}
+	for payload := rec.Answer.payload; len(payload) >= 2; {
+		n := 2 + int(binary.BigEndian.Uint16(payload))
+		t.leaves(payload[2:n], rec.ClientID, rec.Addr)
+		payload = payload[n:]
+	}
+}
+
+// leaves is for a packet that goes out in a response to resolver. It returns the line of its session, or nil.
+func (t *sessionTable) leaves(p []byte, clientID turbotunnel.ClientID, resolver net.Addr) (*sessionLine, sessionAddr) {
+	if !kcpcheck.Valid(p) {
+		return nil, sessionAddr{}
+	}
+	addr := sessionAddr{clientID, binary.LittleEndian.Uint32(p)}
+	l := t.line(addr)
+	if l != nil {
+		l.LeavesBy(p, time.Now(), l.way(resolver))
+	}
+	return l, addr
 }
 
 // isReplaced returns whether a newer session with the same short ClientID has replaced the
@@ -291,6 +546,9 @@ type sessionTable struct {
 	maxStalledSilence time.Duration
 	mu                sync.Mutex
 	open              map[sessionAddr]*kcp.UDPSession // all that have not ended
+	lines             sync.Map                        // a *sessionLine for each sessionAddr of the same ones; every packet needs it, so without mu
+	lost              sync.Map                        // for each ClientID of these, a chan []byte for packets that go before others, see sessionLine
+	numbers           map[turbotunnel.ClientID]int    // how many of these sessions each client has, nearly always one
 	pending           []*kcp.UDPSession               // oldest first
 	accepted          []*kcp.UDPSession               // oldest first
 	established       map[turbotunnel.ClientID]*kcp.UDPSession
@@ -359,6 +617,7 @@ func newSessionTable(idleTimeout time.Duration) *sessionTable {
 		maxSilence:        2 * idleTimeout,
 		maxStalledSilence: max(stalledSilence, 2*idleTimeout),
 		open:              make(map[sessionAddr]*kcp.UDPSession),
+		numbers:           make(map[turbotunnel.ClientID]int),
 		established:       make(map[turbotunnel.ClientID]*kcp.UDPSession),
 		handovers:         make(map[turbotunnel.ClientID]*handover),
 		timers:            make(map[*kcp.UDPSession]*readTimer),
@@ -403,7 +662,12 @@ func withClientID(list []*kcp.UDPSession, clientID turbotunnel.ClientID) (conns 
 func (t *sessionTable) add(conn *kcp.UDPSession) {
 	t.mu.Lock()
 	if addr, ok := conn.RemoteAddr().(sessionAddr); ok {
+		if t.open[addr] == nil {
+			t.numbers[addr.clientID]++
+		}
 		t.open[addr] = conn
+		lost, _ := t.lost.LoadOrStore(addr.clientID, make(chan []byte, maxLostPackets))
+		t.lines.Store(addr, &sessionLine{Line: line.ForServer(), conn: conn, lost: lost.(chan []byte)})
 	}
 	oldest := push(&t.pending, conn, maxPendingSessions)
 	t.forget(oldest)
@@ -547,6 +811,11 @@ func (t *sessionTable) forget(conn *kcp.UDPSession) {
 	// A newer session may have the same address.
 	if addr, ok := conn.RemoteAddr().(sessionAddr); ok && t.open[addr] == conn {
 		delete(t.open, addr)
+		t.lines.Delete(addr)
+		if t.numbers[addr.clientID]--; t.numbers[addr.clientID] <= 0 {
+			delete(t.numbers, addr.clientID)
+			t.lost.Delete(addr.clientID)
+		}
 	}
 }
 
