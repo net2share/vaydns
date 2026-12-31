@@ -1,0 +1,17 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 194" role="img" aria-labelledby="d">
+<title id="d">A program on your computer connects to vaydns-client. The client reaches a public resolver through the restricted network, and the resolver reaches vaydns-server on your server, which connects to a proxy. The tunnel between client and server is encrypted.</title>
+<style>text{font:15px -apple-system,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif;text-anchor:middle;fill:#1F2328}.m{font:15px ui-monospace,SFMono-Regular,'SF Mono',Menlo,Consolas,'Liberation Mono',monospace}.s{font-size:14px;fill:#59636E}rect,path{fill:none;stroke:#1F2328;stroke-width:1.3}.n{stroke:#59636E;stroke-width:1}.h{stroke:#AFB8C1;stroke-width:1.2}.t{stroke:#FF4A1C;stroke-width:3}</style>
+<path class="n" d="M1 44v-8H270v8"/><text class="s" x="135.5" y="25">your computer</text>
+<path class="n" d="M610 44v-8H879v8"/><text class="s" x="744.5" y="25">your server</text>
+<path class="h" d="M323 50L329 44M323 59L338 44M323 68L347 44M323 77L349 51M323 86L349 60M323 95L349 69M323 104L349 78M323 113L349 87M323 122L349 96M323 131L349 105M329 134L349 114M338 134L349 123M347 134L349 132"/>
+<text class="s" x="336" y="25">restricted network</text>
+<path d="M97 91H128M752 91H783"/>
+<rect x="1" y="62" width="96" height="58"/><text x="49" y="96">browser</text>
+<rect x="128" y="62" width="142" height="58"/><text x="199" y="96" class="m">vaydns-client</text>
+<rect x="402" y="62" width="126" height="58"/><text x="465" y="87">DNS resolver</text>
+<rect x="610" y="62" width="142" height="58"/><text x="681" y="96" class="m">vaydns-server</text>
+<rect x="783" y="62" width="96" height="58"/><text x="831" y="96">proxy</text>
+<path class="t" d="M270.7 103H402"/><path class="t" d="M402 103H528" stroke-dasharray="3 5"/><path class="t" d="M528 103H609.3"/>
+<text class="s" x="336" y="154">DoH, DoT, UDP or TCP</text><text class="s" x="569" y="154">DNS</text>
+<path class="t" d="M646 180.5H672"/><text class="s" x="879" y="185" style="text-anchor:end">tunnel, encrypted end to end</text>
+</svg>

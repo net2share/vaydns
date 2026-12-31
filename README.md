@@ -15,17 +15,10 @@ Userspace DNS tunnel with support for DoH, DoT, and plaintext DNS over UDP or TC
 
 ## Architecture
 
-```
-.------.  |            .---------.             .------.
-|tunnel|  |            | public  |             |tunnel|
-|client|<---DoH/DoT--->|recursive|<----DNS---->|server|
-'------'  |c           |resolver |             '------'
-   |      |e           '---------'                |
-.------.  |n                                   .------.
-|local |  |s                                   |remote|
-| app  |  |o                                   | app  |
-'------'  |r                                   '------'
-```
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/architecture-dark.svg">
+  <img src="docs/images/architecture-light.svg" alt="A browser on your computer connects to vaydns-client. The client reaches a DNS resolver through the restricted network, and the resolver reaches vaydns-server on your server, which connects to a proxy. The tunnel between client and server is encrypted end to end.">
+</picture>
 
 VayDNS is an application-layer tunnel that runs in userspace. It connects a local TCP port to a remote TCP port or Unix socket by way of a DNS resolver. It does not provide a TUN/TAP interface or a built-in proxy — pair it with a SOCKS or HTTP proxy on the server side.
 
