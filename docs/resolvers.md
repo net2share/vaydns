@@ -1,0 +1,61 @@
+# Resolvers
+
+The client reaches the server through a DNS resolver. Resolvers differ in what they let through, and some networks filter as well. This page says what is known about them, and which settings help.
+
+## Limits of public resolvers
+
+A public resolver may stop answering when it gets too many queries. In our tests over UDP, Google (`8.8.8.8`) then gave no answers for a domain for about 15 minutes. That happened several times, after about a minute with around 1,000 queries per second; another time, the same rate went well for 2.5 minutes. All users of the domain count together, but other domains on the same server go on. One busy client on a fast line can be enough.
+
+If this happens, use another resolver for that time. To avoid it, try `-rps 700`: with one client, Google kept answering for the 4 minutes of our test. Uploads took twice as long, and downloads were as fast as before. `-rps` counts for each client, so with several busy users, choose a smaller number or use several resolvers. Quad9 also stopped answering for a while. More `-udp-workers` can make a tunnel faster when the resolver is far away, but it also reaches such a limit sooner.
+
+## Resolvers that take only short names
+
+Many resolvers drop queries with names of more than 101 characters, and answer with an error or not at all. With the default of [`-max-qname-len`](client-flags.md#length-of-the-names), `101`, no name is longer. Some need even shorter names: they take at most 60 characters and 5 labels, and drop all others without an answer. If the client does not connect through a resolver that otherwise works, try `-max-qname-len 80`, and then `61`. With 61:
+
+- Names have at most 60 characters. The tunnel domain can have up to 14 characters, or 11 if the server accepts only client IDs of 4 bytes, and up to 4 labels for the resolvers above.
+- Downloads work, but a query has room for only 1 to 6 bytes of data. An upload of 20 kB takes thousands of queries, and larger ones may never finish. Use a tunnel domain that is as short as possible, and `-clientid-size 2`, unless the server accepts only 4.
+
+The client logs how much fits into a query as `effective MTU`. It must be at least 25 bytes, otherwise the client exits with an error that says what helps. Below 48, a query has room for only one acknowledgement, which makes downloads slower. With the default, a tunnel domain of up to 13 characters leaves room for 48.
+
+> **How to calculate it:** (`-max-qname-len` - domain) * 63/64 * 5/8 - 5, rounded down after each step. The domain counts with its length and 1 more, so 14 for `t.example.com`: 87, 85, 53, 48. In the place of the 5 at the end, it is 3 with client IDs of 2 bytes, and 13 with `-dnstt-compat`. With `-max-num-labels`, the result of the second step is at most 63 for each label.
+
+## Record types
+
+The server can put its data into different DNS records. The client chooses the type with `-record-type`, by default `txt`. The server answers all types at the same time, each client with its own. So if a network blocks one type, only the client needs another setting.
+
+If TXT records do not get through, try `https` first, because browsers ask for it too, then `null` or `private`. Take `ptr` or `cname` only if these fail: they carry much less data.
+
+| Type | How the data is stored | Bytes in a packet | Smallest `-mtu` |
+| ---- | ---------------------- | ----------------- | --------------- |
+| `txt` | in one TXT record | 929 | 377 |
+| `null` | in one NULL record, without any encoding. Some resolvers do not pass on NULL records. | 929 | 377 |
+| `caa` | in the value of one CAA record with the property `issue` | 929 | 383 |
+| `private` | in one record of the type 65399, one of those for private use, without any encoding. Some resolvers may not pass it on. | 929 | 377 |
+| a number from `65280` to `65534` | as with `private`, in a record of the type with this number. If a network blocks 65399, another number may work. | 929 | 377 |
+| `https` | in a parameter for private use (`key65280`) of one HTTPS record, the type that browsers ask for before they open a website | 929 | 383 |
+| `aaaa` | in up to 100 numbered AAAA records with 15 bytes each | 491, up to 1496 with a larger `-mtu` | 450 |
+| `a` | in up to 100 numbered A records with 3 bytes each | 173, up to 296 with a larger `-mtu` | 730 |
+| `cname`, `ns`, `mx`, `srv`, `ptr` | in a name below the tunnel domain | 145 with `t.example.com`, less with longer domains | about 400, or 554 if clients set a larger `-max-qname-len` |
+
+The bytes in a packet are those with the default `-mtu`; the server logs them as `effective MTU`. With the types that have the data in a name, 2 of these bytes stay free for [repeated data](protocol.md#repeated-data). Some of the types with 929 have room for up to 7 bytes more. They have the same size so that later clients can use several of them in one session. With `cname`, `ns`, `mx`, `srv` and `ptr`, a larger `-mtu` makes no difference, and the tunnel domain can have up to 118 characters. If the server has several domains, the longest one counts for all.
+
+If `-mtu` is too small or the domain too long for a type, the server answers only the others, and logs which ones clients cannot use. Below 377, it does not start.
+
+Connecting with `a` or `ns` takes one to two seconds, and longer when queries get lost. Some resolvers ask for these types by themselves, so the server waits for a few queries until it is sure that they are from a client.
+
+> **Compatibility:** The types `a` and `aaaa` need v0.3.0 or later on both sides, because resolvers change the order of the records and older versions could not restore it. The types `null` and `caa` need v0.2.8 or later on both sides. The types `private`, `https` and `ptr`, and the numbers, need v0.4.0 or later on both sides. Servers before v0.4.0 answer only one type, that of their own `-record-type`, by default `txt`. dnstt and VayDNS before v0.2.4 know only `txt`.
+
+> **Deprecated:** `-record-type` on the server still limits it to one type. Leave it out: clients with that type go on working, and others can use another one. Set it only if a type does not work without it. With `a`, `aaaa` and `ns`, that can happen when many queries with other types arrive for the names of a client, for example because its resolver sends them by itself. With `cname`, `mx`, `srv` and `ptr`, it takes many more such queries. We know of no resolver that sends so many. All other types always keep working. If all your clients use the same record type, you can keep this setting until v0.5.
+
+## Notes on resolver software
+
+- With `-dot` and `-tcp`, use a resolver that can answer queries out of order ([RFC 7766, section 7](https://www.rfc-editor.org/rfc/rfc7766#section-7)). CoreDNS, dnsmasq (in many home routers), and dnsdist without `maxInFlight` answer the queries of a connection one after another. With `-tcp`, the client then uses more connections, which can be enough if such a resolver is very close to the tunnel server. Otherwise, and with `-dot`, most transfers time out.
+- With `-dot` and `-tcp`, BIND works on at most 23 queries of a connection at the same time, and PowerDNS Recursor by default on 10. When the tunnel server is far away from such a resolver, uploads are much slower than with `-udp`, although the client uses more connections for longer ones.
+- BIND 9.11 mixes up the queries of a connection when it gets more than 23 at a time. With `-tcp`, this disturbs a transfer for some seconds, until the client sends fewer.
+- With `-tcp`, Unbound (1.26) holds back an answer until the one before has arrived, so small requests take one more round trip to the resolver.
+- BIND 9.11 accepts only 512 bytes over UDP at first and after lost packets. Open TCP port 53 of the server for it: without TCP, small requests can then take more than a second.
+- `-record-type ns` behind BIND 9.18 or 9.20 needs `-max-num-labels 1` on the client if the server is older than v0.4.0 or has a `-record-type` itself. This more than halves the upload speed.
+- `-record-type caa` does not work through CoreDNS and AdGuard dnsproxy, because they remove backslashes from the data. Use `https`, `null` or `private` there.
+- OpenDNS answers about half of the queries for `null` and `private` without data. The client asks again, so these types work there, but slowly. `txt`, `https` and `cname` have no such problem.
+- Unbound with `qname-minimisation-strict: yes`, which is not its default, needs v0.4.0 on the server and `-max-num-labels 1` on the client. Otherwise, the client cannot connect, or uploads fail. Who already uses `-record-type a` on both sides there can also keep it like that.
+- After the server was down for some minutes, Unbound can take another ten minutes until it asks the server again. BIND does so within seconds, and Knot Resolver too if TCP port 53 of the server is open.

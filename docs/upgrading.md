@@ -1,0 +1,129 @@
+# Upgrading and compatibility
+
+## Updating to v0.4.0
+
+Replace the program files and start them again. No setting has to change, and v0.4.0 works with v0.3.0 and older versions in both directions. If you come from a version before v0.3.0, read [the next section](#updating-to-v030) as well.
+
+- **Update the servers first.** The new clients download faster, and with an old server, a long download can then stand still on some networks until the client connects again. The new record types `private`, `https`, `ptr` and the numbers for private use also need v0.4.0 on both sides.
+- **`-record-type` on the server** is not needed any more: the server answers each client with the type that it uses, see [Record types](resolvers.md#record-types).
+- With the types `a` and `ns`, connecting takes one to two seconds, longer than before.
+- A session can have at most 2048 connections at a time. The log says so if somebody reaches that.
+- **A program with the client library** needs no change. Two defaults are new: `OpenStreamTimeout` is 30 instead of 10 seconds, and a UDP worker sends 5 queries from each socket instead of 1 (`UDPQueriesPerSocket`), so `DialerControl` and `DialContext` are called less often.
+- **Google (`8.8.8.8`) and a high `-udp-workers`:** take it out again, see [Limits of public resolvers](resolvers.md#limits-of-public-resolvers).
+
+## Updating to v0.3.0
+
+Replace the program files and start them again. Your keys, your domain and your flags stay as they are.
+
+Update servers first, then clients. Old and new versions work together, except with `-record-type a` and `aaaa`. A new client with an old server connects [a little later](#client-ids), and misses a part of [what it does by itself](client-flags.md#what-the-client-does-by-itself).
+
+| You have | Do this |
+| --- | --- |
+| `-record-type a` or `aaaa` | Update both sides at the same time. If you have set `-mtu` on the server, it must be at least 730 for `a`, and 450 for `aaaa`. |
+| a server with many users | Set `-clientid-size 4` on the server once most clients are updated. Older clients cannot connect any more then, see [Client IDs](#client-ids). |
+| a firewall or a redirect for port 53 | Let TCP through as well, see [Port 53](dns-setup.md#port-53). |
+| scripts that replace keys with `-gen-key` | Add `-force`. |
+| the Docker image | It does not run as root any more, see [Docker](docker.md#upgrading-from-an-image-before-v030). |
+| a program with the client library | See [what has changed](client-library.md#from-the-old-functions-to-the-new-ones). |
+
+## Moving to v0.5
+
+v0.5 will have one new message format instead of two old ones, ours and that of dnstt. With only one, we can make it harder to filter. The new format does not work with older clients or servers. So update both sides at the same time, or run two servers for a while:
+
+1. Start a server with v0.5 on another machine, with a [domain of its own](dns-setup.md#dns-zone). It can use the same key file, so the public key stays the same.
+2. Give your users the new client and the new domain.
+3. Stop the old server when its log has shown no new `session … ready` line for a week or so. Clients that stay connected do not write one.
+
+One machine is enough if it has a second IP address. Let the new server listen on `-udp :5301`, and send it the queries for that address, here `203.0.113.3`:
+
+```sh
+for proto in udp tcp; do
+  sudo iptables -I INPUT -p $proto --dport 5301 -j ACCEPT
+  sudo iptables -t nat -I PREROUTING -d 203.0.113.3 -i eth0 -p $proto --dport 53 -j REDIRECT --to-ports 5301
+done
+```
+
+Add these rules after those for the old server, because they have to stand above them. They are for IPv4 only, so leave out the AAAA record of the new domain.
+
+These still work, but are deprecated and go away in v0.5:
+
+| What | Instead |
+| --- | --- |
+| `-dnstt-compat` | If both sides are VayDNS, leave it out on both sides at the same time. With `-max-qname-len 253` on the client, queries stay as large as before. For dnstt clients, use the original `dnstt-server`, with the same key file. For a dnstt server, use the original `dnstt-client`. |
+| `-clientid-size` | In v0.4, it works as before, so keep it where you [need it](#client-ids). v0.5 works without it, and ignores the flag. |
+| `-record-type` on the server | Leave it out, each client then uses the type that works for it. On the client, the flag stays. |
+| old functions of the client library | [New ones](client-library.md#from-the-old-functions-to-the-new-ones) |
+
+If your program speaks our message format itself: the description of the new one, with examples in bytes, comes with or before v0.5.
+
+## Client IDs
+
+> **Deprecated:** `-clientid-size` works as before in v0.4. v0.5 works without it, see [Moving to v0.5](#moving-to-v05).
+
+Each client draws a random ClientID when it connects. It has 4 bytes since v0.3.0 and had 2 before. Normally, there is nothing to set: servers accept both sizes, and clients find out which one the server uses.
+
+| Client | Server | Do they work together? |
+| ------ | ------ | ---------------------- |
+| any version | v0.3.0 or later | yes |
+| v0.3.0 or later | before v0.3.0 | yes, but connecting takes a little longer |
+| before v0.3.0 | v0.3.0 or later with `-clientid-size 4` | only if the client sets `-clientid-size 4` too, which it can since v0.1.2. Before v0.2.4, a domain of more than 10 characters also needs a larger `-max-qname-len`, such as `105` for `t.example.com`. |
+
+### Servers with many users
+
+Set `-clientid-size 4` on the server once most clients are updated. Clients before v0.3.0 can then no longer connect, unless they set `-clientid-size 4` too.
+
+With 2 bytes, two clients can get the same ID. Then the newer one works, and the older one loses its connections and has to reconnect (servers before v0.2.9 mix up the two). Clients with 4 bytes are not affected by those with 2. This is how likely it is at any moment that at least two clients share an ID:
+
+| Clients at the same time | 2 bytes | 4 bytes |
+| ------------------------ | ------- | ------- |
+| 36 | 1% | almost never |
+| 100 | 7% | almost never |
+| 1000 | almost always | 0.01% |
+
+Clients draw a new ID each time they connect, so over time it happens more often: with 36 clients that connect 10 times a day each, about once in five days, and with 100 clients more than once a day.
+
+The log of the server gives the same advice when it notices that two clients have the same ID. It does not notice all of them. A single message is no reason to follow it: everybody who can use the server can also cause one on purpose.
+
+### New clients with an old server
+
+The client begins with 4 bytes. A server that uses 2 answers without data, and then the client also tries 2 bytes. So the first two connections take about two round trips and 0.1 seconds longer. After these, the client begins with 2 bytes. With a low `-rps`, it takes much longer until the first answer, for example 6 seconds instead of 3 with `-rps 5`. With `-rps 2`, the first requests can fail. To avoid that, set `-clientid-size 2` on the client.
+
+When the server is updated, clients that are already running can keep 2 bytes until they are restarted, or until the server is set to 4.
+
+### Long domains and other sizes
+
+With the default `-max-qname-len`, a tunnel domain of 52 to 54 characters has no room for 4 bytes. The client then uses 2 from the start, and cannot connect to a server with `-clientid-size 4`.
+
+If the server uses another size than 4 and 2, set the same on the client. When the sizes do not fit, the logs of both sides say so.
+
+## dnstt compatibility
+
+> **Deprecated:** `-dnstt-compat` goes away in v0.5, see [Moving to v0.5](#moving-to-v05).
+
+By default, VayDNS uses a leaner wire protocol than dnstt (4-byte ClientID, no padding). The `-dnstt-compat` flag restores the original dnstt format on both client and server, enabling interoperability with upstream dnstt binaries.
+
+```sh
+# VayDNS server accepting connections from original dnstt clients
+./vaydns-server -udp :5300 -dnstt-compat -privkey-file server.key \
+  -domain t.example.com -upstream 127.0.0.1:8000
+
+# VayDNS client connecting to an original dnstt server
+./vaydns-client -doh https://doh.example/dns-query -dnstt-compat \
+  -pubkey-file server.pub -domain t.example.com -listen 127.0.0.1:7000
+```
+
+Both sides must use the same mode, otherwise the client never connects; its log then says which settings to check.
+
+### What `-dnstt-compat` changes
+
+On both client and server, `-dnstt-compat` uses the original dnstt wire format (8-byte ClientID, padding prefixes) and these defaults of dnstt:
+
+| Setting | VayDNS default | With `-dnstt-compat` | Applies to |
+| ------- | -------------- | -------------------- | ---------- |
+| `-max-qname-len` | `101` | `253` | client |
+| `-idle-timeout` | `10s` | `2m` | client and server |
+| `-keepalive` | `2s` | `10s` | client and server |
+
+You can still set all three yourself. For example, `-dnstt-compat -idle-timeout 30s` uses the dnstt wire format with a 30-second idle timeout. But keep these defaults when the other side is dnstt: it sends a keepalive only every 10 seconds, so with a much shorter idle timeout, the client ends sessions that work.
+
+The record type is always `txt`, because dnstt knows no other. `-clientid-size` has no effect.

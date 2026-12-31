@@ -1,0 +1,83 @@
+# Troubleshooting
+
+## First checks
+
+- When the client has reached the server, both logs say `session … ready`. If not, the log of the client says after about 15 seconds what to check.
+- Try the address of the server instead of a resolver, as in [step 3](getting-started.md#3-run-the-server) of Getting started. If that works, the fault is in the [DNS zone](dns-setup.md#dns-zone), [port 53](dns-setup.md#port-53) or the resolver.
+- Try another resolver. Some take only [short names](resolvers.md#resolvers-that-take-only-short-names).
+- Try another [record type](resolvers.md#record-types) on the client, for example `-record-type https`, in case the network filters TXT records.
+
+## The client does not connect
+
+The log of the client says why, as far as it can know:
+
+| In the log | What to do |
+| --- | --- |
+| `no answer from the resolver` | If the client asks your server directly: is it running, and is its UDP port open in the firewall? Otherwise, try another resolver or another [transport](client-flags.md#transport). If the resolver works otherwise, try `-max-qname-len 80`, and then `61`, see [Resolvers that take only short names](resolvers.md#resolvers-that-take-only-short-names). |
+| `no connection to the resolver: …`, or `the connection to the resolver does not work: …` | The address is wrong, or the network blocks this resolver or this [transport](client-flags.md#transport). Try another one. |
+| `the resolver gets no answer from the tunnel server`, or `the DoH resolver gets no answer …` | Check that the server is running, and look at the [DNS zone](dns-setup.md#dns-zone) and at [port 53](dns-setup.md#port-53). |
+| `the domain or the record type is wrong, or the answers are forged` | Check `-domain` on both sides, and `-record-type`: a server that has this flag, or is older than v0.4.0, answers only one type. If both are right, try another resolver, or `-doh` or `-dot`. |
+| `the server does not answer the record type …` | Leave `-record-type` out on the server, or update it to v0.4.0 or later, see [Record types](resolvers.md#record-types). |
+| `the resolver refuses to work for this client or for this domain`, or `the DoH resolver refuses this client, or so many requests` | Use another resolver. |
+| `the answers do not come from the tunnel server …` | They may be forged, or the resolver does not support the record type. Try `-doh` or `-dot`, another [record type](resolvers.md#record-types), or another resolver. With `a` or `aaaa`, update a server older than v0.3.0. |
+| `the server has received the handshake, but its answer has not arrived` | Check the public key of the client. If it is right, the resolver may lose too many packets or drop long names: try another one, or a smaller `-max-qname-len`. |
+| `the server answers (… times), but not to the handshake` | The resolver may take only short names: try `-max-qname-len 80`, and then `61`, see [Resolvers that take only short names](resolvers.md#resolvers-that-take-only-short-names). Or it loses too many packets: try another one. Or the two sides do not fit together: look at `-dnstt-compat` and `-clientid-size` on both, see [dnstt compatibility](upgrading.md#dnstt-compatibility) and [Client IDs](upgrading.md#client-ids). A server from v0.5 on needs a newer client. |
+| `there is no DoH resolver at this address, or the network wants a login first` | Check the URL after `-doh`, or log in to the network. |
+
+Other reasons:
+
+- **Queries arrive at the server, but no client connects:** the server may answer from another of its addresses, see [A server with several IP addresses](dns-setup.md#a-server-with-several-ip-addresses).
+- **It worked before the server was down for some minutes:** some resolvers take up to ten minutes until they ask the server again, see [Notes on resolver software](resolvers.md#notes-on-resolver-software). If TCP port 53 of the server is closed, it can be an hour or more, see [Port 53](dns-setup.md#port-53).
+- **It takes 10 seconds or more to connect with `-doh` or `-dot`:** try `-utls Firefox`, see [TLS fingerprinting](client-flags.md#tls-fingerprinting).
+
+## It works in one network, but not in another
+
+The network may block the resolver, or filter or change DNS messages. Try these one after another:
+
+1. Another resolver, for example the one of that network, also with a smaller [`-max-qname-len`](resolvers.md#resolvers-that-take-only-short-names).
+2. Another [transport](client-flags.md#transport): `-doh` or `-dot` if they can be reached, or `-tcp` if only UDP is affected.
+3. Another [record type](resolvers.md#record-types), for example `-record-type https`.
+4. Another domain. Some networks silently drop DNS messages with certain words, so choose a neutral [domain](dns-setup.md#dns-zone). A server can have [several](dns-setup.md#several-domains).
+
+## It connects, but no website opens
+
+- **`connect upstream: …` in the log of the server:** the server cannot reach the program at `-upstream`. Check that the program is running and that the address is right.
+- **No such line:** the program at `-upstream` must be a proxy for browsing, and the browser must use the address after `-listen` as a proxy of the same type, see [Proxies](proxies.md). If the proxy is right, large answers may not get through: see the next section.
+
+## It connects, but downloads stop
+
+- Use a smaller [`-mtu`](tuning.md#payload-sizes) on the server, for example `512`.
+- Open port 53 of the server for TCP as well: a resolver that accepts only small answers over UDP gets the larger ones over TCP.
+- Update the server if it is older than the client: with a server before v0.4.0, a long download of a new client can stand still, see [Updating to v0.4.0](upgrading.md#updating-to-v040).
+
+## It works for a while, and then nothing gets through
+
+- **The resolver has a limit.** A public resolver may stop answering for a domain when it gets too many queries, Google for example for about 15 minutes. Use another resolver for that time. To avoid it, try `-rps 700` on the client, see [Limits of public resolvers](resolvers.md#limits-of-public-resolvers).
+- **The machine of the server was restarted.** The rules that send port 53 to the server are gone then, unless you have saved them, see [Port 53](dns-setup.md#port-53).
+- **The server was restarted and has no key file.** It makes a new key at each start, and the clients have the old one. Use `-privkey-file`, see [Key management](security.md#key-management).
+- **The table of connections is full,** on this computer or in the router, see [When the table of connections is full](tuning.md#when-the-table-of-connections-is-full).
+
+## It is slow
+
+- **Everything:** try another resolver. If it is far away, more `-udp-workers` can help, but then the client also reaches the [limit of a resolver](resolvers.md#limits-of-public-resolvers) sooner.
+- **Now slow, now fast, or some connections fail:** if the name of your server (`tns`) has an AAAA record, remove it, see [IPv6](dns-setup.md#ipv6).
+- **Websites, while a download is running:** try `-kcp-window-size 64` on the server, see [Websites load slowly beside a download](tuning.md#websites-load-slowly-beside-a-download).
+- **Uploads:** a query has little room for data, and a long tunnel domain leaves even less. Use a short domain, and do not set a lower `-max-qname-len` than the resolver needs, see [Resolvers that take only short names](resolvers.md#resolvers-that-take-only-short-names).
+- **Downloads:** with `a`, `cname`, `ns`, `mx`, `srv` and `ptr`, an answer carries much less data than with `txt`, see [Record types](resolvers.md#record-types).
+- **With `-dot` or `-tcp`:** some resolvers answer the queries of a connection one after another, see [Notes on resolver software](resolvers.md#notes-on-resolver-software).
+
+## Messages in the log
+
+| In the log | Meaning |
+| --- | --- |
+| `using up to 4 connections to the resolver …` (client) | This is no error, see [Transport](client-flags.md#transport). |
+| `operation not permitted` (client) | A firewall rule, or the table of connections of this computer is full, see [When the table of connections is full](tuning.md#when-the-table-of-connections-is-full). |
+| `resolvers need DNS over TCP for large responses, but no query has arrived over TCP` (server) | Open port 53 for TCP as well, see [Port 53](dns-setup.md#port-53). |
+| `no DNS over TCP, which some resolvers need` (server) | The server cannot use its TCP port, for example because another program has it. Free the port, or set `-tcp none`. |
+| `generating a temporary one-time keypair` (server) | The server has no key file, so clients cannot connect any more after its next start. Use `-privkey-file`. |
+| `permission denied` for the key file (server in a container) | See [Key files in a container](docker.md#key-files-in-a-container). |
+
+## Programs behind the tunnel
+
+- **`nc -N` and similar programs get no answer:** a connection through the tunnel can only be closed as a whole, see [Architecture](../README.md#architecture).
+- **SSH refuses all users of the tunnel for a while:** sshd sees them as one address, see [SOCKS5 proxy (SSH)](proxies.md#socks5-proxy-ssh).
