@@ -1,5 +1,7 @@
 # DNS setup
 
+**With [DNSTM](run-a-server.md), you need only the DNS zone.** It opens port 53 itself. Do not use the rules under [Port 53](#port-53) there: they would take the queries away from it.
+
 To work with public resolvers, the server needs a domain and port 53. After that, start the client with a resolver, see [step 4](getting-started.md#4-run-the-client) of Getting started.
 
 ## DNS zone
@@ -32,9 +34,11 @@ for proto in udp tcp; do
 done
 ```
 
-Replace `eth0` with your network interface. The rules are gone after a restart of the machine, unless you save them.
+Replace `eth0` with your network interface. If your hosting provider has a firewall of its own, open port 53 there for UDP and TCP. The rules are gone after a restart of the machine, unless you save them.
 
 Most queries come over UDP. Resolvers use TCP for responses that are too large for them over UDP, and some also after timeouts. If TCP does not work then, a resolver such as Knot Resolver may not use the server again for an hour or more.
+
+The server can also listen on port 53 itself, with `-udp :53`. If systemd-resolved runs on the machine, that fails with `address already in use`. Then name the address of the server, such as `-udp 203.0.113.2:53`.
 
 If another program on the machine uses TCP port 53, add `-tcp none`, and leave `tcp` out of the rules above. Otherwise, the rules send its queries to the tunnel server. If the tunnel server listens on port 53 itself, it depends on the order of the start which of the two gets the port.
 
@@ -55,6 +59,8 @@ If you want an AAAA record, all of this must be right:
 - The server answers from the address in the record. With `-udp :53` and several IPv6 addresses, it can answer from another one, and resolvers ignore that. The rules above avoid this.
 
 ## Several domains
+
+With DNSTM, add one tunnel for each domain, and run them together with `sudo dnstm router mode multi`. Each makes a key of its own, unless you give it one, see [Move a server to DNSTM](run-a-server.md#move-a-server-to-dnstm). The rest of this section is for a server set up by hand.
 
 One server can have several domains, for example because some networks block one of them. The key is the same for all, and each client uses one of them. Give each domain an NS record; all of them can point to the same `tns`. For domains below the same name, such as `a.t.example.com` and `b.t.example.com`, the one of `t` is enough. Then use `-domain` several times, or a file:
 

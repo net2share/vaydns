@@ -1,5 +1,7 @@
 # Troubleshooting
 
+If DNSTM runs your server, `sudo dnstm tunnel logs -t TAG` shows the log of the server, and [Change settings with DNSTM](run-a-server.md#change-settings-with-dnstm) says how to change its flags.
+
 ## First checks
 
 - When the client has reached the server, both logs say `session … ready`. If not, the log of the client says after about 15 seconds what to check.
@@ -42,7 +44,7 @@ The network may block the resolver, or filter or change DNS messages. Try these 
 ## It connects, but no website opens
 
 - **`connect upstream: …` in the log of the server:** the server cannot reach the program at `-upstream`. Check that the program is running and that the address is right.
-- **No such line:** the program at `-upstream` must be a proxy for browsing, and the browser must use the address after `-listen` as a proxy of the same type, see [Proxies](proxies.md). If the proxy is right, large answers may not get through: see the next section.
+- **No such line:** the program at `-upstream` must be a proxy for browsing, and the browser must use the address after `-listen` as a proxy of the same type, see [Proxies](proxies.md). If the proxy has a login, as the one of DNSTM, `curl` works but browsers do not, see [Browsing](run-a-server.md#browsing). If the proxy is right, large answers may not get through: see the next section.
 
 ## It connects, but downloads stop
 

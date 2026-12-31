@@ -21,6 +21,8 @@ docker run -d --restart unless-stopped --network host -v vaydns-keys:/keys ghcr.
 
 Docker's own networks let every user listen on port 53. Elsewhere, such as with `--network host` or in Podman's networks, the programs use the capability `NET_BIND_SERVICE`. So with `--cap-drop ALL`, add `--cap-add NET_BIND_SERVICE` there. `--security-opt no-new-privileges` can turn the capability off: it does in rootless Podman, and in Docker (tried with 29.10) when `--init` or a shell starts the program, though not when the program is the command of the container. Then listen on a port above 1023, such as 5300, and publish it as 53, or with `--network host`, redirect port 53 to it. Rootless Podman cannot listen on port 53 of the host unless the host allows it.
 
+If systemd-resolved runs on the host, `-udp :53` with `--network host` fails with `address already in use`. Then name the address of the host, such as `-udp 203.0.113.2:53`.
+
 ## Key files in a container
 
 The user in the container has to be able to read the key files. For a directory of the host: in rootful Docker, either give them to that user (`sudo chown 65532 server.key`), or run the container as their owner with `--user "$(id -u):$(id -g)"`. Neither is right for rootless Podman, where the numbers in the container are others: use `--userns keep-id --user "$(id -u):$(id -g)"` there. The working directory of the container is not writable for the user, so give `-gen-key` a path below `/keys` or another mounted directory.

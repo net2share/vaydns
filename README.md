@@ -60,16 +60,16 @@ This is the shortest way to a working tunnel. The client asks the server directl
 
 If it does not work, see [Troubleshooting](docs/troubleshooting.md).
 
-For real use, the queries go through a public resolver. That needs a domain and port 53, see [DNS setup](docs/dns-setup.md). [Getting started](docs/getting-started.md) explains each step, and has the files for routers and the other ways to a resolver.
+For real use, the queries go through a public resolver. That needs a domain and port 53. [DNSTM](docs/run-a-server.md) sets up such a server with a few commands. By hand, see [DNS setup](docs/dns-setup.md). [Getting started](docs/getting-started.md) explains each step, and has the files for routers and the other ways to a resolver.
 
 ## Documentation
 
 | Page | What is in it |
 | --- | --- |
-| [Getting started](docs/getting-started.md) | Download, keys, server, client and a first test |
+| [Run a server](docs/run-a-server.md) | The easy way with DNSTM, for a server that runs all the time |
+| [Getting started](docs/getting-started.md) | Set up both sides by hand: download, keys, server, client and a first test |
 | [DNS setup](docs/dns-setup.md) | The DNS zone, several domains, port 53 |
 | [Docker](docs/docker.md) | The container image |
-| [systemd](docs/service.md) | A unit for the server, and the exit codes of both programs |
 | [Proxies](docs/proxies.md) | HTTP, SOCKS, SSH and Tor behind the tunnel, and Unix sockets |
 | [Server flags](docs/server-flags.md), [client flags](docs/client-flags.md) | All settings, and what the client does by itself |
 | [Resolvers](docs/resolvers.md) | Limits of public resolvers, short names, record types |
