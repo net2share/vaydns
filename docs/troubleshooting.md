@@ -55,6 +55,7 @@ The network may block the resolver, or filter or change DNS messages. Try these 
 ## It works for a while, and then nothing gets through
 
 - **The resolver has a limit.** A public resolver may stop answering for a domain when it gets too many queries, Google for example for about 15 minutes. Use another resolver for that time. To avoid it, try `-rps 700` on the client, see [Limits of public resolvers](resolvers.md#limits-of-public-resolvers).
+- **You use several resolvers, and one has stopped.** The others may accept only small answers. Update the server to v0.4.1 or later, and open its TCP port 53. If the port cannot be opened, use `-mtu 512` on the server, see [Several resolvers](resolvers.md#several-resolvers).
 - **The machine of the server was restarted.** The rules that send port 53 to the server are gone then, unless you have saved them, see [Port 53](dns-setup.md#port-53).
 - **The server was restarted and has no key file.** It makes a new key at each start, and the clients have the old one. Use `-privkey-file`, see [Key management](security.md#key-management).
 - **The table of connections is full,** on this computer or in the router, see [When the table of connections is full](tuning.md#when-the-table-of-connections-is-full).
