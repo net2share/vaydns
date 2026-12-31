@@ -62,7 +62,7 @@ There is nothing to set for this. The times are those with the default `-idle-ti
 | The outage is longer | It tries again until it has a new session. Open connections end with an error, so a program does not take a part of a file for all of it. |
 | The server was started again | It connects again after 3 to 5 seconds. Open connections end. |
 | A connection to the resolver is dead, hangs while it is opened, or allows only a few queries | It opens another one, or [uses several](#transport). |
-| Something on the way drops certain messages, for example because of a word in them | It sends the data again in [another form](protocol.md#repeated-data), and so does the server. If one packet still never gets through, it begins a new session after 10 to 25 seconds, or later on a slow path. Open connections end then. |
+| Something on the way drops certain messages, for example because of a word in them | It sends the data again in [another form](protocol.md#repeated-data), and so does the server. If one packet still never gets through, it begins a new session after 10 to 25 seconds, or later on a path that is slow or loses a lot. Open connections end then. |
 | A TLS handshake fails | It tries [another fingerprint](#tls-fingerprinting). |
 | The server uses client IDs of 2 bytes, as before v0.3.0 | It uses them too, see [Client IDs](upgrading.md#client-ids). |
 
