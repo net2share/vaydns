@@ -26,6 +26,18 @@ const (
 	minSmall        = 0.25
 	recentQuestions = 32
 
+	// While TCP does not work for a resolver that needs it for large data, the data can wait for another one of the client, but not
+	// if that has failed: then the session would end. It has probably failed if its last fewFullSize questions are more than
+	// fullSizeGone old and the client has asked manySmall others since then. An idle client asks both of them rarely, and after an
+	// outage, both begin again. One that has failed can still get a question now and then.
+	fewFullSize  = 4
+	fullSizeGone = 2 * time.Second
+	manySmall    = 16
+
+	// How often to try TCP again then, for all networks of the client together, because a try can get lost. The first try of each
+	// network does not wait for that.
+	lastWayTryTime = 2 * time.Second
+
 	// Clients up to v0.2.9 wait 500 ms for the answer to a query over UDP. When a
 	// resolver has to ask again over TCP, that takes two more round trips. This is
 	// how long they may take. The rest is for the way between the client and the
@@ -72,12 +84,14 @@ const (
 // clientPath is what we know about the way from a client to us. A resolver such as
 // BIND 9.16 usually accepts full-size responses, but only small ones after a loss.
 type clientPath struct {
-	networks []clientNetwork // the oldest one first
-	small    float64         // about the part of the questions that were new and for smaller ones, see small
-	overTCP  time.Time       // the last query over TCP that came in time; zero if TCP does not work
-	tried    time.Time       // when we last tried whether it works
-	trying   bool            // whether no query has come over TCP since then
-	triedNew time.Time       // when we last tried it for a network that had not used it, or zero if a query came
+	networks []clientNetwork            // the oldest one first
+	small    float64                    // about the part of the questions that were new and for smaller ones, see small
+	asked    uint32                     // how many new questions for smaller responses there were
+	fullSize [fewFullSize]fullSizeQuery // the last ones for full-size ones, the oldest first
+	overTCP  time.Time                  // the last query over TCP that came in time; zero if TCP does not work
+	tried    time.Time                  // when we last tried whether it works
+	trying   bool                       // whether no query has come over TCP since then
+	triedNew time.Time                  // when we last tried it for a network that had not used it, or zero if a query came
 
 	// The truncated responses since the last query over TCP, and the first of them.
 	truncated      int
@@ -105,6 +119,12 @@ type clientPath struct {
 	una    uint32                  // the first segment that the client has not confirmed
 	lost   []lostSegment           // those from una on that were sent again, in order
 	latest [kcp.IKCP_OVERHEAD]byte // the header of the last segment that was sent
+}
+
+// fullSizeQuery is a query of a client for a full-size response.
+type fullSizeQuery struct {
+	time  time.Time
+	asked uint32 // clientPath.asked at that time
 }
 
 // lostSegment is a KCP segment that was sent more than once, because it seems to be lost.
@@ -152,9 +172,15 @@ func (path *clientPath) refresh(addr net.Addr) *clientNetwork {
 	return &path.networks[len(path.networks)-1]
 }
 
-// hasFullSize returns whether any network of the client has asked for full-size responses.
-func (path *clientPath) hasFullSize(now time.Time) bool {
-	return slices.ContainsFunc(path.networks, func(n clientNetwork) bool { return now.Sub(n.fullSize) < tcpWorksTime })
+// hasFullSize returns whether any network of the client asks for full-size responses, so that large data can go through it, and
+// hasFailed whether there was one that has probably failed.
+func (path *clientPath) hasFullSize(now time.Time) (has, hasFailed bool) {
+	if !slices.ContainsFunc(path.networks, func(n clientNetwork) bool { return now.Sub(n.fullSize) < tcpWorksTime }) {
+		return false, false
+	}
+	last := path.fullSize[0]
+	hasFailed = now.Sub(last.time) > fullSizeGone && path.asked-last.asked >= manySmall
+	return !hasFailed, hasFailed
 }
 
 type clientPaths struct {
@@ -217,6 +243,8 @@ func (p *clientPaths) full(id turbotunnel.ClientID, addr net.Addr, now time.Time
 	p.get(id, func(path *clientPath) {
 		path.refresh(addr).fullSize = now
 		path.small -= path.small / recentQuestions
+		copy(path.fullSize[:], path.fullSize[1:])
+		path.fullSize[fewFullSize-1] = fullSizeQuery{now, path.asked}
 	})
 }
 
@@ -235,9 +263,12 @@ func (p *clientPaths) small(id turbotunnel.ClientID, addr net.Addr, repeated boo
 			fullSize = network.fullSize
 		}
 		since := now.Sub(fullSize)
+		if !repeated {
+			path.asked++
+		}
 		if since >= tcpWorksTime {
 			isSmall, canUseTCP = true, p.tcp.worksFor(addr)
-			if canUseTCP && network != nil && path.hasFullSize(now) {
+			if hasFullSize, _ := path.hasFullSize(now); canUseTCP && network != nil && hasFullSize {
 				// The data can go through another network while TCP does not work here.
 				if network.truncated > 1 && now.Sub(network.firstTruncated) > noTCPDelay {
 					network.truncated, network.stopped = 0, now
@@ -271,10 +302,12 @@ func (p *clientPaths) try(id turbotunnel.ClientID, addr net.Addr, now time.Time)
 // tryNew returns whether to tell the resolver at addr to use TCP although its network has not done so
 // yet. If another network of the client asks for full-size responses, and a try brings no query over TCP,
 // the next one is a minute later, also for another network: a large resolver asks from many, and would try
-// it again and again.
+// it again and again. But if that other network has failed, only TCP can save the session.
 func (p *clientPaths) tryNew(id turbotunnel.ClientID, addr net.Addr, now time.Time) (try bool) {
 	p.get(id, func(path *clientPath) {
-		if (now.Sub(path.triedNew) >= clientTryTime || !path.hasFullSize(now)) && p.tcp.shouldTry(addr) {
+		hasFullSize, hasFailed := path.hasFullSize(now)
+		since := now.Sub(path.triedNew)
+		if (since >= clientTryTime || !hasFullSize) && p.tcp.shouldTry(addr) || hasFailed && p.tcp != nil && since >= lastWayTryTime {
 			path.triedNew, try = now, true
 		}
 	})
