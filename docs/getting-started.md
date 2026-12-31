@@ -1,6 +1,6 @@
 # Getting started
 
-These steps set up a tunnel by hand and test it. For a server that runs all the time, [DNSTM](run-a-server.md) does most of it for you. There is also a [container image](docker.md).
+This page sets up a server and a client with the commands of `vaydns-server` and `vaydns-client`, and tests them. For containers, there is also an [image](docker.md).
 
 ## 1. Get the programs
 
@@ -50,6 +50,9 @@ cd bin
 ```
 
 ## 2. Generate keys
+
+> [!TIP]
+> **For a server that you want to keep, we suggest DNSTM instead of steps 2 and 3.** It installs `vaydns-server`, and sets up the keys, a proxy, the service and port 53: see [Run a server](run-a-server.md).
 
 On the server:
 
