@@ -12,6 +12,8 @@ First update the server to v0.4.1 or later. It prepares only as much of a downlo
 | 100 | more than 13 / 2 s | 41 / 74 KB/s |
 | no limit | 0.4 / 0.3 s | 470 / 720 KB/s |
 
+With a low `-rps` in the client, update the client to v0.4.1 as well. With older ones, this lasts only for about the first minute of a download. After that, small requests wait in the client, behind its acknowledgements for the download.
+
 Keep the default of `-kcp-window-size` **on the server**. If you have set `64` or `128` there because small requests were slow with an older version, take it out again. With v0.4.1, a smaller window does not make them faster when there are few queries per second. On a fast path, `64` halves the speed of downloads, and uploads take about 60 % longer. With `128`, a small request there takes 0.1 seconds less, but downloads are 9 to 16 % slower, and uploads with many losses take about a quarter longer.
 
 ## Payload sizes
