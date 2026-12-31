@@ -26,7 +26,7 @@ A connection through the tunnel can only be closed as a whole. If a program clos
 
 ## Quick start
 
-This is the shortest way to a working tunnel. The client asks the server directly here, so it needs no domain of your own yet.
+This is the shortest way to a working tunnel, for a first test by hand. The client asks the server directly here, so it needs no domain of your own yet. For a server that you want to keep, use [DNSTM](docs/run-a-server.md) instead.
 
 1. Download `vaydns-server` and `vaydns-client` from the [releases page](https://github.com/net2share/vaydns/releases), rename the files to these names, and make them executable (`chmod +x`).
 

@@ -44,7 +44,7 @@ sshd sees all users of the tunnel as one address, the one of the tunnel server. 
 PerSourcePenaltyExemptList 127.0.0.1
 ```
 
-sshd before 9.8 refuses to start with this line. If sshd runs on another machine, use the address of the tunnel server instead. This also removes the limit on password guessing through the tunnel, so let sshd accept only keys (`PasswordAuthentication no` and `KbdInteractiveAuthentication no`), or use long random passwords. sshd uses only the first such list that it reads. If DNSTM or sshtun-user has set up sshd, the exemption is there already, in `/etc/ssh/sshd_config.d/99-tunnel-penalties.conf`: add other addresses there.
+sshd before 9.8 refuses to start with this line. If sshd runs on another machine, use the address of the tunnel server instead. This also removes the limit on password guessing through the tunnel, so let sshd accept only keys (`PasswordAuthentication no` and `KbdInteractiveAuthentication no`, also in the files in `/etc/ssh/sshd_config.d`, because those count first), or use long random passwords. sshd uses only the first such list that it reads. If DNSTM or sshtun-user has set up sshd, the exemption is there already, in `/etc/ssh/sshd_config.d/99-tunnel-penalties.conf`: add other addresses there.
 
 ## Tor bridge
 
