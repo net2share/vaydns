@@ -250,7 +250,11 @@ func TestIDSearchBoth(t *testing.T) {
 			t.Errorf("sends with %q and %q", id, other)
 		}
 
-		if s.received(answerTo("abcd", first), payloadOf(first)) {
+		unknown := []byte("abcd") // and it must not begin with one of the two, which are random
+		for unknown[0] == s.ids[0][0] || unknown[0] == s.ids[1][0] {
+			unknown[0]++
+		}
+		if s.received(answerTo(turbotunnel.ClientID(unknown), first), payloadOf(first)) {
 			t.Error("uses the answer to an unknown query")
 		}
 		upper := answerTo(s.ids[i], first)
