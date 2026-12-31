@@ -4,7 +4,7 @@ The defaults suit most networks. This page is for those where something is slow,
 
 ## Websites load slowly beside a download
 
-First update the server to v0.4.1 or later. Small requests beside a download then take about half to two thirds of the time, with clients of all versions, and the download is faster too.
+First update the server to v0.4.1 or later. Small requests beside a download then take about half to two thirds of the time, with clients of all versions, and the download is faster too. Update the clients as well: with few queries per second, their acknowledgements then no longer keep a new request waiting.
 
 If that is not enough, try `-kcp-window-size 128` **on the server**. Up to 256 packets of the download wait there in front of new data, by default, and with few queries per second, that is some seconds for each step of a new connection. No client has to change anything. In our tests with a server of v0.4.1, 100 ms away, and one download running:
 

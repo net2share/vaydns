@@ -137,9 +137,9 @@ func ForServer() *Line {
 	return l
 }
 
-// Queued is for the number of packets in the queue, with those that have no data. In a download with few queries per second, there can be
-// hundreds of acknowledgements. New data waits behind them in any case, so if no more than a few packets of it were in there at a time,
-// hardly any would get through. So as much data may wait as there are other packets.
+// Queued is for the number of packets in the queue, also those without new data, for example copies of lost ones. New data waits behind them
+// in any case, so if no more than a few packets of it were in there at a time, hardly any would get through. So as much of it may wait as
+// there are other packets. Packets with only acknowledgements are not in this queue.
 func (l *Line) Queued(packets int) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
