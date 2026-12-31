@@ -4,17 +4,17 @@ The defaults suit most networks. This page is for those where something is slow,
 
 ## Websites load slowly beside a download
 
-Try `-kcp-window-size 64` **on the server**. Up to 256 packets of the download wait there in front of everything else, by default, and over a slow resolver that is some seconds for each step of a new connection. No client has to change anything. In our tests with one download running, one for each number:
+First update the server to v0.4.1 or later. Small requests beside a download then take about half to two thirds of the time, with clients of all versions, and the download is faster too.
 
-| Resolver | A small website, 256 / 64 | The download, 256 / 64 |
+If that is not enough, try `-kcp-window-size 128` **on the server**. Up to 256 packets of the download wait there in front of new data, by default, and with few queries per second, that is some seconds for each step of a new connection. No client has to change anything. In our tests with a server of v0.4.1, 100 ms away, and one download running:
+
+| Queries per second that the resolver takes | A small request, 256 / 128 / 64 | The download, 256 / 128 / 64 |
 |---|---|---|
-| 100 ms away | 4.7 / 1.3 s | 161 / 166 KB/s |
-| 240 ms away | 10.6 / 2.6 s | 90 / 69 KB/s |
-| 90 ms away, loses 5 to 8 % of the queries, allows only short names | 13.1 / 4.8 s | 140 / 96 KB/s |
+| 10 | 45 / 28 / 23 s | 4 / 6 / 6 KB/s |
+| 100 | 3.5 / 2.4 / 1.9 s | 73 / 74 / 73 KB/s |
+| no limit | 0.27 / 0.15 / 0.15 s | 720 / 655 / 362 KB/s |
 
-Clients from v0.4.0 on are faster in both, and then `64` costs more: in our tests, a small website went from 2.1 to 0.7 s, but the download from 463 to 299 KB/s.
-
-A lossy resolver also makes other transfers slower with `64`: uploads took about 45 % longer there. If most of your users have such a resolver, try `128` or keep the default.
+So `64` only makes sense if all your users have few queries per second, because of the limit of their resolver or a low `-rps`. For all others, it halves the speed of downloads.
 
 ## Payload sizes
 
