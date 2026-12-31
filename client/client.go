@@ -1082,7 +1082,7 @@ func (t *Tunnel) smuxConfig() *smux.Config {
 	config.KeepAliveInterval = t.effectiveKeepAlive()
 	config.KeepAliveTimeout = math.MaxInt64 // liveness.watch ends it instead
 	config.MaxReceiveBuffer, config.MaxStreamBuffer = t.effectiveBuffers()
-	// Other streams have to wait until a frame is sent, which takes about 40 queries for 2 KB. With the
+	// Other streams have to wait until a frame is sent, which takes about 85 queries for 2 KB. With the
 	// default of 32 KB, an upload would make every small request wait for seconds. Most requests fit into
 	// one frame: each has about 30 bytes of headers, and the last packet of each is not full.
 	config.MaxFrameSize = 2048 - 8

@@ -78,7 +78,7 @@ func writeMessage(w io.Writer, msg []byte) error {
 }
 
 // writeJoined is writeMessage with one Write. It is for the full frames of the client: an upload would
-// lose one query of 40 for the lengths. Not for the server: its window counts packets, so with fuller
+// lose one query of 85 for the lengths. Not for the server: its window counts packets, so with fuller
 // ones, small answers would have to wait behind more data of a download.
 func writeJoined(w io.Writer, msg []byte) error {
 	_, err := w.Write(append(binary.BigEndian.AppendUint16(make([]byte, 0, 2+len(msg)), uint16(len(msg))), msg...))

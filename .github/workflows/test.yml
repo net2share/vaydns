@@ -87,7 +87,7 @@ jobs:
         env:
           CGO_ENABLED: '0'
           GOARCH: '386'
-        run: go test -timeout 15m ./client ./dns ./noise ./turbotunnel ./internal/kcpcheck ./internal/smux ./vaydns-server
+        run: go test -timeout 15m ./client ./dns ./noise ./turbotunnel ./internal/kcpcheck ./internal/line ./internal/smux ./vaydns-server
 
   # linux/mips, for routers, is the only big-endian release. QEMU is slow, so
   # this runs only tests that read and write packets.
@@ -123,7 +123,7 @@ jobs:
           GOARCH: mips
           GOMIPS: softfloat
         run: |
-          go test -exec qemu-mips ./dns ./noise ./turbotunnel ./internal/datagram ./internal/kcpcheck ./internal/smux
+          go test -exec qemu-mips ./dns ./noise ./turbotunnel ./internal/datagram ./internal/kcpcheck ./internal/line ./internal/smux
           # run PACKAGE TEST... fails also if one of the tests does not exist or is skipped.
           run() {
             go test -v -exec qemu-mips -run "^($(IFS='|'; echo "${*:2}"))\$" "$1" | tee "$RUNNER_TEMP/mips.log"
