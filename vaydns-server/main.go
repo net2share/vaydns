@@ -1872,6 +1872,7 @@ func run(privkey []byte, domains *domains, upstream string, dnsConn net.PacketCo
 
 	// Start up the virtual PacketConn for turbotunnel.
 	ttConn := turbotunnel.NewQueuePacketConn(turbotunnel.DummyAddr{}, idleTimeout*2, queueSize, queueOverflowMode)
+	defer ttConn.Close() // nobody serves the sessions any more after this, so they end
 	sessions := newSessionTable(idleTimeout)
 	ln, err := kcp.ServeConn(nil, 0, 0, sessionPacketConn{ttConn, sessions})
 	if err != nil {
