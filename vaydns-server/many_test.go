@@ -59,24 +59,9 @@ func newFarFront(t *testing.T, server string, delay time.Duration, loss float64)
 		w.Header().Set("Content-Type", "application/dns-message")
 		w.Write(exchange(query))
 	}))
-	// Both need the same port, and a free one for TCP can be in use for UDP.
-	var socket net.PacketConn
-	for range 100 {
-		ln, err := net.Listen("tcp", "127.0.0.1:0")
-		if err != nil {
-			t.Fatal(err)
-		}
-		if socket, err = net.ListenPacket("udp", ln.Addr().String()); err == nil {
-			web.Listener.Close()
-			web.Listener = ln
-			break
-		}
-		ln.Close()
-	}
-	if socket == nil {
-		t.Fatal("no port is free for both TCP and UDP")
-	}
-	t.Cleanup(func() { socket.Close() })
+	socket, ln := listenUDPAndTCP(t)
+	web.Listener.Close()
+	web.Listener = ln
 	web.Start()
 	t.Cleanup(func() { web.CloseClientConnections(); web.Close() })
 	addr := web.Listener.Addr().String()
