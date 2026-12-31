@@ -1046,6 +1046,7 @@ func (t *Tunnel) initiateKCPConn(mtu int) (int, error) {
 func (t *Tunnel) openKCP(tr *transport, mtu int) (*kcp.UDPSession, *liveness, error) {
 	live := newLiveness()
 	live.line = line.New(mtu - kcp.IKCP_OVERHEAD)
+	live.acks.mtu = mtu
 	live.log, live.quiet = t.logger(), min(t.effectiveKeepAlive(), 365*24*time.Hour)+outageAfter
 	live.datagrams.Store(overUDP(tr.resolverConn))
 	live.stuck.queries, live.stuck.last = &tr.dnsPacketConn.queries, &cmp.Or(t.original, t).lastStuck
