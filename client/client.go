@@ -140,9 +140,10 @@ type Resolver struct {
 	// ctx ends when the tunnel has closed the connection, or when the tunnel is closed,
 	// not when Open returns. Closing the connection must end a ReadFrom that waits. When
 	// the tunnel reconnects, it calls Open again. Reset does that as well, while the last
-	// connection stays open for a few more seconds. An error of ReadFrom or WriteTo ends
-	// the session, except for a timeout or a syscall.Errno such as ENETUNREACH: these can
-	// pass.
+	// connection stays open for a few more seconds. With several resolvers, it is also
+	// called each time this one gets a rest because it does not answer. An error of
+	// ReadFrom or WriteTo ends the session, except for a timeout or a syscall.Errno such as
+	// ENETUNREACH: these can pass.
 	Open func(ctx context.Context) (net.PacketConn, error)
 
 	// UDP transport settings (only apply to ResolverTypeUDP).
