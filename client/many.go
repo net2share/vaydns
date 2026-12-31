@@ -804,7 +804,7 @@ func (c *manyConn) ask(w *way, q *dnsQuery, now time.Time) {
 	if w.since.IsZero() {
 		w.since, w.rateThen = now, w.rate
 	}
-	if conn, ok := w.conn.PacketConn.(*TLSPacketConn); ok && w.resting {
+	if conn, ok := w.conn.PacketConn.(*TLSPacketConn); ok { // also if a late answer has ended the rest
 		conn.wake()
 	}
 	select {
