@@ -21,6 +21,7 @@ The same data always gives the same letters or bytes, and some networks silently
 
 - **Queries:** The client puts an empty packet (`[0]`) before every second packet (with `-dnstt-compat`, one byte less of padding instead). It does so in turns, also when the same data is sent again. With the empty packet, all letters behind the client ID are other ones. Servers skip it. If only one of the two forms gets answers, the client nearly always uses that one. The empty packet costs one byte in each query with data, so uploads take about 5 % longer, and about 10 % with `-max-qname-len 80`. When a query has room for at most 8 bytes of data, full packets have no room for that, and repeated data looks the same.
 - **Answers:** With the types `cname`, `ns`, `mx`, `srv` and `ptr`, the server puts an empty packet (`[0][0]`, because the length has 2 bytes there) before every second repetition. With `txt`, it puts the borders between the strings of the record at other places. For more borders, every second repetition can take all of `-mtu`, and later three of four. The other types always look the same.
+- **What is lost again and again:** Since v0.4.1, a KCP packet of the server that has left four times without a confirmation goes alone in its answer. So whatever drops it takes no other packets along.
 
 ## Lost sessions
 
