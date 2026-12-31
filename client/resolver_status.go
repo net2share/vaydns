@@ -23,7 +23,7 @@ const (
 	// then, to see whether that has changed.
 	ResolverWaiting
 	// ResolverResting is for one that has worked, but does not answer at the moment. It gets fewer and fewer
-	// queries until it answers again. When all are resting, it is most likely the network.
+	// queries until it answers again. When none works, it is most likely the network.
 	ResolverResting
 	// ResolverUnusable is for one that is no use for this tunnel here, although others work: it has not
 	// answered at all for 30 seconds, it loses all long queries or all large answers, or it has not
@@ -79,23 +79,24 @@ type ResolverStatus struct {
 
 	LastAnswer time.Time // when it brought the last answer of the tunnel server, or zero
 
-	// SilentSince is when it got the first query that is overdue, if there was no answer since then, or zero. It stays
-	// the same over all rests, until an answer comes. An outage in which no resolver has answered for more than 30
-	// seconds does not count: after it, SilentSince is the end of the outage. An idle tunnel asks rarely, so an old
+	// SilentSince is when it got the first query that is overdue, if no answer of the tunnel server has come since then, or
+	// zero. An error of the resolver is no answer. While it is in use, SilentSince is there at least 5 seconds before State
+	// changes. It stays the same over all rests, until an answer comes. An outage in which no resolver has answered for more
+	// than 30 seconds does not count: after it, SilentSince is the end of the outage. An idle tunnel asks rarely, so an old
 	// LastAnswer alone does not mean that something is wrong.
 	//
 	// With ResolverResting, it is never zero. So a program can replace a resolver if it is resting, time.Since(SilentSince)
 	// is long enough, and another one is in use.
 	SilentSince time.Time
 
-	// Answered is the share of queries with an answer of the tunnel server, from 0 to 1. One without an answer
-	// counts as soon as it is overdue, until the answer comes after all, and not at all if no other resolver answers
-	// either: then it is most likely the network.
+	// Answered is the share of queries with an answer of the tunnel server, from 0 to 1, or 0 if there were none. One
+	// without an answer counts as soon as it is overdue, until the answer comes after all, and not at all if no other
+	// resolver answers either: then it is most likely the network.
 	Answered float64
 
-	// RoundTrip is how long an answer takes in the middle, and a tenth of them take at least SlowRoundTrip. The
-	// time that the server waits until it has something to say is not in it. Both are 0 as long as they are not
-	// known: as long as the tunnel is idle, for example.
+	// RoundTrip is the median of how long the answers take, and one of ten takes SlowRoundTrip or longer. The time that
+	// the server waits until it has something to say is not in it. Both are 0 as long as they are not known: as long as
+	// the tunnel is idle, for example.
 	RoundTrip, SlowRoundTrip time.Duration
 }
 
@@ -269,8 +270,8 @@ func (r *resolverCondition) reason() error {
 // field Resolver: for a single resolver, use Resolvers with one entry. It can be called at any time. After Close, it
 // says how they were doing at the end.
 //
-// The entries come in the order of the list. Only a program that has several resolvers with Open needs that, because
-// functions cannot be compared.
+// The entries come in the order of the list. Only a program that has several resolvers with Open needs that: they have
+// no type and no address, and functions cannot be compared.
 func (t *Tunnel) ResolverStatus() []ResolverStatus {
 	t.mu.Lock()
 	domain := t.TunnelServer.Addr

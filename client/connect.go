@@ -242,7 +242,7 @@ func (l *link) listenAndServe(listenAddr string) error {
 // Connect, Dial, Serve and ListenAndServe that are running, which return an error that
 // matches net.ErrClosed. When it returns, all listeners are closed. Data that a slow program
 // has not taken yet is lost. Close can be called at any time, also from several goroutines
-// and from OnState.
+// and from OnState or OnResolverState.
 //
 // It does not wait for the last goroutines, but they end soon. Until then, Logger can still
 // get some messages, and DialerControl, DialContext and Open some calls. A request to a DoH

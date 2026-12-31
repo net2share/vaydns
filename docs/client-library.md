@@ -322,7 +322,7 @@ Each message has the attribute `tunnel` with the tunnel domain. Use `Logger.With
 
 | Level | What |
 |---|---|
-| Error | only a panic: in your `OnState`, or a mistake in this library when it reads an answer, which is dropped then |
+| Error | only a panic: in your `OnState` or `OnResolverState`, or a mistake in this library when it reads an answer, which is dropped then |
 | Warn | the tunnel does not work at the moment, or a setting is bad |
 | Info | a session begins, or something else that happens seldom |
 | Debug | single connections, errors that `Connect` or `Dial` return, and all settings |
@@ -484,7 +484,7 @@ It can be called at any time and from any goroutine. It returns at once, with an
 
 ### How each one is doing
 
-`ResolverStatus` says how the resolvers of the list are doing. The field `Resolver` says which one an entry is about: compare its `ResolverType` and `ResolverAddr`, and do not count places. One that is in the list twice counts once. `OnResolverState` gets such an entry for each change, also while the tunnel connects for the first time:
+`ResolverStatus` says how the resolvers of the list are doing. The field `Resolver` says which one an entry is about: compare its `ResolverType` and `ResolverAddr`, and do not count places. One that is in the list twice counts once. Those with `Open` have no type and no address, see the end of this section. `OnResolverState` gets such an entry for each new state, also while the tunnel connects for the first time. It is not called if only another field changes:
 
 ```go
 for _, s := range tunnel.ResolverStatus() {
@@ -497,7 +497,7 @@ for _, s := range tunnel.ResolverStatus() {
 | `ResolverConnecting` | It has not answered yet: since it is in the list, since `Reset`, or with this domain. | wait |
 | `ResolverInUse` | It works and gets queries, or would get some if there were more to do. | nothing |
 | `ResolverWaiting` | It works, but another one is more than twice as good. It gets a query now and then, to see whether that has changed. | nothing |
-| `ResolverResting` | It has worked, but does not answer at the moment. It gets fewer and fewer queries until it answers again. | replace it if it has been silent for a minute and others work; when all are resting, it is most likely the network |
+| `ResolverResting` | It has worked, but does not answer at the moment. It gets fewer and fewer queries until it answers again. | Replace it if it has been silent for a minute and others work. If none works, wait: it is most likely the network. |
 | `ResolverUnusable` | It is no use here, although others work: no answer at all for 30 seconds, only short queries or small answers get through, or it has been silent for 10 minutes. An outage of all for more than 30 seconds does not count. | replace it |
 
 A resolver never stays unusable for good: if it works later, the state changes again. But mostly, that needs another network or another domain.
@@ -505,14 +505,14 @@ A resolver never stays unusable for good: if it works later, the state changes a
 | Field | Meaning |
 |---|---|
 | `Resolver`, `Domain` | the entry of your list as you gave it, and the tunnel domain |
-| `Since` | when the state began |
-| `Err` | why it is not in use, or gets fewer queries than it could: `ErrNoAnswer`, `ErrResolverRefused`, `ErrNoServer` (it works, but does not reach the tunnel server: that may be closed, or the resolver blocked there), `ErrForged`, `ErrSizeLimit` or `ErrRateLimit`, to compare with `errors.Is`. All others are errors of the connection to the resolver. |
-| `LastAnswer` | when the last answer of the tunnel server came through it |
-| `SilentSince` | since when it has not answered although it was asked, or its connection fails; zero if neither is so. It stays the same over all rests, until an answer comes, and changes together with the state: with `ResolverResting`, it is never zero. An outage of all for more than 30 seconds does not count: after it, `SilentSince` is the end of the outage. An idle tunnel asks rarely, so an old `LastAnswer` alone says nothing. |
-| `Answered` | the share of its last 128 queries that have an answer. An outage of the network does not count. |
-| `RoundTrip`, `SlowRoundTrip` | how long an answer takes in the middle, and how long the slowest tenth takes at least; 0 as long as that is not known, for example in an idle tunnel |
+| `Since` | when the state began; zero if the tunnel has not used the resolver yet |
+| `Err` | why it is not in use, or gets fewer queries than it could: `ErrNoAnswer`, `ErrResolverRefused`, `ErrNoServer` (the resolver works, but gets nothing useful from the tunnel server: that may be down, or out of its reach), `ErrForged`, `ErrSizeLimit` or `ErrRateLimit`, to compare with `errors.Is`. All others are errors of the connection to the resolver. `nil` if nothing is wrong, or nothing is known yet. |
+| `LastAnswer` | when the last answer of the tunnel server came through it, or zero |
+| `SilentSince` | since when no answer of the tunnel server has come through it although it was asked, or since when its connection fails; zero if neither is so. An error of the resolver is no answer. It begins with the first query that is overdue, so at least 5 seconds before `ResolverInUse` ends, and stays the same over all rests until an answer comes. With `ResolverResting`, it is never zero. An outage of all for more than 30 seconds does not count: after it, `SilentSince` is the end of the outage. An idle tunnel asks rarely, so an old `LastAnswer` alone says nothing. |
+| `Answered` | the share of its last 128 queries that have an answer of the tunnel server, from 0 to 1; also 0 if there were none yet. An outage of the network does not count. |
+| `RoundTrip`, `SlowRoundTrip` | how long the answers take: `RoundTrip` is the median, and one of ten takes `SlowRoundTrip` or longer. Both are 0 as long as they are not known, for example in an idle tunnel. |
 
-This app has more resolvers than it uses, `list` and `spare`. It takes the next one when one is unusable, or rests and has been silent for a minute:
+This app has more resolvers than it uses, `list` and `spare`. While another one is in use, it replaces each one that is unusable, or that rests and has been silent for a minute:
 
 ```go
 for range time.Tick(10 * time.Second) {
@@ -535,14 +535,17 @@ for range time.Tick(10 * time.Second) {
 }
 ```
 
-- **A shorter silence says little:** in a network with heavy losses, good resolvers have one now and then. Take `SilentSince` for it, not `Since`: after an outage of all, the others may rest for a few seconds more when the first one works again, and `Since` still has the time before the outage.
+- **Do not replace one after a shorter silence:** in a network with heavy losses, good resolvers are silent now and then.
+- **Measure the silence with `SilentSince`,** not with `Since`. After an outage of all, the others may rest a few seconds longer than the first one. Their `Since` is still from before the outage, so an app would replace good ones.
 - **If none is in use,** the states cannot say whether that is the network, the server or all of these resolvers. So this app then does nothing. Take others after some failed attempts to connect, as in [States](#states).
-- **Compare the times in Go,** with `time.Since` or `IsZero`. As a Unix time, zero is far in the past.
+- **`Since`, `LastAnswer` and `SilentSince` can be zero.** Check that with `IsZero` before you calculate with them or pass them on, for example to an app in another language.
 - The calls of `OnResolverState` are like those of [`OnState`](#states) and in one order with them, never two at once. So the function may take long, and it may use the tunnel.
 - A resolver that works must look different for 5 seconds before that is a new state, because a short silence is normal. After three changes within 10 minutes, it is a minute, so one that goes back and forth does not call you all the time. All other changes count at once, such as the first answer or the end of a rest.
+- If more than 100 calls wait for your function, older ones about the same resolver are left out.
 - After `Reset`, and with another domain, each one begins with `ResolverConnecting` again. A new session with the same domain goes on with the last states, and does not report them again.
 - After `SetResolvers` has taken one out, a change that was waiting for your function can still come. After `Close`, none does, except for one that is just about to begin.
-- One with `Open` begins anew with each `SetResolvers`, as [above](#changing-the-list). Functions cannot be compared, so if you have several with `Open`, tell them apart by the order: the entries of `ResolverStatus` come in the order of the list.
+- One with `Open` begins anew with each `SetResolvers`, as [above](#changing-the-list).
+- **Several with `Open` look the same,** because they have no type and no address, and functions cannot be compared. Only `ResolverStatus` can tell them apart, by the order: its entries come in that of the list. `OnResolverState` cannot, so call `ResolverStatus` there. The app above does not work with several of them.
 - `vaydns-client` uses the resolvers in the same way, but has no states: it takes no commands while it runs. Its log says when a resolver rests and when it answers again.
 - For a tunnel with a single resolver, use `Resolvers` with one entry. With the field `Resolver`, there is no status.
 
