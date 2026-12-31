@@ -1944,6 +1944,7 @@ func run(privkey []byte, domains *domains, upstream string, dnsConn net.PacketCo
 		}
 	}()
 
+	process.Ready() // the ports are open, and all files are read
 	return survive.Loop(dnsConn, logPanic, func(dnsConn survive.Reader) error {
 		return recvLoop(domains, dnsConn, ttConn, answers, paths, names, ch, fallbackMgr, stats, wireConfig)
 	})

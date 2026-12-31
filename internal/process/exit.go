@@ -31,6 +31,7 @@ func ExitOnSignal() {
 		s := <-ch
 		// Nothing may keep the program, not even a log that nobody reads.
 		time.AfterFunc(time.Second, func() { os.Exit(0) })
+		stopping()
 		log.Infof("stopping: %v", s)
 		os.Exit(0)
 	}()
