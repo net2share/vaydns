@@ -18,6 +18,7 @@ Keep the version of `github.com/xtaci/kcp-go/v5` that our `go.mod` has. `go get 
 | a local port that other programs connect to | [`Serve`](#serve-a-local-port), or its short form `ListenAndServe` |
 | to know whether a resolver, a key or a domain works | [`Connect`](#connect-try-a-resolver) |
 | to show the state of the tunnel, or to change the resolver after failures | [`OnState`](#states) |
+| to show how each of several resolvers is doing, or to replace one that fails | [`ResolverStatus` and `OnResolverState`](#how-each-one-is-doing) |
 | connections that go on when the network changes, or after a sleep | [`Reset`](#a-changed-network) |
 | to protect or open the sockets yourself, as in a VPN app | [`DialerControl`, `DialContext` or `Open`](#vpn-apps-and-other-cores) |
 | an app for Android or iOS | [a small wrapper](#phone-apps-with-gomobile) |
@@ -386,6 +387,7 @@ t.ReconnectMinDelay = 1 * time.Second           // the pause after the first fai
 t.ReconnectMaxDelay = 30 * time.Second          // the longest pause, at least ReconnectMinDelay
 t.SessionCheckInterval = 500 * time.Millisecond // the pause of Serve after a temporary error of the listener
 t.OnState = stateFunc                           // see "States"
+t.OnResolverState = resolverFunc                // see "Several resolvers"
 t.Logger = logger                               // see "Logging"
 
 // Transport queue options
@@ -479,6 +481,70 @@ if err := tunnel.SetResolvers(list); err != nil {
 | An empty list | An error, and nothing changes. To stop, use `Close`. |
 
 It can be called at any time and from any goroutine. It returns at once, with an error only if the list is empty or a setting in it can never work. It also sets `tunnel.Resolvers` and empties `tunnel.Resolver`, so do not read or change these two fields in another goroutine meanwhile.
+
+### How each one is doing
+
+`ResolverStatus` says how the resolvers of the list are doing. The field `Resolver` says which one an entry is about: compare its `ResolverType` and `ResolverAddr`, and do not count places. One that is in the list twice counts once. `OnResolverState` gets such an entry for each change, also while the tunnel connects for the first time:
+
+```go
+for _, s := range tunnel.ResolverStatus() {
+	fmt.Println(s.Resolver.ResolverAddr, s.State, s.RoundTrip, s.Answered) // 8.8.8.8:53 in use 31ms 0.97
+}
+```
+
+| State | Meaning | What an app can do |
+|---|---|---|
+| `ResolverConnecting` | It has not answered yet: since it is in the list, since `Reset`, or with this domain. | wait |
+| `ResolverInUse` | It works and gets queries, or would get some if there were more to do. | nothing |
+| `ResolverWaiting` | It works, but another one is more than twice as good. It gets a query now and then, to see whether that has changed. | nothing |
+| `ResolverResting` | It has worked, but does not answer at the moment. It gets fewer and fewer queries until it answers again. | replace it if it has been silent for a minute and others work; when all are resting, it is most likely the network |
+| `ResolverUnusable` | It is no use here, although others work: no answer at all for 30 seconds, only short queries or small answers get through, or it has been silent for 10 minutes. An outage of all for more than 30 seconds does not count. | replace it |
+
+A resolver never stays unusable for good: if it works later, the state changes again. But mostly, that needs another network or another domain.
+
+| Field | Meaning |
+|---|---|
+| `Resolver`, `Domain` | the entry of your list as you gave it, and the tunnel domain |
+| `Since` | when the state began |
+| `Err` | why it is not in use, or gets fewer queries than it could: `ErrNoAnswer`, `ErrResolverRefused`, `ErrNoServer` (it works, but does not reach the tunnel server: that may be closed, or the resolver blocked there), `ErrForged`, `ErrSizeLimit` or `ErrRateLimit`, to compare with `errors.Is`. All others are errors of the connection to the resolver. |
+| `LastAnswer` | when the last answer of the tunnel server came through it |
+| `SilentSince` | since when it has not answered although it was asked, or its connection fails; zero if neither is so. It stays the same over all rests, until an answer comes, and changes together with the state: with `ResolverResting`, it is never zero. An outage of all for more than 30 seconds does not count: after it, `SilentSince` is the end of the outage. An idle tunnel asks rarely, so an old `LastAnswer` alone says nothing. |
+| `Answered` | the share of its last 128 queries that have an answer. An outage of the network does not count. |
+| `RoundTrip`, `SlowRoundTrip` | how long an answer takes in the middle, and how long the slowest tenth takes at least; 0 as long as that is not known, for example in an idle tunnel |
+
+This app has more resolvers than it uses, `list` and `spare`. It takes the next one when one is unusable, or rests and has been silent for a minute:
+
+```go
+for range time.Tick(10 * time.Second) {
+	states, changed := tunnel.ResolverStatus(), false
+	works := slices.ContainsFunc(states, func(s client.ResolverStatus) bool { return s.State == client.ResolverInUse })
+	for _, s := range states {
+		fails := s.State == client.ResolverUnusable || s.State == client.ResolverResting && time.Since(s.SilentSince) >= time.Minute
+		i := slices.IndexFunc(list, func(r client.Resolver) bool {
+			return r.ResolverType == s.Resolver.ResolverType && r.ResolverAddr == s.Resolver.ResolverAddr
+		})
+		if works && fails && i >= 0 && len(spare) > 0 { // without any that works, it is most likely the network
+			list[i], spare, changed = spare[0], append(spare[1:], list[i]), true
+		}
+	}
+	if changed {
+		if err := tunnel.SetResolvers(list); err != nil {
+			fmt.Println(err)
+		}
+	}
+}
+```
+
+- **A shorter silence says little:** in a network with heavy losses, good resolvers have one now and then. Take `SilentSince` for it, not `Since`: after an outage of all, the others may rest for a few seconds more when the first one works again, and `Since` still has the time before the outage.
+- **If none is in use,** the states cannot say whether that is the network, the server or all of these resolvers. So this app then does nothing. Take others after some failed attempts to connect, as in [States](#states).
+- **Compare the times in Go,** with `time.Since` or `IsZero`. As a Unix time, zero is far in the past.
+- The calls of `OnResolverState` are like those of [`OnState`](#states) and in one order with them, never two at once. So the function may take long, and it may use the tunnel.
+- A resolver that works must look different for 5 seconds before that is a new state, because a short silence is normal. After three changes within 10 minutes, it is a minute, so one that goes back and forth does not call you all the time. All other changes count at once, such as the first answer or the end of a rest.
+- After `Reset`, and with another domain, each one begins with `ResolverConnecting` again. A new session with the same domain goes on with the last states, and does not report them again.
+- After `SetResolvers` has taken one out, a change that was waiting for your function can still come. After `Close`, none does, except for one that is just about to begin.
+- One with `Open` begins anew with each `SetResolvers`, as [above](#changing-the-list). Functions cannot be compared, so if you have several with `Open`, tell them apart by the order: the entries of `ResolverStatus` come in the order of the list.
+- `vaydns-client` uses the resolvers in the same way, but has no states: it takes no commands while it runs. Its log says when a resolver rests and when it answers again.
+- For a tunnel with a single resolver, use `Resolvers` with one entry. With the field `Resolver`, there is no status.
 
 ## TLS fingerprint
 

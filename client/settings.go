@@ -92,6 +92,7 @@ func (t *Tunnel) copySettings() *Tunnel {
 		Resolvers:            slices.Clone(t.Resolvers),
 		TunnelServer:         t.TunnelServer,
 		OnState:              t.OnState,
+		OnResolverState:      t.OnResolverState,
 		Logger:               t.Logger,
 		IdleTimeout:          t.IdleTimeout,
 		KeepAlive:            t.KeepAlive,

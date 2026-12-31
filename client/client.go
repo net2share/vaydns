@@ -448,6 +448,19 @@ type Tunnel struct {
 	// just about to. So one call can still be running when Close returns.
 	OnState func(state State, err error)
 
+	// OnResolverState, if set, is called when one of Resolvers gets another state, also while the tunnel
+	// connects. When the tunnel uses a resolver for the first time, that is ResolverConnecting, and also after
+	// Reset or with another domain. A new session with the same domain goes on with the last states.
+	//
+	// One that works must look different for 5 seconds before that is a new state, or for a minute after three
+	// changes in 10 minutes. All other changes count at once, such as the first answer or the end of a rest.
+	//
+	// The calls are like those of OnState, and in one order with them: there is never more than one at a time.
+	// So the function may use the tunnel, for example SetResolvers. A change that is waiting for the function
+	// still comes after SetResolvers has taken the resolver out. After Close, at most one call can come that was
+	// just about to begin.
+	OnResolverState func(status ResolverStatus)
+
 	// Logger is for the messages of Connect, Dial and Serve; nil means slog.Default(). To
 	// turn them off, use slog.New(slog.DiscardHandler). Each has the attribute "tunnel" with
 	// the tunnel domain. The levels are: Info when a session begins, Warn when the tunnel
