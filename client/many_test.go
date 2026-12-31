@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"math/rand/v2"
 	"net"
 	"slices"
 	"strings"
@@ -390,7 +391,7 @@ func TestManyResolversSilent(t *testing.T) {
 		}
 		begin := time.Now()
 		l.run(30*time.Minute, pause)
-		if n := a.count(begin); n < 2 || n > 20 {
+		if n := a.count(begin); n < 2 || n > 40 { // of 3600
 			t.Errorf("the silent resolver got %d queries in 30 minutes", n)
 		}
 		if l.log.count("does not answer") != 1 {
@@ -407,6 +408,259 @@ func TestManyResolversSilent(t *testing.T) {
 			t.Errorf("after that, it got %d queries in a minute", n)
 		}
 	})
+}
+
+// Losses often come in bursts. A resolver that works again and again must not rest for longer and longer.
+func TestManyResolversBursts(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var resolvers []*lineResolver
+		for i := range 3 { // each one is silent for 40 % of the time, for 1 s on average
+			random, bad, until := rand.New(rand.NewPCG(uint64(i), 1)), true, time.Now().Add(5*time.Second)
+			resolvers = append(resolvers, &lineResolver{rtt: 50 * time.Millisecond, what: func(int, bool) string {
+				if until.After(time.Now().Add(4*time.Second)) && bad { // at first, all work
+					return ""
+				}
+				for !time.Now().Before(until) {
+					bad = !bad
+					until = until.Add(time.Duration(random.ExpFloat64() * float64(map[bool]time.Duration{true: time.Second, false: 1500 * time.Millisecond}[bad])))
+				}
+				if bad {
+					return "lost"
+				}
+				return ""
+			}})
+		}
+		l := newLine(t, resolvers...)
+		defer l.Close()
+		longest := make([]time.Duration, len(resolvers))
+		for range 6000 {
+			l.run(100*time.Millisecond, 20*time.Millisecond)
+			l.manyConn.mu.Lock()
+			for i, w := range l.ways {
+				longest[i] = max(longest[i], w.rest)
+			}
+			l.manyConn.mu.Unlock()
+		}
+		for i, d := range longest {
+			if d > 3*time.Second {
+				t.Errorf("resolver %d had a rest of %v", i, d)
+			}
+		}
+	})
+}
+
+// Errors are no answers: one that only gives errors is asked less and less.
+func TestManyResolversOnlyErrors(t *testing.T) {
+	for _, what := range []string{"refused", "limited", "gave up", "forged"} {
+		synctest.Test(t, func(t *testing.T) {
+			a, b := &lineResolver{rtt: 40 * time.Millisecond}, &lineResolver{rtt: 60 * time.Millisecond}
+			l := newLine(t, a, b)
+			defer l.Close()
+			const pause = 100 * time.Millisecond
+			l.run(20*time.Second, pause)
+			a.set(func(int, bool) string { return what })
+			l.run(10*time.Minute, pause)
+			begin := time.Now()
+			l.run(10*time.Minute, pause)
+			if n := a.count(begin); n > 15 {
+				t.Errorf("%s: it got %d queries in the second 10 minutes", what, n)
+			}
+		})
+	}
+}
+
+// An idle tunnel asks rarely, but that is no outage: a dead resolver gets fewer and fewer of its queries, too. The same for one
+// that takes only short names, which answers nothing else that would help.
+func TestManyResolversDeadWhenIdle(t *testing.T) {
+	for _, test := range []struct {
+		onlyShort bool
+		loss      float64 // of the one that works
+		pause     time.Duration
+		most      int
+	}{{false, 0, 5 * time.Second, 20}, {false, 0, 40 * time.Second, 20}, {false, 0.05, 5 * time.Second, 45}, {false, 0.2, 5 * time.Second, 60}, {true, 0, 5 * time.Second, 7}} {
+		synctest.Test(t, func(t *testing.T) {
+			random := rand.New(rand.NewPCG(1, 1))
+			a, b := &lineResolver{rtt: 40 * time.Millisecond}, &lineResolver{rtt: 60 * time.Millisecond, what: func(int, bool) string {
+				if random.Float64() < test.loss {
+					return "lost"
+				}
+				return ""
+			}}
+			if test.onlyShort {
+				a.set(func(_ int, long bool) string {
+					if long {
+						return "lost"
+					}
+					return ""
+				})
+			}
+			l := newLine(t, a, b)
+			defer l.Close()
+			for range 200 {
+				l.ask(true)
+				time.Sleep(50 * time.Millisecond)
+				l.ask(false)
+				time.Sleep(50 * time.Millisecond)
+			}
+			if !test.onlyShort {
+				a.set(lost)
+			}
+			l.run(10*time.Minute, min(test.pause, 5*time.Second))
+			begin := time.Now()
+			l.run(time.Hour, test.pause)
+			if n := a.count(begin); n > test.most {
+				t.Errorf("%+v: it got %d of %d queries in an hour", test, n, time.Hour/test.pause)
+			}
+		})
+	}
+}
+
+// While the server is away, a DNS router in front of it can refuse all queries. After that, nobody has a limit because of it.
+func TestManyResolversRefusedOutage(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var resolvers []*lineResolver
+		for range 3 {
+			resolvers = append(resolvers, &lineResolver{rtt: 50 * time.Millisecond})
+		}
+		dead := &lineResolver{rtt: 50 * time.Millisecond} // since long before, so it refuses nothing
+		l := newLine(t, append(slices.Clone(resolvers), dead)...)
+		defer l.Close()
+		l.run(5*time.Second, 10*time.Millisecond)
+		dead.set(lost)
+		l.run(10*time.Second, 10*time.Millisecond)
+		set := func(what func(int, bool) string) {
+			for _, r := range resolvers {
+				r.set(what)
+			}
+		}
+		set(refused)
+		l.run(10*time.Second, 10*time.Millisecond)
+		set(nil)
+		l.run(200*time.Millisecond, 50*time.Millisecond)
+		l.manyConn.mu.Lock()
+		defer l.manyConn.mu.Unlock()
+		for i, w := range l.ways[:3] {
+			if w.refused >= fewRefused {
+				t.Errorf("resolver %d still seems to refuse %.0f %% of the queries", i, 100*w.refused)
+			}
+		}
+	})
+}
+
+// A tunnel with little to do often hears nothing for a second. That is no outage, and a resolver that refuses many queries has not
+// become better.
+func TestManyResolversRefusingWhenIdle(t *testing.T) {
+	for _, pause := range []time.Duration{500 * time.Millisecond, 5 * time.Second} {
+		synctest.Test(t, func(t *testing.T) {
+			losses, refusals := rand.New(rand.NewPCG(1, 1)), rand.New(rand.NewPCG(2, 1)) // they run at the same time
+			near, other := &lineResolver{rtt: 40 * time.Millisecond}, &lineResolver{rtt: 1500 * time.Millisecond, what: func(int, bool) string {
+				if losses.Float64() < 0.1 {
+					return "lost"
+				}
+				return ""
+			}}
+			l := newLine(t, near, other)
+			defer l.Close()
+			l.run(20*time.Second, 50*time.Millisecond)
+			near.set(func(int, bool) string {
+				if refusals.Float64() < 0.7 {
+					return "refused"
+				}
+				return ""
+			})
+			l.run(2*time.Minute, pause)
+			begin := time.Now()
+			l.run(20*time.Minute, pause)
+			if n, all := other.count(begin), int(20*time.Minute/pause); n < all/4 {
+				t.Errorf("with a query every %v, the one that does not refuse got only %d of %d", pause, n, all)
+			}
+		})
+	}
+}
+
+// With few queries per second and losses, a dead resolver must not take a part of them that anybody would notice, also in the
+// silences that happen by accident.
+func TestManyResolversDeadWithFewQueries(t *testing.T) {
+	for _, burst := range []time.Duration{0, 35 * time.Second} { // now and then, the good one is silent for so long
+		synctest.Test(t, func(t *testing.T) {
+			random, start := rand.New(rand.NewPCG(1, 1)), time.Now()
+			a, b := &lineResolver{rtt: 40 * time.Millisecond}, &lineResolver{rtt: 60 * time.Millisecond, what: func(int, bool) string {
+				if random.Float64() < 0.19 || time.Since(start)%(10*time.Minute) > 10*time.Minute-burst { // 10 % in each direction
+					return "lost"
+				}
+				return ""
+			}}
+			l := newLine(t, a, b)
+			defer l.Close()
+			limiter := NewRateLimiter(10)
+			l.useFor(limiter)
+			run := func(d time.Duration) {
+				for end := time.Now().Add(d); time.Now().Before(end); {
+					limiter.Wait()
+					l.ask(true)
+				}
+			}
+			run(20 * time.Second)
+			a.set(lost)
+			run(10 * time.Minute)
+			begin := time.Now()
+			run(time.Hour)
+			if dead, all := a.count(begin), a.count(begin)+b.count(begin); dead > all/100 {
+				t.Errorf("with silences of %v: the dead one got %d of %d queries", burst, dead, all)
+			}
+		})
+	}
+}
+
+// When the server was away, all of them are in use again soon after its return, also if one more query gets lost then.
+func TestManyResolversServerReturns(t *testing.T) {
+	for _, outage := range []time.Duration{10 * time.Second, time.Minute, 30 * time.Minute} {
+		for _, what := range []string{"lost", "refused", "gave up", "lost, and a new connection"} {
+			synctest.Test(t, func(t *testing.T) {
+				what, isNew := strings.CutSuffix(what, ", and a new connection")
+				var resolvers []*lineResolver
+				var list []Resolver
+				for i := range 3 {
+					resolvers = append(resolvers, &lineResolver{rtt: time.Duration(50+10*i) * time.Millisecond})
+					list = append(list, resolvers[i].udp([]string{"192.0.2.1:53", "192.0.2.2:53", "192.0.2.3:53"}[i]))
+				}
+				l := &lineTunnel{memory: new(resolverMemory), log: new(lines), answers: make(map[string]int)}
+				l.openWith(t, list...)
+				defer func() { l.Close() }()
+				const pause = 10 * time.Millisecond
+				l.run(10*time.Second, pause)
+				for i, r := range resolvers {
+					r.set(func(int, bool) string { return what })
+					if what != "refused" { // that comes from all at the same time
+						l.run(time.Duration(i)*200*time.Millisecond, pause)
+					}
+				}
+				l.run(outage, pause)
+				if isNew { // as after a failed attempt to connect
+					l.Close()
+					l.openWith(t, list...)
+					l.run(time.Second, pause)
+				}
+				returned := time.Now()
+				for i, r := range resolvers {
+					r.set(func(int, bool) string {
+						if i > 0 && time.Since(returned) < 1500*time.Millisecond {
+							return "lost"
+						}
+						return ""
+					})
+				}
+				l.run(3500*time.Millisecond, pause)
+				l.manyConn.mu.Lock()
+				defer l.manyConn.mu.Unlock()
+				for i, w := range l.ways {
+					if now := time.Now(); !w.works(now) || w.cost(1, now) > alike*l.ways[0].cost(1, now) {
+						t.Errorf("%s for %v, new connection %v: resolver %d is not in use 2 s after it works again: resting %v for %v, cost %v", what, outage, isNew, i, w.resting, w.rest, time.Duration(w.cost(1, now)))
+					}
+				}
+			})
+		}
+	}
 }
 
 // A short failure of a resolver leaves no trace, also if it had much to do before: a minute later, the
@@ -485,7 +739,7 @@ func TestManyResolversTooFast(t *testing.T) {
 		}
 		before := limit.inSilence
 		l.run(20*time.Minute, slow)
-		if n := limit.inSilence - before; n > 22 {
+		if n := limit.inSilence - before; n > 55 {
 			t.Errorf("it got %d queries while it was silent", n)
 		}
 		if l.log.count("using at most") != 1 {
@@ -631,7 +885,7 @@ func TestManyResolversRefusing(t *testing.T) {
 		}
 		begin := time.Now()
 		l.run(time.Minute, pause)
-		if n := a.count(begin); n > 10 {
+		if n := a.count(begin); n > 20 { // of 6000
 			t.Errorf("it still gets %d queries in a minute", n)
 		}
 	})
@@ -1578,10 +1832,10 @@ func TestManyResolversTCPRefuses(t *testing.T) {
 			l.run(5*time.Minute, 200*time.Millisecond) // until it is sure that this is no accident
 			begin, lines := dials.Load(), len(l.log.text)
 			l.run(20*time.Minute, 200*time.Millisecond)
-			if n := dials.Load() - begin; n > 10 {
+			if n := dials.Load() - begin; n > 20 {
 				t.Errorf("with a query each %v: %d connections in 20 minutes", pause, n)
 			}
-			if n := len(l.log.text) - lines; n > 10 {
+			if n := len(l.log.text) - lines; n > 20 {
 				t.Errorf("%d lines in the log, the last one: %s", n, l.log.text[len(l.log.text)-1])
 			}
 			l.Close()
@@ -1904,6 +2158,11 @@ func TestResolverMemory(t *testing.T) {
 	}
 	if n := len(m.judgements); n > 2 {
 		t.Errorf("there are %d judgements for one resolver and the limit of another one", n)
+	}
+
+	m = &resolverMemory{outage: time.Now(), backSince: time.Now()}
+	if m.forget(); !m.outage.IsZero() || !m.backSince.IsZero() {
+		t.Error("an outage of the last network is still there after Reset")
 	}
 }
 
@@ -2285,44 +2544,38 @@ func TestManyResolversCopiesInOutage(t *testing.T) {
 	})
 }
 
-// A resolver that also loses queries when it works does not get a longer rest because of a few failed tries.
+// One that works again is in use after a part of the time in which it was silent, also if the first tries get lost.
 func TestManyResolversTryAgain(t *testing.T) {
-	for _, test := range []struct {
-		usual, fails int // how many of ten queries get lost, and of the first tries after the rest
-		resting      bool
-	}{{0, 1, true}, {3, 1, false}, {3, 6, true}} {
-		synctest.Test(t, func(t *testing.T) {
-			works := func(n int, _ bool) string {
-				if n*7%10 < test.usual {
-					return "lost"
+	for _, silence := range []time.Duration{3 * time.Second, 20 * time.Second, 2 * time.Minute, 20 * time.Minute, 3 * time.Hour} {
+		for fails := range 3 {
+			synctest.Test(t, func(t *testing.T) {
+				near, far := &lineResolver{rtt: 50 * time.Millisecond}, &lineResolver{rtt: 90 * time.Millisecond}
+				l := newLine(t, near, far)
+				defer l.Close()
+				l.run(10*time.Second, 20*time.Millisecond)
+				near.set(lost)
+				l.run(silence, max(20*time.Millisecond, silence/20000))
+				begin := time.Now()
+				near.set(func(int, bool) string {
+					if countSince(near.asked, begin) <= fails {
+						return "lost"
+					}
+					return ""
+				})
+				isResting := func() bool {
+					l.manyConn.mu.Lock()
+					defer l.manyConn.mu.Unlock()
+					return l.ways[0].resting
 				}
-				return ""
-			}
-			near, far := &lineResolver{rtt: 50 * time.Millisecond, what: works}, &lineResolver{rtt: 300 * time.Millisecond}
-			l := newLine(t, near, far)
-			defer l.Close()
-			l.run(10*time.Second, 5*time.Millisecond)
-			near.set(lost)
-			state := func() (resting bool, rest time.Duration) {
-				l.manyConn.mu.Lock()
-				defer l.manyConn.mu.Unlock()
-				return l.ways[0].resting, l.ways[0].rest
-			}
-			for rest := time.Duration(0); rest < 4*time.Second; _, rest = state() {
-				l.run(10*time.Millisecond, 5*time.Millisecond)
-			}
-			begin := time.Now()
-			near.set(func(n int, _ bool) string {
-				if countSince(near.asked, begin) <= test.fails {
-					return "lost"
+				for isResting() {
+					l.run(100*time.Millisecond, 20*time.Millisecond)
 				}
-				return ""
+				most := time.Duration(fails+1) * min(max(silence/6, 1500*time.Millisecond), maxRest+time.Minute)
+				if d := time.Since(begin); d > most {
+					t.Errorf("after a silence of %v and %d lost tries, it was in use after %v, expected at most %v", silence, fails, d, most)
+				}
 			})
-			l.run(6*time.Second, 5*time.Millisecond) // the present rest, and some time
-			if resting, rest := state(); resting != test.resting {
-				t.Errorf("one that usually loses %d of 10: resting %v (%v) after %d failed tries", test.usual, resting, rest, test.fails)
-			}
-		})
+		}
 	}
 }
 

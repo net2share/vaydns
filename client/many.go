@@ -107,12 +107,14 @@ const (
 	byChance      = 0.001
 	usualLoss     = 0.1
 	mostLoss      = 0.9
-	// A rest has at least the first time and at most the second one.
+	// A rest is one restPart of the time in which it has not answered while others did, but at least the first time and at most
+	// the second one. After it, there is a try, and if that fails, the next rest. So after an answer, all is as before: in a network
+	// where losses come in bursts, each one is silent for a moment again and again, and must not rest for minutes because of that.
+	// One that has never answered rests for as long as it has been silent, so each rest is twice as long as the last one.
+	restPart         = 8
 	minRest, maxRest = 1 * time.Second, 10 * time.Minute
-	// After it, there are tries until one is answered, or it is less likely than tryChance that all failed
-	// by accident: one that loses many queries also when it works would else get much too long rests. One
-	// that has lost none gets a single try.
-	tryChance = 0.02
+	// When nobody has answered for so long, it was the network or the server, and that time does not count for a rest.
+	outageTime = 30 * time.Second
 	// It is only goodRest while no other one is about as good as it was.
 	goodRest = 1 * time.Minute
 	// Some resolvers give no more answers after too many queries. Google, for example, adds up all
@@ -261,18 +263,17 @@ type judgement struct {
 	better     bool    // whether that has shown that it is better than we thought, see lookGain
 
 	// Since the last answer.
-	since    time.Time  // when it got the first query, or zero
-	rateThen float64    // rate at that time
-	silent   int        // how many overdue queries there were
-	chance   float64    // that this happens although the resolver works
-	isThere  float64    // the same without the refused ones, which show that the resolver is there
-	before   [2]float64 // answers() at that answer
-	usual    [2]float64 // and share
+	since        time.Time  // when it got the first query, or zero
+	rateThen     float64    // rate at that time
+	silent       int        // how many overdue queries there were
+	chance       float64    // that this happens although the resolver works
+	isThere      float64    // the same without the refused ones, which show that the resolver is there
+	before       [2]float64 // answers() at that answer
+	usual        [2]float64 // and share
+	usualRefused float64    // and refused
 
 	resting  bool
 	rest     time.Duration // the present one, or the last one
-	tryLoss  float64       // the chance that all tries since it was over failed by accident, or 0 before the first
-	worksFor time.Time     // since when it has worked again after that
 	loggedAt time.Time     // when the log said last that it does not answer
 	isLogged bool          // whether that is the last thing in the log about it
 
@@ -290,6 +291,10 @@ type resolverMemory struct {
 	list       []Resolver
 	conns      []*manyConn
 	judgements map[resolverKey]*judgement
+
+	// An outage can last longer than a connection.
+	outage    time.Time // when the first query was overdue after which nobody has answered, or zero
+	backSince time.Time // the first answer after the last outage
 }
 
 // resolverKey stands for a resolver and a domain. How good a resolver is depends on both: some
@@ -325,6 +330,7 @@ func (m *resolverMemory) forget() {
 	for key := range m.judgements {
 		m.forgetOne(key)
 	}
+	m.outage, m.backSince = time.Time{}, time.Time{}
 }
 
 // forgetOne forgets a judgement. Only the limit of one that went silent after too many queries stays
@@ -705,7 +711,7 @@ func (c *manyConn) mayLook(w *way, long int, now time.Time) bool {
 	case w.conn == nil, w.isPaused():
 		return false
 	case w.resting:
-		return len(w.waiting) == 0 && (long == 1 || w.longLost == 0) && (w.tryLoss > 0 || now.Sub(w.asked) >= c.breakOf(w, now))
+		return len(w.waiting) == 0 && (long == 1 || w.longLost == 0) && now.Sub(w.asked) >= c.breakOf(w, now)
 	case !w.isKnown(long):
 		return len(w.waiting) == 0 || long == 1 && now.Sub(w.longAsked) > lookPause || !slices.ContainsFunc(c.ways, func(other *way) bool { return other.isKnown(long) && other.works(now) })
 	}
@@ -938,6 +944,9 @@ func (c *manyConn) overdue(a *ask, now time.Time) *dnsQuery {
 		}
 	}
 	wasThere := c.answered.After(a.sent) // the network
+	if !wasThere && c.memory.outage.IsZero() {
+		c.memory.outage = now
+	}
 	switch {
 	case a.denied:
 		w.refused += (1 - w.refused) / refusedUnit
@@ -958,22 +967,24 @@ func (c *manyConn) overdue(a *ask, now time.Time) *dnsQuery {
 		w.longChance *= max(1-w.answers()[0], usualLoss)
 	}
 	if w.resting && c.othersWork(w, now) { // a try after a rest has failed, and that is not the network
-		if w.tryLoss == 0 {
-			w.tryLoss = 1
-		}
-		if w.tryLoss *= min(max(1-w.before[a.long], tryChance), mostLoss); w.tryLoss <= tryChance {
-			c.startRest(w, now)
-		}
+		c.startRest(w, now)
 	}
 	return a.dnsQuery
 }
 
 // startRest is for a resolver that does not answer. The caller holds mu.
 func (c *manyConn) startRest(w *way, now time.Time) {
-	if !w.resting && now.Sub(w.worksFor) > w.rest {
-		w.rest = 0 // the last one was long ago
+	silentSince, part := w.since, time.Duration(restPart)
+	if w.answered.IsZero() { // never
+		part = 1
 	}
-	w.rest, w.tryLoss = min(max(2*w.rest, minRest), maxRest), 0
+	if c.memory.backSince.After(silentSince) {
+		silentSince = c.memory.backSince
+	}
+	w.rest = min(max(now.Sub(silentSince)/part, minRest), maxRest)
+	if w.longLost > 0 && w.longChance < byChance { // see check
+		w.rest = maxRest
+	}
 	if w.conn != nil {
 		if conn, ok := w.conn.PacketConn.(*TLSPacketConn); ok {
 			conn.rest()
@@ -1139,7 +1150,19 @@ func (c *manyConn) gotAnswer(a *ask, size int, now time.Time) {
 	} else {
 		w.usualRTT += time.Duration(float64(w.rtt-w.usualRTT) * (1 - fading(min(now.Sub(w.answered), time.Second), usualFade)))
 	}
-	c.answered = now
+	if silence := now.Sub(c.memory.outage); !c.memory.outage.IsZero() && silence > silentTimeout {
+		if silence > outageTime {
+			c.memory.backSince = now
+		}
+		// While the server is away, a router in front of it can refuse all queries, through all resolvers. If one of them has refused
+		// none, it was not that: a tunnel with little to do is often silent for so long.
+		if !slices.ContainsFunc(c.ways, func(other *way) bool { return other.rtt > 0 && !other.resting && other.refused <= other.usualRefused }) {
+			for _, other := range c.ways {
+				other.refused = other.usualRefused
+			}
+		}
+	}
+	c.answered, c.memory.outage = now, time.Time{}
 	w.newest = max(w.newest, a.number)
 	w.reactions++
 	w.answerRate = w.answerRate*fading(now.Sub(w.answered), answerRateTime) + 1/answerRateTime.Seconds()
@@ -1177,9 +1200,9 @@ func (c *manyConn) gotAnswer(a *ask, size int, now time.Time) {
 		w.since, w.rateThen = now, w.rate
 	}
 	if w.resting {
-		w.resting, w.worksFor, w.refused, w.tryLoss = false, now, 0, 0
+		w.resting, w.refused = false, 0
 	}
-	w.before, w.usual = w.answers(), w.share
+	w.before, w.usual, w.usualRefused = w.answers(), w.share, w.refused
 	w.better = w.cost(1, now) < lookGain*cost
 	if wasKnown && w.failed || w.isLogged {
 		c.say(logger.Infof, "resolver %s answers again", w.name)
