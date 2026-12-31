@@ -3,6 +3,7 @@ package main
 import (
 	"encoding/binary"
 	"encoding/hex"
+	"fmt"
 	"io"
 	"net"
 	"sync/atomic"
@@ -161,6 +162,41 @@ func TestSmallResolverWhenTCPStops(t *testing.T) {
 	truncated, answered = conn.truncated.Load()-truncated, conn.answered.Load()-answered
 	if truncated > 3 || answered < 20 {
 		t.Errorf("%d of %d responses were truncated", truncated, answered)
+	}
+}
+
+// The resolver for large responses stops, and TCP of the other one hangs for a moment, for example because a packet gets lost. The
+// session must go on as soon as TCP works again. Also when the first one comes back.
+func TestSmallResolverWhenTCPHangs(t *testing.T) {
+	for _, test := range []struct {
+		hangs, away time.Duration // away is how long the first one is, or 0 for ever
+		isNew       bool          // whether the other one has not used TCP yet
+	}{
+		{500 * time.Millisecond, 0, false}, {1500 * time.Millisecond, 0, false}, {3 * time.Second, 0, false}, {time.Hour, 4 * time.Second, false},
+		{1500 * time.Millisecond, 0, true}, {4 * time.Second, 0, true},
+	} {
+		t.Run(fmt.Sprintf("hangs %v, away %v, new %v", test.hangs, test.away, test.isNew), func(t *testing.T) {
+			t.Parallel()
+			conn, stream, isStopped, isBlocked := newSmallBesideLarge(t, true)
+			if test.isNew {
+				conn.small.Store(&net.IP{192, 0, 3, 1})
+			}
+			isStopped.Store(true)
+			isBlocked.Store(true)
+			time.AfterFunc(test.hangs, func() { isBlocked.Store(false) })
+			if test.away > 0 {
+				time.AfterFunc(test.away, func() { isStopped.Store(false) })
+			}
+			start := time.Now()
+			for range 3 {
+				if err := roundTrip(stream, 5000); err != nil {
+					t.Fatalf("after %v: %v", time.Since(start), err)
+				}
+			}
+			if d := time.Since(start); d > 18*time.Second { // the session would end after 20 s
+				t.Errorf("the data needed %v", d)
+			}
+		})
 	}
 }
 

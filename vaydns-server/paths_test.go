@@ -521,8 +521,12 @@ func TestClientPathsTCPStops(t *testing.T) {
 	queries, _ := newTestTCPQueries(t, 10, time.Minute)
 	paths := newClientPaths(queries)
 	now := time.Unix(1e9, 0)
+	isInUse := false // the third network, for full-size responses
 	works := func(what string, id turbotunnel.ClientID, network int, expected bool) {
 		t.Helper()
+		if isInUse {
+			askFullSize(paths, id, addrIn(3), now)
+		}
 		if _, isSmall, canUseTCP := paths.small(id, addrIn(network), false, now); !isSmall || canUseTCP != expected {
 			t.Errorf("%s: always small %v, can use TCP %v", what, isSmall, canUseTCP)
 		}
@@ -546,7 +550,7 @@ func TestClientPathsTCPStops(t *testing.T) {
 	}
 	arrives(1)
 
-	paths.full(id, addrIn(3), now)
+	isInUse = true
 	for range 5 {
 		tell(id, 1)
 		tell(id, 1)
@@ -578,8 +582,72 @@ func TestClientPathsTCPStops(t *testing.T) {
 	tell(id, 1)
 	now = now.Add(2 * noTCPDelay)
 	works("no query over TCP", id, 1, false)
+	isInUse = false
 	paths.get(id, func(path *clientPath) { path.of(addrIn(3)).fullSize = now.Add(-tcpWorksTime) })
 	works("the other network is not in use any more", id, 1, true)
+}
+
+// askFullSize sends as many queries for full-size responses as a network needs to count as one that works.
+func askFullSize(paths *clientPaths, id turbotunnel.ClientID, addr net.Addr, now time.Time) {
+	for range fewFullSize {
+		paths.full(id, addr, now)
+	}
+}
+
+// While TCP does not work for a network, the data waits for another one. But that one has to be there: if it has failed, the
+// session would end without data.
+func TestClientPathsOtherNetworkFails(t *testing.T) {
+	const id = turbotunnel.ClientID("ab")
+	large, small := addrIn(1), addrIn(2)
+	for _, test := range []struct {
+		name       string
+		pause      time.Duration // between two questions for smaller responses
+		n          int           // how many there are
+		largeEvery int           // after how many of them there is one for a full-size response, or 0
+		repeated   bool          // whether the resolver repeats an old question by itself
+		canUseTCP  bool          // after that
+	}{
+		{"both are asked", 10 * time.Millisecond, 500, 1, false, false},
+		{"most go to the one with errors, because it is quick", 5 * time.Millisecond, 1000, 40, false, false},
+		{"it has just stopped", 50 * time.Millisecond, 35, 0, false, false},
+		{"it has failed", 100 * time.Millisecond, 25, 0, false, true},
+		{"it has failed, but gets a query now and then", 100 * time.Millisecond, 45, 10, false, true},
+		{"an idle client asks both", 10 * time.Second, 5, 1, false, false},
+		{"a quiet client asks the other one more rarely", 2 * time.Second, 25, 3, false, false},
+		{"the resolver repeats a question of an idle client", 100 * time.Millisecond, 25, 0, true, false},
+		{"after an outage", 45 * time.Second, 1, 0, false, false},
+	} {
+		queries, _ := newTestTCPQueries(t, 10, time.Minute)
+		paths := newClientPaths(queries)
+		now := time.Unix(1e9, 0)
+		askFullSize(paths, id, large, now)
+		queries.networks.Set(networkOf(small), true, tcpWorksTime)
+		paths.toldNetwork(id, small, now)
+		paths.toldNetwork(id, small, now)
+		now = now.Add(noTCPDelay + time.Millisecond)
+		askFullSize(paths, id, large, now)
+		if _, _, canUseTCP := paths.small(id, small, false, now); canUseTCP {
+			t.Errorf("%s: TCP does not work, but is used", test.name)
+		}
+		canUseTCP := false
+		for i := range test.n {
+			now = now.Add(test.pause)
+			if test.largeEvery > 0 && i%test.largeEvery == 0 {
+				paths.full(id, large, now)
+			}
+			_, _, canUseTCP = paths.small(id, small, test.repeated, now)
+		}
+		if canUseTCP != test.canUseTCP {
+			t.Errorf("%s: can use TCP %v, expected %v", test.name, canUseTCP, test.canUseTCP)
+		}
+		askFullSize(paths, id, large, now)
+		if now.Sub(time.Unix(1e9, 0)) > clientTryTime {
+			continue // time for the next try
+		}
+		if _, _, canUseTCP := paths.small(id, small, false, now); canUseTCP {
+			t.Errorf("%s: the other network is there again, but TCP is used, which does not work", test.name)
+		}
+	}
 }
 
 // If a network of the client asks for full-size responses, all others that have not used TCP yet are
@@ -598,9 +666,14 @@ func TestClientPathsTryNew(t *testing.T) {
 	}
 	try("the first network", id, 1, true)
 	try("it again", id, 1, false)
+	for range 2 * manySmall {
+		paths.small(id, addrIn(1), false, now)
+	}
+	now = now.Add(2 * max(fullSizeGone, lastWayTryTime))
+	try("it again after some seconds, without any that asks for full size", id, 1, false)
 	try("the second network", id, 2, true)
 
-	paths.full(id, addrIn(20), now)
+	askFullSize(paths, id, addrIn(20), now)
 	now = now.Add(clientTryTime)
 	try("with one that asks for full size", id, 3, true)
 	try("another one after it", id, 4, false)
@@ -612,6 +685,31 @@ func TestClientPathsTryNew(t *testing.T) {
 	try("another one after that", id, 6, false)
 	paths.arrived(id, addrIn(4))
 	try("after a query over TCP", id, 6, true)
+
+	// Without the one that asks for full size, each network is tried once a minute, but not more often.
+	now = now.Add(2 * fullSizeGone)
+	try("almost at once", id, 7, false)
+	for range manySmall {
+		paths.small(id, addrIn(8), false, now)
+	}
+	try("after the one for full size has failed", id, 7, true)
+	try("it again", id, 7, false)
+	for i := range 3 {
+		now = now.Add(lastWayTryTime - time.Millisecond)
+		try("too early, although another network has asked for it", id, 7, false)
+		now = now.Add(time.Millisecond)
+		try("one of the networks again", id, 7+i, true)
+		try("another one after it", id, 7, false)
+	}
+	askFullSize(paths, id, addrIn(20), now)
+	now = now.Add(lastWayTryTime)
+	try("the one for full size is there again", id, 7, false)
+	paths.tcp = nil
+	for range manySmall {
+		paths.small(id, addrIn(8), false, now.Add(2*fullSizeGone))
+	}
+	now = now.Add(2 * fullSizeGone)
+	try("it has failed, but the server does not listen for TCP", id, 7, false)
 	paths = newClientPaths(nil)
 	try("the server does not listen for TCP", id, 1, false)
 }
