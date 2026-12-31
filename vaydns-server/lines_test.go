@@ -530,7 +530,7 @@ func TestSendLoopAndLines(t *testing.T) {
 		if _, useless := check(segment(20, room)); !useless {
 			t.Error("a segment that waits is not useless")
 		}
-		for range 10 {
+		for range 3 { // after that, it goes alone
 			time.Sleep(time.Second)
 			check(segment(0, room))
 			l.ToFront(segment(0, room))
@@ -570,6 +570,44 @@ func TestLostPacketWhileQueryWaits(t *testing.T) {
 		time.AfterFunc(20*time.Millisecond, func() { lost <- kcpSegment(7, kcp.IKCP_CMD_PUSH, 5, 0, 100) })
 		if data, _ := c.poll(30 * time.Millisecond); len(data) != 1 || numberOf(data[0]) != 5 {
 			t.Errorf("%d answers with data after 30 ms, expected the lost packet", len(data))
+		}
+	})
+}
+
+// Something on the way may drop every response with a certain packet, for example a filter. After a few times, that packet goes alone, so
+// that the others arrive.
+func TestLostOftenGoesAlone(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		c := newMissingTest(t)
+		lost := make(chan []byte, 8)
+		l := &sessionLine{Line: line.ForServer(), lost: lost}
+		c.table.lines.Store(sessionAddr{missingID, 7}, l)
+		c.table.lost.Store(missingID, lost)
+		segment := func(sn uint32) []byte { return kcpSegment(7, kcp.IKCP_CMD_PUSH, sn, 0, 50) }
+		numbers := func(answer []byte) (numbers []uint32) {
+			for len(answer) >= 2 {
+				n := 2 + int(binary.BigEndian.Uint16(answer))
+				numbers = append(numbers, numberOf(answer[:n]))
+				answer = answer[n:]
+			}
+			return numbers
+		}
+		l.Check(segment(0), time.Now(), time.Second, true)
+		for i := range uint32(8) {
+			// Another lost one goes before it, and a new one after it.
+			other, after := 100+i, 200+i
+			lost <- segment(other)
+			lost <- segment(0)
+			c.ttConn.WriteTo(segment(after), missingID)
+			expected := [][]uint32{{other, 0, after}}
+			if i >= 4 {
+				expected = [][]uint32{{other}, {0}, {after}}
+			}
+			for _, expected := range expected {
+				if data, _ := c.poll(time.Millisecond); len(data) != 1 || !slices.Equal(numbers(data[0]), expected) {
+					t.Fatalf("when it has left %d times: %d answers with data, expected one with %d", i, len(data), expected)
+				}
+			}
 		}
 	})
 }
