@@ -9,13 +9,12 @@ The server acts as an authoritative nameserver, so you need a domain with an NS 
 | Type | Name            | Value           |
 | ---- | --------------- | --------------- |
 | A    | tns.example.com | 203.0.113.2     |
-| AAAA | tns.example.com | 2001:db8::2     |
 | NS   | t.example.com   | tns.example.com |
 
 - `tns` is the glue record pointing to your server's IP
 - `t` is the tunnel subdomain (keep it short to maximize payload space)
 - `tns` must **not** be a subdomain of `t`
-- Leave out the AAAA record if your server has no IPv6 address.
+- Normally, `tns` should have no AAAA record, see [IPv6](#ipv6).
 - Some networks silently drop DNS messages that contain certain words, for example names of well-known programs. With such a word in the domain, the tunnel does not work there. Choose a neutral one.
 
 Queries for `*.t.example.com` will now be forwarded to your tunnel server.
@@ -41,7 +40,17 @@ If another program on the machine uses TCP port 53, add `-tcp none`, and leave `
 
 ## A server with several IP addresses
 
-If the DNS record of the tunnel points to an address that is not the main one of the server, name it, for example `-udp 203.0.113.7:53`. With only `:53`, the answers can come from the main address, and resolvers ignore them. Then no client connects, although queries arrive.
+If the DNS record of the tunnel points to an address that is not the main one of the server, name it, for example `-udp 203.0.113.7:53`. With only `:53`, the answers can come from the main address, and resolvers ignore them. Then no client connects, although queries arrive. The rules for [port 53](#port-53) above avoid this as well.
+
+## IPv6
+
+Normally, leave out an AAAA record for `tns`. Public resolvers reach the server over IPv4. If there is an AAAA record, they send a part of the queries over IPv6, about half of them in one of our tests. If the server does not answer there, these queries are lost, and the tunnel is slow or fails now and then.
+
+If you want an AAAA record, all of this must be right:
+
+- `-udp` names no IPv4 address. With `-udp 203.0.113.2:53`, the server does not listen on IPv6. With `-udp :53`, it listens on both.
+- Port 53 is open for IPv6 too: in the firewall, and in the rules above if you use them.
+- The server answers from the address in the record. With `-udp :53` and several IPv6 addresses, it can answer from another one, and resolvers ignore that. The rules above avoid this.
 
 ## Several domains
 
