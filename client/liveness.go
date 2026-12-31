@@ -96,6 +96,7 @@ type liveness struct {
 	// writing is held from the check for room in the queue until the packet is in it, because KCP and the timers of held copies
 	// write at the same time. A packet that is lost there after line has counted it would be waited for.
 	writing sync.Mutex
+	acks    ackList
 
 	datagrams atomic.Bool // whether queries are sent over UDP, for skipLateTime
 
@@ -450,11 +451,22 @@ func lastSegment(p []byte, cmd byte) (last []byte) {
 
 // WriteTo is called by KCP, and remembers the data for again.
 func (c livePacketConn) WriteTo(p []byte, addr net.Addr) (int, error) {
+	c.acks.note(p)
+	return c.write(p, addr)
+}
+
+// write is for packets of KCP and for copies of older ones.
+func (c livePacketConn) write(p []byte, addr net.Addr) (int, error) {
 	if len(p) >= kcp.IKCP_OVERHEAD {
 		c.writing.Lock()
 		defer c.writing.Unlock()
 		isEmpty := true // without the queue
 		if dns, ok := c.PacketConn.(*DNSPacketConn); ok {
+			if c.acks.add(p) {
+				c.stuck.send(p, time.Now())
+				noteTaken(dns.acksWait)
+				return len(p), nil
+			}
 			queue := dns.OutgoingQueue(addr)
 			if len(queue) == cap(queue) && dns.drops {
 				return len(p), nil // it would be lost there, and KCP sends it again
@@ -465,7 +477,7 @@ func (c livePacketConn) WriteTo(p []byte, addr net.Addr) (int, error) {
 			return len(p), nil
 		} else if wait > 0 {
 			later := line.Later(p, wait)
-			time.AfterFunc(wait, func() { c.WriteTo(later, addr) })
+			time.AfterFunc(wait, func() { c.write(later, addr) })
 			return len(p), nil
 		}
 		if number, again := c.stuck.send(p, time.Now()); again {
@@ -542,7 +554,7 @@ func (c livePacketConn) repeat(number uint32, addr net.Addr) {
 			return
 		}
 		if p != nil {
-			c.WriteTo(p, addr)
+			c.write(p, addr)
 		}
 		c.repeat(number, addr)
 	})

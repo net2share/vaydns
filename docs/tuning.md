@@ -4,7 +4,7 @@ The defaults suit most networks. This page is for those where something is slow,
 
 ## Websites load slowly beside a download
 
-First update the server to v0.4.1 or later. It prepares only as much of a download as can leave soon, so that small requests get in between. No client has to change anything. In our tests, with a server 100 ms away and one download running:
+First update the server to v0.4.1 or later. It prepares only as much of a download as can leave soon, so that small requests get in between, with clients of all versions. Update the clients as well: with few queries per second, their acknowledgements then no longer keep a new request waiting. In our tests, with a server 100 ms away and one download running:
 
 | Queries per second that the resolver takes | A small request, v0.4.0 / v0.4.1 | The download, v0.4.0 / v0.4.1 |
 |---|---|---|
