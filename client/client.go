@@ -277,8 +277,9 @@ type TunnelServer struct {
 	// unlimited).
 	MaxNumLabels int
 
-	// RPS limits outgoing DNS queries per second (default: 0 or less = unlimited). The
-	// queries go out evenly. A fraction is left out, and the most is 100,000.
+	// RPS limits outgoing DNS queries per second, for all resolvers of the tunnel together (default:
+	// 0 or less = unlimited). The queries go out evenly. A fraction is left out, and the most is
+	// 100,000.
 	RPS float64
 
 	// RecordType selects the DNS record type for downstream data.
@@ -417,6 +418,16 @@ type Tunnel struct {
 	Resolver     Resolver
 	TunnelServer TunnelServer
 
+	// Resolvers, if set, are used together for one session. Then Resolver must be empty. The tunnel
+	// connects if any one of them works, and when one fails, the streams stay open. Those that answer
+	// fast and lose little get the queries. RPS is the limit for all together. SetResolvers changes
+	// the list during the session.
+	//
+	// Two are the same if ResolverType and ResolverAddr are equal; the second one is ignored. The same
+	// resolver over UDP and DoH, for example, counts as two. With UDP or TCP in the list, everybody on
+	// the way can see the tunnel domain, also if the others are encrypted.
+	Resolvers []Resolver
+
 	// OnState, if set, is called when a session begins, with StateConnected and nil, and
 	// with StateDisconnected and the reason when it has ended and after each attempt to
 	// connect that has failed. For an attempt, the reason is the *ConnectError that Connect
@@ -498,6 +509,7 @@ type Tunnel struct {
 	warned          []string                       // the warnings about settings that have been logged
 	setMTU, usedMTU int                            // TunnelServer.MTU before and after InitiateKCPConn has replaced it
 	fingerprints    map[[2]string]*fingerprintList // by the ResolverAddr and Fingerprints of the resolver
+	memory          resolverMemory                 // about each of Resolvers
 }
 
 // transport is the connection to the resolver, with the DNS encoding on top.
@@ -508,6 +520,7 @@ type transport struct {
 	resolverConn  net.PacketConn
 	dnsPacketConn *DNSPacketConn
 	cancel        context.CancelFunc // ends the context of resolverConn, or nil
+	atOnce        bool               // whether not to wait until one of Resolvers is open
 }
 
 // errClosed is the error of calls that Close has ended.
@@ -710,15 +723,25 @@ func (t *Tunnel) openResolver(ctx context.Context, tr *transport) error {
 	if stats == nil {
 		stats, isAnswer = &ForgedStats{log: t.logger(), path: new(pathStats)}, new(answerFilter)
 	}
-	conn, addr, err := r.connect(ctx, connectOptions{
+	o := connectOptions{
 		queueSize:    t.effectivePacketQueueSize(),
+		window:       t.effectiveKCPWindowSize(),
 		overflowMode: t.effectiveQueueOverflowMode(),
 		forgedStats:  stats,
 		isAnswer:     isAnswer,
 		dohLimit:     t.dohLimit,
 		tcpLimit:     t.tcpLimit,
 		fingerprints: t.fingerprintList,
-	})
+	}
+	if memory := t.ownMemory(); memory.isSet() {
+		conn, err := openMany(ctx, memory, t.TunnelServer.Addr.String(), o, tr.atOnce)
+		if err != nil {
+			return err
+		}
+		tr.resolverConn, tr.remoteAddr, tr.forgedStats, tr.isAnswer = conn, turbotunnel.DummyAddr{}, stats, isAnswer
+		return nil
+	}
+	conn, addr, err := r.connect(ctx, o)
 	if err != nil {
 		return err
 	}
@@ -783,6 +806,7 @@ func (t *Tunnel) forgetLimits() {
 	for url, limit := range t.dohLimits {
 		t.dohLimits[url] = limit.forget()
 	}
+	t.memory.forget()
 }
 
 // connect opens the connection to the resolver, and returns it with the address for its

@@ -2,11 +2,35 @@
 
 The client reaches the server through a DNS resolver. Resolvers differ in what they let through, and some networks filter as well. This page says what is known about them, and which settings help.
 
+## Several resolvers
+
+Give the flags as often as you like, also mixed. The client uses all these resolvers together, for one session. This is for reliability first: the speed is usually from a little below to well above that of the best one alone. Up to v0.4.0, `-udp A -udp B` used only the last one:
+
+```sh
+./vaydns-client -udp 8.8.8.8:53 -udp 1.1.1.1:53 -dot dns.quad9.net:853 \
+  -pubkey-file server.pub -domain t.example.com -listen 127.0.0.1:7000
+```
+
+- **If one fails,** the others go on, and open connections stay open. The client starts if any one of them works.
+- **The good ones get the queries.** The client sees how long the answers take and how many are missing or forged. One that is slow or loses much gets little or nothing while there are better ones.
+- **One that does not answer** gets a rest: a second at first, then twice as long each time, up to 10 minutes. After each rest, the client tries it with one query, or a few if it often loses some. If all others are much worse, a rest is at most a minute long, and if no other one works, a few seconds.
+- **Use different providers.** All addresses and all ways of one provider can have a limit in common. Google, for example, adds up all queries for a registered domain, from all clients and to all of its addresses. So `-udp 8.8.8.8:53 -udp 8.8.4.4:53` can be faster than one of them, but reaches that limit sooner, and then both are silent for a long time. Use `-rps 700` with them, the same as with one of them, because it is for all resolvers together, see [Limits of public resolvers](#limits-of-public-resolvers).
+- **After many queries and a long silence,** the client takes it for such a limit. Those that went silent together then get at most 60 % of the queries per second that they had before, for 10 minutes, or longer if it happens again.
+- **Speed:** with two or more good ones over `-udp`, uploads gain most, and each resolver gets fewer queries at a time than it would get alone. `-tcp`, `-dot` and `-udp-shared-socket` can have many more queries under way, so a second one hardly makes them faster. In a simulated network, two with `-udp-shared-socket` were up to 20 % slower than the nearer one alone. When there is little to do, the client sends about as many queries as with one resolver. `-rps` is the limit for all of them together. If one of them needs it, as Google does, it also holds back the others, although they could take more.
+- **With much loss on all of them** (simulated, 20 to 40 % in each direction), downloads gain most, but small requests can take up to a quarter longer than over the best one alone.
+- **Hiding the domain:** one `-udp` or `-tcp` in the list is enough to show it to everybody on the way, whatever the others are. List only `-doh` and `-dot` to hide it. The resolvers themselves always see it. The client never uses a resolver, or a way to it, that is not in the list.
+- **The same resolver by several ways,** such as `-udp 8.8.8.8:53 -doh https://8.8.8.8/dns-query`, counts as several, and each is judged by itself. So the client also finds out which way works best.
+- **All have to take the same names.** One that takes only [short names](#resolvers-that-take-only-short-names) is not used. The log says so, or only that it does not answer, if it has not got a short query yet. If you need it, try `-max-qname-len 61`, which is for all of them. [Long names](#faster-uploads-with-long-names) are worth a try if at least one of them takes them: the others then hardly help with uploads, but still with downloads and small requests. But if the only one that takes them fails, the others cannot carry the tunnel alone, and it stands still. So use long names only if at least two take them, or if speed matters more to you.
+- **One that loses all large answers** is used only if the others fail, and the log says so. A smaller [`-mtu`](tuning.md#payload-sizes) on the server helps then.
+- **One that asks the server only for small answers** (at most 512 bytes) can slow down the others, and when those stop, the session can end. This happens only if the server cannot tell the resolvers apart: before v0.4.1, or behind a DNS router or forwarder that asks it from one address.
+
+The log says when a resolver works. When one gets a rest and answers again, it says so at most once in 10 minutes, or if the rest gets as long as a minute.
+
 ## Limits of public resolvers
 
 A public resolver may stop answering when it gets too many queries. In our tests over UDP, Google (`8.8.8.8`) then gave no answers for a domain for about 15 minutes. That happened several times, after about a minute with around 1,000 queries per second; another time, the same rate went well for 2.5 minutes. All users of the domain count together, but other domains on the same server go on. One busy client on a fast line can be enough.
 
-If this happens, use another resolver for that time. To avoid it, try `-rps 700`: with one client, Google kept answering for the 4 minutes of our test. Uploads took twice as long, and downloads were as fast as before. `-rps` counts for each client, so with several busy users, choose a smaller number or use several resolvers. Quad9 also stopped answering for a while. More `-udp-workers` can make a tunnel faster when the resolver is far away, but it also reaches such a limit sooner.
+If this happens, use another resolver for that time. To avoid it, try `-rps 700`: with one client, Google kept answering for the 4 minutes of our test. Uploads took twice as long, and downloads were as fast as before. `-rps` counts for each client, so with several busy users, choose a smaller number or use resolvers of several providers. Quad9 also stopped answering for a while. More `-udp-workers` can make a tunnel faster when the resolver is far away, but it also reaches such a limit sooner.
 
 ## Resolvers that take only short names
 

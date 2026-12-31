@@ -495,6 +495,7 @@ func (t *Tunnel) shareLink(use linkUse) (*link, error) {
 			t.mu.Unlock()
 			return nil, err
 		}
+		t.memory.set(settings.Resolvers)
 		l = newLink(settings)
 		if use == useListenAndServe {
 			l.hint = settings.TunnelServer.whatToCheck()
@@ -864,6 +865,9 @@ func (l *link) tryConnect(a *attempt) (s *session, what string, delay time.Durat
 		tr.cancel = cancel
 		l.transportDelay = minDelay
 		l.setTransport(tr)
+		if connecting.Err() != nil { // by newResolvers, which has not seen tr
+			tr.dnsPacketConn.leave()
+		}
 	}
 	l.tries++
 	s, err := t.createSession(connecting, &l.tr, l.mtu, func(path *pathStats, live *liveness) {

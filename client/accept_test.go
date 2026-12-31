@@ -2,6 +2,7 @@ package client
 
 import (
 	"net"
+	"sync"
 	"testing"
 	"time"
 
@@ -30,6 +31,32 @@ func TestReservedFiles(t *testing.T) {
 	tr := &transport{resolverConn: &TLSPacketConn{}}
 	if n := tr.reservedFiles(1000); n != 16 {
 		t.Errorf("with a DoT connection: got %d, expected 16", n)
+	}
+}
+
+// severalConns returns a manyConn with these connections, and with a resolver that is not open.
+func severalConns(conns ...net.PacketConn) *manyConn {
+	c := &manyConn{mu: new(sync.Mutex), ways: []*way{{}}}
+	for _, conn := range conns {
+		c.ways = append(c.ways, &way{conn: &wayConn{PacketConn: conn}})
+	}
+	return c
+}
+
+// With several resolvers, the UDP workers of all of them need files.
+func TestReservedFilesSeveral(t *testing.T) {
+	first, second := &UDPPacketConn{numWorkers: 100}, &UDPPacketConn{numWorkers: 20}
+	first.sockets.Store(30)
+	second.sockets.Store(5)
+	tr := &transport{resolverConn: severalConns(first, &TLSPacketConn{}, second)}
+	for locals, expected := range map[int]int{0: 16 - 35, 50: 50 - 35, 1000: 120 - 35} {
+		if n := tr.reservedFiles(locals); n != expected {
+			t.Errorf("with %d local connections: got %d, expected %d", locals, n, expected)
+		}
+	}
+	tr = &transport{resolverConn: severalConns(&TLSPacketConn{})}
+	if n := tr.reservedFiles(1000); n != 16 {
+		t.Errorf("without UDP: got %d, expected 16", n)
 	}
 }
 

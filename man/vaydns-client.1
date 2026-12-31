@@ -50,14 +50,35 @@ Open connections then end with an error.
 .
 .Ss TRANSPORT
 .
-You must use exactly one of the
+You must use at least one of the
 .Fl doh ,
 .Fl dot ,
 .Fl tcp ,
 or
 .Fl udp
 options,
-to specify what form of DNS to use:
+to specify what form of DNS to use.
+If there are several, of the same or of different kinds,
+the client uses all these resolvers together for one session.
+It starts if any one of them works, and goes on when one fails.
+A resolver that is slow or loses many queries gets few or none while there are better ones,
+and one that does not answer is tried again with growing pauses.
+The same resolver in two ways, for example with
+.Fl udp
+and
+.Fl doh ,
+counts as two.
+.Pp
+With
+.Fl udp
+or
+.Fl tcp ,
+everybody on the way can see the tunnel domain,
+also if other resolvers in the list are encrypted.
+To hide it, use only
+.Fl doh
+and
+.Fl dot .
 .
 .Bl -tag
 .
@@ -258,6 +279,7 @@ also after a pause, an outage or a new session.
 After an outage, it can be more for a moment over DoH, DoT and TCP.
 A fraction is left out, and the most is 100000.
 Useful for resolvers that block clients above a limit.
+It is for all resolvers together.
 In our tests, Google stopped answering for a domain for about 15 minutes
 after about a minute with around 1,000 queries per second,
 from all users of the domain together.

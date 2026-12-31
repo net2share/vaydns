@@ -119,8 +119,20 @@ func (rl *RateLimiter) wait(closed <-chan struct{}) { rl.pass(closed, true) }
 // ready waits until a query may pass, and does not count one.
 func (rl *RateLimiter) ready(closed <-chan struct{}) { rl.pass(closed, false) }
 
-// pass waits for two things: the even flow, which has a gap between two queries, and the
-// window, which has gone by since the oldest of those in sent, so that no window has more.
+// reserve counts a query that passes as soon as the limit allows it, and returns after which time that is. Those
+// that call Wait after it have to wait for that, so a copy has its turn also while there is always more to send.
+func (rl *RateLimiter) reserve() time.Duration {
+	if rl == nil {
+		return 0
+	}
+	rl.mu.Lock()
+	defer rl.mu.Unlock()
+	now := time.Now()
+	wait := max(rl.left(now), 0)
+	rl.count(now.Add(wait))
+	return wait
+}
+
 func (rl *RateLimiter) pass(closed <-chan struct{}, count bool) {
 	if rl == nil {
 		return
@@ -128,31 +140,42 @@ func (rl *RateLimiter) pass(closed <-chan struct{}, count bool) {
 	for {
 		rl.mu.Lock()
 		now := time.Now()
-		// After a full window, there are no queries at once: else they would come in each
-		// second again, with nothing between them.
-		if free := rl.sent[rl.next].Add(rl.window); free.After(now) && free.After(rl.due) {
-			rl.due = free
-		}
-		left := rl.due.Sub(now)
-		if left <= 0 {
-			if count {
-				if earliest := now.Add(-rl.credit); rl.due.Before(earliest) {
-					rl.due = earliest
-				}
-				rl.due = rl.due.Add(rl.gap)
-				rl.sent[rl.next] = now
-				rl.next = (rl.next + 1) % len(rl.sent)
-			}
-			rl.mu.Unlock()
-			return
+		left := rl.left(now)
+		if left <= 0 && count {
+			rl.count(now)
 		}
 		rl.mu.Unlock()
+		if left <= 0 {
+			return
+		}
 		select {
 		case <-closed:
 			return
 		case <-time.After(left):
 		}
 	}
+}
+
+// left returns how long it takes until a query may pass. There are two things to wait for: the even flow,
+// which has a gap between two queries, and the window, which has gone by since the oldest of those in sent,
+// so that no window has more. The caller holds mu, also for count.
+func (rl *RateLimiter) left(now time.Time) time.Duration {
+	// After a full window, there are no queries at once: else they would come in each
+	// second again, with nothing between them.
+	if free := rl.sent[rl.next].Add(rl.window); free.After(now) && free.After(rl.due) {
+		rl.due = free
+	}
+	return rl.due.Sub(now)
+}
+
+// count notes a query that passes at this time.
+func (rl *RateLimiter) count(at time.Time) {
+	if earliest := at.Add(-rl.credit); rl.due.Before(earliest) {
+		rl.due = earliest
+	}
+	rl.due = rl.due.Add(rl.gap)
+	rl.sent[rl.next] = at
+	rl.next = (rl.next + 1) % len(rl.sent)
 }
 
 // ForgedStats tracks forged DNS response counters. It is shared between
@@ -290,6 +313,7 @@ type DNSPacketConn struct {
 // dnsTransport exchanges the DNS messages with the resolver at addr.
 type dnsTransport struct {
 	net.PacketConn
+	left    atomic.Bool // see leave
 	addr    net.Addr
 	answers atomic.Int64 // of the tunnel server, for Reset
 	known   *knownSession
@@ -408,11 +432,20 @@ func (c *DNSPacketConn) replace(transport net.PacketConn, addr net.Addr, known *
 	go c.receive(tr)
 }
 
-// shareLimiter gives the rate limiter to a transport that can send a query twice.
+// shareLimiter gives the rate limiter to a transport that can send a query twice, or to several resolvers.
 func (c *DNSPacketConn) shareLimiter(transport net.PacketConn) {
-	if doh, ok := transport.(*HTTPPacketConn); ok {
-		doh.limiter.Store(c.rateLimiter)
+	switch transport := transport.(type) {
+	case *HTTPPacketConn:
+		transport.limiter.Store(c.rateLimiter)
+	case *manyConn:
+		transport.useFor(c.rateLimiter)
 	}
+}
+
+// leave sends nothing more over the current transport. The next one replaces it soon.
+func (c *DNSPacketConn) leave() {
+	tr, _ := c.currentTransport()
+	tr.left.Store(true)
 }
 
 // sendFirst sends p before the packets in the queue, however full that is, and does not
@@ -868,6 +901,13 @@ func (c *DNSPacketConn) send(transport net.PacketConn, p []byte, addr net.Addr) 
 
 	c.queries.sent.Add(1)
 	if isKnown {
+		if tr.left.Load() {
+			return nil
+		}
+		if many, ok := tr.PacketConn.(*manyConn); ok {
+			_, err = many.writeQuery(buf, kcpcheck.Valid(p) && lastSegment(p, kcp.IKCP_CMD_PUSH) != nil)
+			return err
+		}
 		tr.filling.sent(tr.answers.Load())
 	}
 	_, err = transport.WriteTo(buf, addr)
@@ -952,8 +992,13 @@ func (f *filling) sent(answers int64) {
 // out the size from the form of the queries, and with other record types than TXT, that is how it knows
 // those of a client.
 func (c *DNSPacketConn) fills(tr *dnsTransport) bool {
-	return tr.filling.on && overUDP(tr.PacketConn) && c.rrType == dns.RRTypeTXT &&
-		len(c.clientID) == turbotunnel.DefaultClientIDSize // in dnstt mode, it has 8 bytes
+	if c.rrType != dns.RRTypeTXT || len(c.clientID) != turbotunnel.DefaultClientIDSize { // in dnstt mode, it has 8 bytes
+		return false
+	}
+	if many, ok := tr.PacketConn.(*manyConn); ok {
+		return many.fills()
+	}
+	return tr.filling.on && overUDP(tr.PacketConn)
 }
 
 // fillMark is the length of a packet that never fits into a query, so servers ignore it and all after it.

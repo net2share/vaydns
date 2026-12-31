@@ -1,10 +1,10 @@
 # Client flags
 
-The flags `-domain`, `-listen`, one for the server's key and one for the [transport](#transport) are always needed. All others have a default.
+The flags `-domain`, `-listen`, one for the server's key and at least one for the [transport](#transport) are always needed. All others have a default.
 
 ## Transport
 
-Choose one of these:
+Choose one of these, or [several](resolvers.md#several-resolvers):
 
 | Flag | DNS over | Encrypted | Use it when |
 | ---- | -------- | --------- | ----------- |
@@ -12,6 +12,8 @@ Choose one of these:
 | `-dot ADDR` | TLS | yes | DoH is blocked. DoT has a port of its own, 853, so it is easy to block as well. |
 | `-udp ADDR` | UDP | no | DoH and DoT are blocked, or nobody has to be kept from seeing the tunnel. Nearly every resolver offers it. |
 | `-tcp ADDR` | TCP | no | DoH and DoT are blocked, and UDP to port 53 is blocked, forged or throttled. |
+
+**With `-udp` or `-tcp`, everybody on the way can see the tunnel domain.** That is also so if you use [several resolvers](resolvers.md#several-resolvers) and others in the list are encrypted. If you want to hide the domain on the way, use only `-doh` and `-dot`.
 
 `-tcp` is no protection from a censor: the queries can be read and recognised as easily as with `-udp`. It only helps where a network treats TCP differently. Not all resolvers offer DNS over TCP; the log says if there is no answer. In some networks, a TCP connection to port 53 opens, but no data gets through. Then use `-dot`, `-doh` or `-udp`.
 
@@ -55,7 +57,8 @@ There is nothing to set for this. The times are those with the default `-idle-ti
 
 | What happens | What the client does |
 | ------------ | -------------------- |
-| The network or the resolver fails for up to about 17 seconds | It keeps the session, and open connections go on. |
+| One of [several resolvers](resolvers.md#several-resolvers) fails | It uses the others. |
+| The network or the only resolver fails for up to about 17 seconds | It keeps the session, and open connections go on. |
 | The outage is longer | It tries again until it has a new session. Open connections end with an error, so a program does not take a part of a file for all of it. |
 | The server was started again | It connects again after 3 to 5 seconds. Open connections end. |
 | A connection to the resolver is dead, hangs while it is opened, or allows only a few queries | It opens another one, or [uses several](#transport). |
@@ -63,7 +66,7 @@ There is nothing to set for this. The times are those with the default `-idle-ti
 | A TLS handshake fails | It tries [another fingerprint](#tls-fingerprinting). |
 | The server uses client IDs of 2 bytes, as before v0.3.0 | It uses them too, see [Client IDs](upgrading.md#client-ids). |
 
-This is so since v0.3.0. With an older server, the client notices a restart only after 15 seconds, and fewer connections survive an outage.
+Except for the first line, this is so since v0.3.0. With an older server, the client notices a restart only after 15 seconds, and fewer connections survive an outage.
 
 ## UDP
 
@@ -106,7 +109,7 @@ Lower values make uploads slower, but work with more resolvers, see [Resolvers t
 
 | Flag               | Description                                                | Default         |
 | ------------------ | ---------------------------------------------------------- | --------------- |
-| `-rps N`           | Rate limit outgoing DNS queries per second (0 = unlimited), see [below](#limiting-the-queries) | `0`             |
+| `-rps N`           | Rate limit outgoing DNS queries per second (0 = unlimited), for all resolvers together, see [below](#limiting-the-queries) | `0`             |
 | `-dnstt-compat`    | [Deprecated](upgrading.md#moving-to-v05). Use original dnstt wire format (8-byte ClientID, padding prefixes). Also changes some defaults, see [dnstt compatibility](upgrading.md#what--dnstt-compat-changes). | `false`         |
 | `-clientid-size N` | [Deprecated](upgrading.md#moving-to-v05), but works as before in v0.4. ClientID size in bytes. Normally, leave it out: `0` means 4, or 2 if the server does not understand 4, as before v0.3.0 (see [Client IDs](upgrading.md#client-ids)). No effect with `-dnstt-compat`. | `0`             |
 | `-record-type TYPE` | DNS record type for downstream data: `txt`, `null`, `cname`, `a`, `aaaa`, `mx`, `ns`, `srv`, `caa`, `private`, `https`, `ptr`, or a number from `65280` to `65534`. Servers since v0.4.0 answer all of them, unless they have a `-record-type` of their own. Older ones answer only one. See [Record types](resolvers.md#record-types). | `txt`           |

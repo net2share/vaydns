@@ -6,7 +6,7 @@ If DNSTM runs your server, `sudo dnstm tunnel logs -t TAG` shows the log of the 
 
 - When the client has reached the server, both logs say `session … ready`. If not, the log of the client says after about 15 seconds what to check.
 - Try the address of the server instead of a resolver, as in [step 3](getting-started.md#3-run-the-server) of Getting started. If that works, the fault is in the [DNS zone](dns-setup.md#dns-zone), [port 53](dns-setup.md#port-53) or the resolver.
-- Try another resolver. Some take only [short names](resolvers.md#resolvers-that-take-only-short-names).
+- Try another resolver, or [several](resolvers.md#several-resolvers). Some take only [short names](resolvers.md#resolvers-that-take-only-short-names).
 - Try another [record type](resolvers.md#record-types) on the client, for example `-record-type https`, in case the network filters TXT records.
 
 ## The client does not connect
@@ -75,6 +75,9 @@ The network may block the resolver, or filter or change DNS messages. Try these 
 | --- | --- |
 | `using up to 4 connections to the resolver …` (client) | This is no error, see [Transport](client-flags.md#transport). |
 | `operation not permitted` (client) | A firewall rule, or the table of connections of this computer is full, see [When the table of connections is full](tuning.md#when-the-table-of-connections-is-full). |
+| `resolver … does not answer, but others do` (client) | This is no error: the client uses the others, and tries this one again. |
+| `resolver … answers only short queries`, or `… has answered only short queries so far` (client) | It takes only short names, see [Resolvers that take only short names](resolvers.md#resolvers-that-take-only-short-names). |
+| `resolver … loses all answers with more than … bytes of data` (client) | Use a smaller [`-mtu`](tuning.md#payload-sizes) on the server. |
 | `resolvers need DNS over TCP for large responses, but no query has arrived over TCP` (server) | Open port 53 for TCP as well, see [Port 53](dns-setup.md#port-53). |
 | `no DNS over TCP, which some resolvers need` (server) | The server cannot use its TCP port, for example because another program has it. Free the port, or set `-tcp none`. |
 | `generating a temporary one-time keypair` (server) | The server has no key file, so clients cannot connect any more after its next start. Use `-privkey-file`. |

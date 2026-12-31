@@ -259,7 +259,7 @@ func (l *link) stay(s *session) (afterReset, error) {
 			log.Warnf("session %08x transport error: %v", s.conn.GetConv(), err)
 			return r.state(err), fmt.Errorf("the connection to the resolver has failed: %w", err)
 		case <-l.resets:
-			if wait := time.Until(r.began.Add(r.interval)); wait <= 0 {
+			if wait := time.Until(r.began.Add(r.interval)); wait <= 0 || r.leaves() {
 				r.begin()
 			} else if r.due == nil {
 				r.due = time.After(wait)
@@ -328,12 +328,18 @@ func (r *resetting) begin() {
 	r.open()
 }
 
+// leaves returns whether the tunnel has had one resolver so far, but has a list now. See newResolvers.
+func (r *resetting) leaves() bool {
+	_, isMany := r.link.tr.resolverConn.(*manyConn)
+	return !isMany && r.link.settings.ownMemory().isSet()
+}
+
 // open begins to connect to the resolver.
 func (r *resetting) open() {
 	r.retry = time.After(r.wait)
 	l := r.link
 	ctx, cancel := context.WithCancel(l.ctx)
-	o := &opening{cancel: cancel, tr: transport{forgedStats: l.tr.forgedStats, isAnswer: l.tr.isAnswer}}
+	o := &opening{cancel: cancel, tr: transport{forgedStats: l.tr.forgedStats, isAnswer: l.tr.isAnswer, atOnce: r.leaves()}}
 	if len(r.openings) == maxOpenings {
 		r.openings[0].cancel()
 		r.openings = r.openings[1:]
@@ -354,7 +360,9 @@ func (r *resetting) open() {
 func (r *resetting) use(o *opening) {
 	l := r.link
 	i := slices.Index(r.openings, o)
-	if i < 0 || o.err != nil {
+	_, isMany := o.tr.resolverConn.(*manyConn)
+	leaves := r.leaves()
+	if i < 0 || o.err != nil || leaves && !isMany {
 		l.runs.Go(o.tr.close) // it can take long
 		if i < 0 {            // there is a newer one
 			return
@@ -382,7 +390,12 @@ func (r *resetting) use(o *opening) {
 	l.mu.Unlock()
 	r.s.live.datagrams.Store(overUDP(o.tr.resolverConn)) // Open may return another type each time
 	tr.dnsPacketConn.replace(o.tr.resolverConn, o.tr.remoteAddr, r.known)
-	r.retire(transport{resolverConn: old.resolverConn, cancel: old.cancel})
+	old = transport{resolverConn: old.resolverConn, cancel: old.cancel}
+	if leaves { // no query that is still in its queue may be sent
+		l.runs.Go(old.close)
+	} else {
+		r.retire(old)
+	}
 
 	r.retry = time.After(r.wait)
 	r.wait = min(r.wait*3/2, maxAnswerTime)

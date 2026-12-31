@@ -76,6 +76,16 @@ func (c *UDPPacketConn) sendKept(kept **keptSocket, p []byte, answered *atomic.B
 		default:
 		}
 	}
+	var id uint16
+	if len(p) >= 2 {
+		id = uint16(p[0])<<8 | uint16(p[1])
+	}
+	if s != nil && s.isWaiting(id) {
+		// With several resolvers, the client repeats a query with the same ID. From the same port, the
+		// resolver may take it for a duplicate and drop it.
+		c.leave(s, s.last.Add(lateAnswerTime))
+		s = nil
+	}
 	if s == nil {
 		conn, err := c.listen()
 		if err != nil {
@@ -86,10 +96,7 @@ func (c *UDPPacketConn) sendKept(kept **keptSocket, p []byte, answered *atomic.B
 		go c.recvKept(s)
 	}
 
-	query := keptQuery{until: time.Now().Add(c.responseTimeout), answered: answered, done: make(chan error, 2)}
-	if len(p) >= 2 {
-		query.id = uint16(p[0])<<8 | uint16(p[1])
-	}
+	query := keptQuery{id: id, until: time.Now().Add(c.responseTimeout), answered: answered, done: make(chan error, 2)}
 	s.mu.Lock()
 	if len(s.waiting) == keptQueries {
 		s.waiting = append(s.waiting[:0], s.waiting[1:]...)
@@ -134,6 +141,13 @@ func (c *UDPPacketConn) sendKept(kept **keptSocket, p []byte, answered *atomic.B
 // timed returns whether a socket is left after keptTime.
 func (c *UDPPacketConn) timed() bool {
 	return c.perSocket != keepSocket && c.perSocket <= timedQueries
+}
+
+// isWaiting returns whether a query with this ID has no answer yet.
+func (s *keptSocket) isWaiting(id uint16) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return slices.ContainsFunc(s.waiting, func(query keptQuery) bool { return query.id == id })
 }
 
 // takeKept takes the socket of a worker for its next query. It returns false if

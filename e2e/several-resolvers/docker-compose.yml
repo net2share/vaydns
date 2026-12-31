@@ -1,0 +1,123 @@
+networks:
+  dns-net:
+    internal: true
+    ipam:
+      config:
+        - subnet: 172.28.0.0/24
+  backend-net:
+    internal: true
+
+volumes:
+  keys:
+
+configs:
+  named.conf:
+    content: |
+      tls local {
+          cert-file "/keys/tls.crt";
+          key-file "/tmp/tls.key";
+      };
+      options {
+          directory "/tmp";
+          listen-on { any; };
+          listen-on port 853 tls local { any; };
+          allow-recursion { any; };
+          dnssec-validation no;
+      };
+      zone "s.example.com" {
+          type forward;
+          forward only;
+          forwarders { 172.28.0.30; };
+      };
+
+services:
+  keygen:
+    build:
+      context: ../..
+      dockerfile: Dockerfile
+    volumes:
+      - keys:/keys
+    command: vaydns-server -gen-key -force -privkey-file /keys/server.key -pubkey-file /keys/server.pub
+
+  # The resolver over UDP.
+  coredns:
+    image: coredns/coredns:1.15.0
+    networks:
+      dns-net:
+        ipv4_address: 172.28.0.10
+    volumes:
+      - ../Corefile:/Corefile
+    command: ["-conf", "/Corefile"]
+
+  # The resolver over DoT.
+  bind:
+    build:
+      dockerfile_inline: |
+        FROM alpine:3.25.1
+        RUN apk add --no-cache bind openssl
+    networks:
+      dns-net:
+        ipv4_address: 172.28.0.11
+    configs:
+      - source: named.conf
+        target: /etc/named.conf
+    volumes:
+      - keys:/keys
+    # The certificate stays the same after a restart: the client has read it at its start.
+    command: >
+      sh -c "test -f /tmp/tls.key || openssl req -x509 -newkey rsa:2048 -nodes -subj /CN=bind
+      -addext subjectAltName=IP:172.28.0.11 -keyout /tmp/tls.key -out /keys/tls.crt && exec named -g -c /etc/named.conf"
+    healthcheck:
+      test: nc -z 127.0.0.1 853
+      interval: 1s
+      retries: 30
+    depends_on:
+      keygen:
+        condition: service_completed_successfully
+
+  heavy:
+    image: nginx:1.31.11-alpine
+    networks:
+      - backend-net
+    entrypoint:
+      - sh
+      - -c
+      - |
+        dd if=/dev/urandom of=/usr/share/nginx/html/bigfile bs=1M count=10
+        exec nginx -g 'daemon off;'
+
+  server:
+    build:
+      context: ../..
+      dockerfile: Dockerfile
+    networks:
+      dns-net:
+        ipv4_address: 172.28.0.30
+      backend-net:
+    volumes:
+      - keys:/keys
+    command: >
+      vaydns-server -udp :53 -privkey-file /keys/server.key
+      -domain s.example.com -upstream heavy:80
+    depends_on:
+      keygen:
+        condition: service_completed_successfully
+
+  client:
+    build:
+      context: ../..
+      dockerfile: Dockerfile
+    networks:
+      - dns-net
+    volumes:
+      - keys:/keys
+    environment:
+      - SSL_CERT_FILE=/keys/tls.crt
+    command: >
+      vaydns-client -udp 172.28.0.10:53 -dot 172.28.0.11:853 -pubkey-file /keys/server.pub
+      -domain s.example.com -listen 0.0.0.0:7000
+    depends_on:
+      bind:
+        condition: service_healthy
+      server:
+        condition: service_started

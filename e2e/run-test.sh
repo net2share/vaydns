@@ -21,7 +21,7 @@ for rt in txt null cname a aaaa mx ns srv private https ptr; do
     fi
 done
 
-for test_dir in socks-download recovery transport-recovery compatibility; do
+for test_dir in socks-download recovery transport-recovery several-resolvers compatibility; do
     total=$((total + 1))
     echo ""
     echo "========================================"

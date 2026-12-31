@@ -132,7 +132,7 @@ var Settings = []Setting{
 	{fields{"PubKey": "0101"}, args("-pubkey 0101"), "length is 2, expected 32", Everywhere},
 	{fields{"PubKey": PubKey + "\n"}, []string{"-pubkey", PubKey + "\n"}, "invalid hex key", Everywhere},
 
-	{fields{"ResolverAddr": "192.0.2.1"}, args("-udp 192.0.2.1"), `invalid ResolverAddr "192.0.2.1"`, Everywhere},
+	{fields{"ResolverAddr": "192.0.2.1"}, args("-udp= -udp 192.0.2.1"), `invalid ResolverAddr "192.0.2.1"`, Everywhere},
 	{fields{"ResolverType": "quic"}, nil, `ResolverType: unsupported resolver type: "quic" (want udp, tcp, dot or doh)`, Everywhere},
 	{fields{"ResolverType": "tcp", "ResolverAddr": "192.0.2.1"}, args("-udp= -tcp 192.0.2.1"), `invalid ResolverAddr "192.0.2.1"`, Everywhere},
 	{fields{"ResolverType": "doh", "ResolverAddr": "resolver.example/dns-query"}, args("-udp= -doh resolver.example/dns-query"), `invalid ResolverAddr "resolver.example"`, Everywhere},

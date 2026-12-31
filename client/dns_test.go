@@ -229,3 +229,30 @@ func TestLargeAnswer(t *testing.T) {
 		}
 	})
 }
+
+// After leave, nothing more goes to the transport.
+func TestLeave(t *testing.T) {
+	conn := turbotunnel.NewQueuePacketConn(turbotunnel.DummyAddr{}, 0, 10, "")
+	defer conn.Close()
+	domain, err := dns.ParseName("t.example.com")
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := newDNSPacketConn(conn, turbotunnel.DummyAddr{}, domain, nil, 0, 0, turbotunnel.WireConfig{ClientIDSize: 4}, nil, 0, 10, "", nil)
+	defer c.Close()
+	queue := conn.OutgoingQueue(turbotunnel.DummyAddr{})
+	tr, _ := c.currentTransport()
+	for i := range 2 {
+		for len(queue) > 0 {
+			<-queue
+		}
+		if err := c.send(tr, []byte("data"), tr.addr); err != nil {
+			t.Fatal(err)
+		}
+		if n := len(queue); (n > 0) != (i == 0) {
+			t.Errorf("after leave %t: %d queries", i > 0, n)
+		}
+		l := &link{settings: &Tunnel{}, tr: transport{dnsPacketConn: c}}
+		l.newResolvers(true)
+	}
+}

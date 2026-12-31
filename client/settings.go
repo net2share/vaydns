@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"reflect"
 	"slices"
 	"strings"
 	"time"
@@ -61,6 +62,7 @@ func FingerprintNames() []string {
 func (t *Tunnel) begin() error {
 	t.mu.Lock()
 	t.applyDefaults()
+	t.memory.set(t.Resolvers)
 	err := t.checkResolver()
 	var warnings []string
 	if err == nil {
@@ -87,6 +89,7 @@ func (t *Tunnel) newWarnings(warnings []string) []string {
 func (t *Tunnel) copySettings() *Tunnel {
 	c := &Tunnel{
 		Resolver:             t.Resolver,
+		Resolvers:            slices.Clone(t.Resolvers),
 		TunnelServer:         t.TunnelServer,
 		OnState:              t.OnState,
 		Logger:               t.Logger,
@@ -135,10 +138,26 @@ func (t *Tunnel) check() error {
 // checkResolver is check for InitiateResolverConnection. It does not look at the
 // TunnelServer: programs use this step alone to test a resolver.
 func (t *Tunnel) checkResolver() error {
-	if err := t.Resolver.checkConnection(); err != nil {
+	if len(t.Resolvers) == 0 {
+		if err := t.Resolver.checkConnection(); err != nil {
+			return err
+		}
+	} else if !reflect.ValueOf(t.Resolver).IsZero() {
+		return errors.New("Resolver has no effect with Resolvers; set only one of them")
+	}
+	if err := checkResolvers(t.Resolvers); err != nil {
 		return err
 	}
 	return t.checkQueues()
+}
+
+func checkResolvers(resolvers []Resolver) error {
+	for i, r := range resolvers {
+		if err := r.checkConnection(); err != nil {
+			return fmt.Errorf("Resolvers[%d]: %w", i, err)
+		}
+	}
+	return nil
 }
 
 // checkDNS is check for InitiateDNSPacketConn.
@@ -227,7 +246,7 @@ func (t *Tunnel) parseQueueOverflowMode() (turbotunnel.QueueOverflowMode, error)
 // check. The caller holds t.mu.
 func (t *Tunnel) warnings(serve bool) []string {
 	var list []string
-	r, ts := &t.Resolver, &t.TunnelServer
+	ts := &t.TunnelServer
 	if name := strings.TrimSpace(ts.RecordType); ts.DnsttCompat && name != "" && !strings.EqualFold(name, "txt") {
 		list = append(list, fmt.Sprintf("DnsttCompat works only with the record type txt; ignoring RecordType %s", ts.RecordType))
 	}
@@ -243,8 +262,34 @@ func (t *Tunnel) warnings(serve bool) []string {
 	if window, queue := t.effectiveKCPWindowSize(), t.effectivePacketQueueSize(); window > queue && t.effectiveQueueOverflowMode() == turbotunnel.QueueOverflowDrop {
 		list = append(list, fmt.Sprintf("KCPWindowSize (%d) is more than PacketQueueSize (%d): packets that do not fit into the queue are lost, and sent again", window, queue))
 	}
+	seen := make(map[resolverKey]bool)
+	for _, r := range t.resolvers() {
+		if key := r.key(""); r.Open == nil {
+			if seen[key] {
+				list = append(list, fmt.Sprintf("the resolver %s is in the list twice; using it once", r.name()))
+			}
+			seen[key] = true
+		}
+		for _, w := range r.warnings() {
+			if !slices.Contains(list, w) { // often, several resolvers have the same settings
+				list = append(list, w)
+			}
+		}
+	}
+	return list
+}
+
+// resolvers returns all resolvers of the tunnel.
+func (t *Tunnel) resolvers() []Resolver {
+	if len(t.Resolvers) > 0 {
+		return t.Resolvers
+	}
+	return []Resolver{t.Resolver}
+}
+
+func (r Resolver) warnings() (list []string) {
 	if r.ResolverType != ResolverTypeUDP {
-		return list
+		return nil
 	}
 	if n := r.UDPQueriesPerSocket; r.UDPSharedSocket && n != 0 && n != 1 && n != DefaultUDPQueriesPerSocket {
 		list = append(list, "UDPQueriesPerSocket has no effect with UDPSharedSocket")
@@ -261,10 +306,7 @@ func (t *Tunnel) warnings(serve bool) []string {
 // of the resolver may contain a password, so it is not among them.
 func (t *Tunnel) logSettings(logf func(format string, args ...any)) {
 	t.mu.Lock() // another call may fill in the defaults
-	r, ts := t.Resolver, &t.TunnelServer
-	if r.Open == nil { // otherwise, the other fields are not used
-		r = r.withDefaults()
-	}
+	ts := &t.TunnelServer
 	recordType := strings.ToLower(strings.TrimSpace(ts.RecordType))
 	if ts.DnsttCompat || recordType == "" {
 		recordType = "txt"
@@ -287,14 +329,30 @@ func (t *Tunnel) logSettings(logf func(format string, args ...any)) {
 		session, stream := t.effectiveBuffers()
 		line += fmt.Sprintf(" MaxSessionBuffer=%d MaxStreamBuffer=%d", session, stream)
 	}
-	if r.ResolverType == ResolverTypeUDP {
-		line += fmt.Sprintf(" UDPWorkers=%d UDPTimeout=%v UDPSharedSocket=%t UDPQueriesPerSocket=%d UDPAcceptErrors=%t",
-			r.UDPWorkers, r.UDPTimeout, r.UDPSharedSocket, r.UDPQueriesPerSocket, r.UDPAcceptErrors)
-	} else if r.ResolverType != ResolverTypeTCP && r.Fingerprints != "" && (r.RoundTripper == nil || r.ResolverType != ResolverTypeDOH) {
-		line += " Fingerprints=" + r.Fingerprints
+	var logged []string
+	for _, r := range t.resolvers() {
+		if s := r.settings(); !slices.Contains(logged, s) { // often, several resolvers have the same
+			logged = append(logged, s)
+		}
 	}
+	line += strings.Join(logged, "")
 	t.mu.Unlock() // a log hook of the program may use t
 	logf("%s", line)
+}
+
+// settings is the part of logSettings about r.
+func (r Resolver) settings() string {
+	if r.Open == nil { // otherwise, the other fields are not used
+		r = r.withDefaults()
+	}
+	switch {
+	case r.ResolverType == ResolverTypeUDP:
+		return fmt.Sprintf(" UDPWorkers=%d UDPTimeout=%v UDPSharedSocket=%t UDPQueriesPerSocket=%d UDPAcceptErrors=%t",
+			r.UDPWorkers, r.UDPTimeout, r.UDPSharedSocket, r.UDPQueriesPerSocket, r.UDPAcceptErrors)
+	case r.ResolverType != ResolverTypeTCP && r.Fingerprints != "" && (r.RoundTripper == nil || r.ResolverType != ResolverTypeDOH):
+		return " Fingerprints=" + r.Fingerprints
+	}
+	return ""
 }
 
 // withDefaults returns r with the defaults filled in. Fingerprints is empty in it only if

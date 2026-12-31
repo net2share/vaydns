@@ -625,3 +625,26 @@ func TestKeptSocketLongDatagram(t *testing.T) {
 		t.Errorf("got %x", got)
 	}
 }
+
+// A query with the ID of one that has no answer yet is that query again, so it leaves the port. An answer
+// to the first one still arrives.
+func TestKeptSocketRepeatedQuery(t *testing.T) {
+	r := newKeptResolver(t, 5, 20*time.Second, true)
+	first := r.query(1)
+	r.reply(first, 1, dns.RcodeNameError) // forged, so the worker goes on
+	again := r.query(1)
+	if again == first {
+		t.Error("the repeated query came from the same port")
+	}
+	r.reply(again, 1, dns.RcodeNoError)
+	if id := r.received(); id != 1 {
+		t.Errorf("received the answer to %d", id)
+	}
+	if other := r.query(2); other != again {
+		t.Error("another query came from another port")
+	}
+	r.reply(first, 1, dns.RcodeNoError)
+	if id := r.received(); id != 1 {
+		t.Errorf("received the answer to %d instead of the late one", id)
+	}
+}

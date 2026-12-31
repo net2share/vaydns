@@ -214,6 +214,8 @@ func (c *dialedConn) WriteTo(p []byte, _ net.Addr) (int, error) {
 // zero value has the defaults.
 type connectOptions struct {
 	queueSize    int
+	window       int                 // of KCP, for several resolvers
+	unusable     func(answer []byte) // gets the errors and forged answers that a UDPPacketConn does not pass on, or nil
 	overflowMode turbotunnel.QueueOverflowMode
 	forgedStats  *ForgedStats
 	isAnswer     *answerFilter

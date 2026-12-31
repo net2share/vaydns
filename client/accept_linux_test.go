@@ -12,14 +12,17 @@ import (
 // local connections away, even if they take all files while accept waits.
 func TestAcceptClosesLateSockets(t *testing.T) {
 	for _, test := range []struct {
-		name  string
-		delay time.Duration
-		idle  bool
+		name    string
+		delay   time.Duration
+		idle    bool
+		several bool // whether it is one of several resolvers
 	}{
-		{"before", 0, false},
-		{"meanwhile", 200 * time.Millisecond, false},
-		{"idle before", 0, true},
-		{"idle meanwhile", 200 * time.Millisecond, true},
+		{"before", 0, false, false},
+		{"meanwhile", 200 * time.Millisecond, false, false},
+		{"idle before", 0, true, false},
+		{"idle meanwhile", 200 * time.Millisecond, true, false},
+		{"before, several resolvers", 0, false, true},
+		{"idle meanwhile, several resolvers", 200 * time.Millisecond, true, true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			ln, err := net.ListenTCP("tcp", &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)})
@@ -77,7 +80,11 @@ func TestAcceptClosesLateSockets(t *testing.T) {
 				}
 			})
 			ln.SetDeadline(time.Now().Add(10 * time.Second))
-			f := &forwarder{link: &link{tr: transport{resolverConn: c}}, ln: ln}
+			var resolverConn net.PacketConn = c
+			if test.several {
+				resolverConn = severalConns(&TLSPacketConn{}, c)
+			}
+			f := &forwarder{link: &link{tr: transport{resolverConn: resolverConn}}, ln: ln}
 			f.open.Store(1)
 			local, err := f.accept()
 			<-done
