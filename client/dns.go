@@ -282,6 +282,8 @@ type DNSPacketConn struct {
 	drops    bool // whether a packet of KCP is lost when the queue is full
 	// urgent has a packet that sendLoop sends before all others.
 	urgent chan []byte
+	// acksWait gets a value when there are acknowledgements in the ackList of live.
+	acksWait chan struct{}
 	// rateLimiter throttles outgoing DNS queries (nil = unlimited).
 	rateLimiter *RateLimiter
 	// maxQnameLen is the maximum total QNAME length in wire format (0 = 253 per RFC).
@@ -368,6 +370,7 @@ func newDNSPacketConn(transport net.PacketConn, addr net.Addr, domain dns.Name, 
 		pollChan:        make(chan struct{}, pollLimit),
 		drops:           overflowMode != turbotunnel.QueueOverflowBlock,
 		urgent:          make(chan []byte, 1),
+		acksWait:        make(chan struct{}, 1),
 		rateLimiter:     rateLimiter,
 		maxQnameLen:     maxQnameLen,
 		maxNumLabels:    maxNumLabels,
@@ -1089,6 +1092,7 @@ func (c *DNSPacketConn) sendLoop() {
 		searchAgain = c.search.wake
 	}
 	var lastWarning time.Time
+	others := 0 // how many packets have left since the last one with only acknowledgements
 	for {
 		c.waitForRoom()
 		c.rateLimiter.ready(closed) // so that we choose what to send as late as possible
@@ -1114,6 +1118,16 @@ func (c *DNSPacketConn) sendLoop() {
 		case p = <-c.urgent:
 		default:
 		}
+		// Acknowledgements go when nothing else waits: until then, more can join them. If there is something else, few of them go before it.
+		var acks *ackList
+		if live := c.live.Load(); live != nil {
+			acks = &live.acks
+		}
+		onlyAcks := false
+		if p == nil && acks.isDue(others) {
+			p = acks.join(nil)
+			onlyAcks = true
+		}
 		if p == nil {
 			select {
 			case <-closed:
@@ -1121,9 +1135,11 @@ func (c *DNSPacketConn) sendLoop() {
 			case p = <-outgoing:
 				c.leaves(p, len(outgoing))
 			default:
+				p = acks.join(nil)
+				onlyAcks = p != nil
 			}
 		}
-		if p == nil {
+		if p == nil && !acks.poll() {
 			select {
 			case <-closed:
 				return
@@ -1133,12 +1149,20 @@ func (c *DNSPacketConn) sendLoop() {
 			case <-searchAgain:
 				c.search.wakeUp() // for the select above
 				continue
+			case <-c.acksWait:
+				continue
 			case <-c.pollChan:
 			case <-pollTimer.C:
 				pollTimerExpired = true
 			}
 		}
 
+		if len(p) > 0 && !onlyAcks {
+			p = acks.join(p)
+		}
+		if others++; onlyAcks {
+			others = 0
+		}
 		if len(p) > 0 {
 			// A data-carrying packet displaces one pending poll
 			// opportunity, if any.
