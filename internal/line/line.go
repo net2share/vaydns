@@ -39,6 +39,9 @@ const recent = 32
 // short, that says nothing about the others.
 const nearly = 100 * time.Millisecond
 
+// order is by how much we expect a network to change the order of packets at most, if it is not late at random.
+const order = 100 * time.Millisecond
+
 // silence is after how long without anything from the other side we do not measure with what left so long ago. After an outage, a
 // confirmation can come that has waited for all of it, and the outage would count as the time that the path takes. But an idle session can
 // also be silent for so long between two keepalives.
@@ -101,7 +104,7 @@ type state struct {
 	held      time.Time // when the copy that is held back comes to Check again
 	at        time.Time // when it has left last
 	times     int       // how often it has
-	copies    [4]copied // the last times, see copied
+	copies    [4]copied // the first times and the last one, see copied
 	way       int       // and on which way last
 	front     int64     // as place, but before the line
 	confirmed bool
@@ -111,6 +114,9 @@ type state struct {
 // copied is one time that a segment has left. The other side sends the time that KCP has written into it back with the confirmation, so we
 // know to which copy that belongs. If the server measured only segments that have left once, the slow ones would be missing, because they
 // get a copy. Then the path would seem shorter, and even more would get one. The client does so: it has few copies.
+//
+// If the path gets longer by seconds, many copies leave before the first one is confirmed. So we keep the first times. If many got lost, the
+// last one is confirmed.
 type copied struct {
 	written uint32
 	at      time.Time
@@ -233,9 +239,10 @@ func (l *Line) Repeats(p []byte) bool {
 }
 
 // byFar is by how much a later segment must have overtaken another one, if there is only one way, so that this one was lost. A resolver
-// that is late at random changes the order all the time, and what it needs more for some is in spread.
+// that is late at random changes the order all the time, and what it needs more for some is in spread. A long path alone does not mean
+// more than order: confirmations can wait for seconds in a queue at the other side, and that does not change their order.
 func (l *Line) byFar() time.Duration {
-	return max(l.ways[0].path/4, 2*l.ways[0].spread)
+	return max(min(l.ways[0].path/4, order), 2*l.ways[0].spread)
 }
 
 // patience is how long to wait for a confirmation before a segment counts as lost, if nothing that has left later is confirmed. As in
@@ -300,6 +307,22 @@ func (l *Line) Next(p []byte, timeout time.Duration) time.Duration {
 	return time.Duration(min(times, maxNext)) * max(longest, leastNext)
 }
 
+// often is after how many times that it has left a packet is one that was lost often.
+const often = 4
+
+// IsLostOften returns whether p has a segment that has left often and is not confirmed.
+func (l *Line) IsLostOften(p []byte) bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	for seg := range kcpcheck.Segments(p) {
+		s := l.segments[binary.LittleEndian.Uint32(seg[kcp.IKCP_SN_OFFSET:])]
+		if seg[4] == kcp.IKCP_CMD_PUSH && s.times >= often && !s.confirmed {
+			return true
+		}
+	}
+	return false
+}
+
 // ToFront is for a packet that Check has let pass. If all its data has left before, it was lost, and the other side cannot use the later
 // data without it. Then ToFront returns true, and the packet has to leave before the line.
 func (l *Line) ToFront(p []byte) bool {
@@ -349,7 +372,7 @@ func (l *Line) LeavesBy(p []byte, now time.Time, by int) {
 		}
 		s := l.segments[number]
 		l.gone, l.frontGone = max(l.gone, s.place), max(l.frontGone, s.front)
-		s.copies[s.times%len(s.copies)] = copied{binary.LittleEndian.Uint32(seg[8:]), now, by}
+		s.copies[min(s.times, len(s.copies)-1)] = copied{binary.LittleEndian.Uint32(seg[8:]), now, by}
 		s.at, s.times, s.way = now, s.times+1, by
 		l.segments[number] = s
 	}

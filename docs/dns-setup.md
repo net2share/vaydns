@@ -42,6 +42,8 @@ The server can also listen on port 53 itself, with `-udp :53`. If systemd-resolv
 
 If another program on the machine uses TCP port 53, add `-tcp none`, and leave `tcp` out of the rules above. Otherwise, the rules send its queries to the tunnel server. If the tunnel server listens on port 53 itself, it depends on the order of the start which of the two gets the port.
 
+Without TCP, resolvers that accept only small responses cannot carry larger transfers. If a client uses [several resolvers](resolvers.md#several-resolvers) and only such ones are left, its session can end. If some clients use such resolvers, use [`-mtu 512`](tuning.md#payload-sizes) on the server.
+
 ## A server with several IP addresses
 
 If the DNS record of the tunnel points to an address that is not the main one of the server, name it, for example `-udp 203.0.113.7:53`. With only `:53`, the answers can come from the main address, and resolvers ignore them. Then no client connects, although queries arrive. The rules for [port 53](#port-53) above avoid this as well.

@@ -191,7 +191,8 @@ func (s *stuck) receive(p []byte, now time.Time, timeout time.Duration) bool {
 // isRefused returns whether the server never gets our segment. The time of an outage does not
 // count, nor do the last attempts, which the server may have got since it sent this packet.
 func (s *stuck) isRefused(now time.Time, timeout time.Duration) bool {
-	attempts := float64(s.attempts) - float64(timeout+s.delay.Duration)/float64(repeatInterval)
+	// At most one counts for each repeatInterval: a full uplink loses those together that follow each other closely.
+	attempts := min(float64(s.attempts), float64(now.Sub(s.first))/float64(repeatInterval)+1) - float64(timeout+s.delay.Duration)/float64(repeatInterval)
 	if attempts <= 0 || now.Sub(s.first)-s.pause-s.delay.Duration < stuckTime {
 		return false
 	}

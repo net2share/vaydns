@@ -400,6 +400,16 @@ func (t *sessionTable) lostOnes(clientID turbotunnel.ClientID) chan []byte {
 // maxAgain is how often leavesAgain counts a response.
 const maxAgain = 3
 
+// goesAlone returns whether p goes out without other packets, because it was lost often. Something on the way may drop every response with
+// it, for example a filter, and the others would be lost with it each time.
+func (t *sessionTable) goesAlone(p []byte, clientID turbotunnel.ClientID) bool {
+	if !kcpcheck.Valid(p) {
+		return false
+	}
+	l := t.line(sessionAddr{clientID, binary.LittleEndian.Uint32(p)})
+	return l != nil && l.IsLostOften(p)
+}
+
 // leavesAgain is for a response that goes out once more, because its question has come again, perhaps through another resolver.
 // Only the first few times count: whoever sees the question can repeat it, and copies of lost segments would wait as long as that goes on.
 func (t *sessionTable) leavesAgain(rec *record) {

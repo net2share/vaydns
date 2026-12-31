@@ -179,6 +179,49 @@ func TestOvertaken(t *testing.T) {
 	})
 }
 
+// A path becomes long for good, because confirmations wait at the client. Then a lost segment goes again soon after one from later is
+// confirmed, and does not wait for another quarter of the path.
+func TestOvertakenOnLongPath(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const long = 4 * time.Second
+		l := &testLine{ForServer(), t, nil}
+		for number := range uint32(100) {
+			l.send(number, 1)
+			time.Sleep(50 * time.Millisecond)
+			if number >= 20 {
+				time.Sleep(long)
+			}
+			l.Received(ack(number+1, number), time.Now())
+		}
+		left := time.Now()
+		l.send(100, 1) // this one gets lost
+		for number := range uint32(100) {
+			time.Sleep(10 * time.Millisecond)
+			l.send(101+number, 1)
+		}
+		l.pass(data(201), 0, false, "a new segment, which waits")
+		go func() {
+			for number := range uint32(100) {
+				time.Sleep(time.Until(left.Add(long + time.Duration(number+1)*10*time.Millisecond)))
+				l.Received(ack(100, 101+number), time.Now())
+			}
+		}()
+		time.Sleep(time.Until(left.Add(long + 15*time.Millisecond)))
+		wait, useless := l.Check(data(100), time.Now(), time.Minute, false) // KCP passes a copy on when the first later one is confirmed
+		if useless || wait == 0 {
+			t.Errorf("a segment that one from 10 ms later has overtaken: wait %v, useless %v", wait, useless)
+		}
+		for wait > 0 {
+			time.Sleep(wait)
+			wait, _ = l.Check(data(100), time.Now(), time.Minute, false)
+		}
+		if after := time.Since(left); after > long+long/5 {
+			t.Errorf("the copy goes %v after the first one, although the path takes %v", after, long)
+		}
+		time.Sleep(time.Second) // for the last confirmation
+	})
+}
+
 // If a segment has left twice, nobody knows which one was confirmed. So that says nothing about the path, nor about others.
 func TestConfirmationOfCopies(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
@@ -368,6 +411,27 @@ func TestNext(t *testing.T) {
 			t.Errorf("the next copy after %v when it has left %d times, expected %v", wait, i+1, expected*time.Millisecond)
 		}
 		now = now.Add(time.Second)
+	}
+}
+
+func TestIsLostOften(t *testing.T) {
+	l := ForServer()
+	now := time.Unix(1e9, 0)
+	p := data(0)
+	l.Check(p, now, time.Second, true)
+	for i := range often + 1 {
+		if l.IsLostOften(p) != (i >= often) {
+			t.Errorf("when it has left %d times: %v", i, i < often)
+		}
+		l.Leaves(p, now)
+	}
+	ack := packet(kcp.IKCP_CMD_ACK, 0, 0)
+	if l.IsLostOften(ack) {
+		t.Error("an acknowledgement with the same number is not lost data")
+	}
+	l.Received(ack, now)
+	if l.IsLostOften(p) {
+		t.Error("it is confirmed, so it is not lost")
 	}
 }
 
@@ -603,6 +667,84 @@ func TestMeasureCopies(t *testing.T) {
 				t.Errorf("%s: the path takes %v after a late confirmation, and %v before", name, l.ways[0].path, before)
 			}
 		})
+	}
+}
+
+// Beside an upload, confirmations can wait at the client for seconds. By the time that one comes, many copies have left if the path was
+// short before, and still it must be measured. Otherwise, all segments get many copies from then on.
+func TestMeasureSlowConfirmations(t *testing.T) {
+	const slow = 3 * time.Second
+	l := ForServer()
+	start := time.Unix(1e9, 0)
+	written := func(p []byte, at time.Duration) []byte {
+		binary.LittleEndian.PutUint32(p[8:], uint32(at.Milliseconds()))
+		return p
+	}
+	type copy struct {
+		number uint32
+		at     time.Duration
+	}
+	first, times := map[uint32]time.Duration{}, map[uint32]int{}
+	copies := []copy{}
+	next := uint32(0)
+	for at := time.Duration(0); at < time.Minute; at += 10 * time.Millisecond {
+		now := start.Add(at)
+		takes := 80 * time.Millisecond
+		if at > 2*time.Second {
+			takes = slow
+		}
+		for number, left := range first { // the first copy is never lost
+			if at-left >= takes {
+				l.Received(written(ack(number, number), left), now)
+				delete(first, number)
+			}
+		}
+		if at%(50*time.Millisecond) == 0 {
+			l.Check(data(next), now, slow, false)
+			first[next], copies = at, append(copies, copy{next, at})
+			next++
+		}
+		later := copies[:0:0]
+		for _, c := range copies {
+			if _, open := first[c.number]; c.at > at && open {
+				later = append(later, c)
+			} else if open {
+				p := written(data(c.number), at)
+				l.Leaves(p, now)
+				times[c.number]++
+				later = append(later, copy{c.number, at + l.Next(p, time.Minute)})
+			}
+		}
+		copies = later
+	}
+	if most := times[next-100]; most > 2 {
+		t.Errorf("a segment leaves %d times although nothing is lost; the path takes %v, measured %v", most, slow, l.ways[0].path)
+	}
+}
+
+// The server measures the first three copies and the last one, each on its own way.
+func TestMeasureFirstAndLastCopies(t *testing.T) {
+	for confirmed := uint32(1); confirmed <= 8; confirmed++ {
+		l, start := ForServer(), time.Unix(1e9, 0)
+		at := func(p []byte, written uint32) []byte { binary.LittleEndian.PutUint32(p[8:], written); return p }
+		for way := range 2 { // both take 100 ms at first
+			l.LeavesBy(at(data(uint32(way)), 1), start, way)
+			l.Received(at(ack(0, uint32(way)), 1), start.Add(100*time.Millisecond))
+		}
+		for n := range uint32(8) {
+			l.LeavesBy(at(data(2), n+1), start.Add(time.Duration(n+1)*500*time.Millisecond), int(n%2))
+		}
+		l.Received(at(ack(0, 2), confirmed), start.Add(4500*time.Millisecond))
+		for way := range 2 {
+			took := time.Duration(9-confirmed) * 500 * time.Millisecond
+			expected := 100 * time.Millisecond
+			if isOwn := int(confirmed-1)%2 == way; isOwn && (confirmed <= 3 || confirmed == 8) {
+				expected += (took - expected) / 8
+			}
+			if path := l.ways[way].path; path != expected {
+				t.Errorf("copy %d of 8 is confirmed: way %d takes %v, expected %v", confirmed, way, path, expected)
+			}
+		}
 	}
 }
 

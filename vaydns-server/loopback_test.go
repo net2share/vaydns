@@ -49,7 +49,7 @@ func TestLoopbackNetworks(t *testing.T) {
 		defer conn.Close()
 		conn.Write([]byte("\x00\x01q"))
 		_, from := next(t, queries)
-		paths.arrived(id, from)
+		paths.arrived(id, from, nil)
 		paths.overTCP(id, now, &now) // in time for a truncated response
 	}
 

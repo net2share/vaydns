@@ -106,7 +106,7 @@ Always close the connection. `Close` can take up to 30 seconds when nothing gets
 | No data comes from the server any more. | 15 seconds (1.5 times `IdleTimeout`) |
 | The server does not answer anything at all, for example because the network is gone. | up to 20 seconds, and up to 3 more if answers come again at the end of that. So open connections survive a short outage. |
 | The server was started again. | 3 to 5 seconds, or 15 with servers up to v0.2.9 |
-| One packet never gets through although others do, for example because of a filter. | about 10 to 25 seconds, or later on a slow path. With the new keys of a new session, the same data has other bytes. |
+| One packet never gets through although others do, for example because of a filter. | about 10 to 25 seconds, or later on a path that is slow or loses a lot. With the new keys of a new session, the same data has other bytes. |
 
 If your program learns that the network has changed, [`Reset`](#a-changed-network) saves that time and the connections. If the server has been silent for 2.5 times `KeepAlive` (5 seconds), `Dial` and `Connect` wait for a sign of life, or for a new session, before they return.
 

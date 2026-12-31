@@ -55,6 +55,7 @@ The network may block the resolver, or filter or change DNS messages. Try these 
 ## It works for a while, and then nothing gets through
 
 - **The resolver has a limit.** A public resolver may stop answering for a domain when it gets too many queries, Google for example for about 15 minutes. Use another resolver for that time. To avoid it, try `-rps 700` on the client, see [Limits of public resolvers](resolvers.md#limits-of-public-resolvers).
+- **You use several resolvers, and one has stopped.** The others may accept only small answers. Update the server to v0.4.1 or later, and open its TCP port 53. If the port cannot be opened, use `-mtu 512` on the server, see [Several resolvers](resolvers.md#several-resolvers).
 - **The machine of the server was restarted.** The rules that send port 53 to the server are gone then, unless you have saved them, see [Port 53](dns-setup.md#port-53).
 - **The server was restarted and has no key file.** It makes a new key at each start, and the clients have the old one. Use `-privkey-file`, see [Key management](security.md#key-management).
 - **The table of connections is full,** on this computer or in the router, see [When the table of connections is full](tuning.md#when-the-table-of-connections-is-full).
@@ -66,6 +67,7 @@ The network may block the resolver, or filter or change DNS messages. Try these 
 - **Websites, while a download is running:** update the server to v0.4.1 or later, see [Websites load slowly beside a download](tuning.md#websites-load-slowly-beside-a-download).
 - **Websites, while something is uploaded:** update the client to v0.4.1 or later. Fewer packets of the uploads then wait in front of a new connection. The server can stay as it is.
 - **Uploads:** a query has little room for data, and a long tunnel domain leaves even less. Try `-max-qname-len 253`, see [Faster uploads with long names](resolvers.md#faster-uploads-with-long-names). Use a short domain, and do not set a lower `-max-qname-len` than the resolver needs, see [Resolvers that take only short names](resolvers.md#resolvers-that-take-only-short-names).
+- **Downloads, but only through some resolvers:** these may fetch large answers only over TCP. Update the server to v0.4.1 or later, and open its [TCP port 53](dns-setup.md#port-53).
 - **Downloads:** with `a`, `cname`, `ns`, `mx`, `srv` and `ptr`, an answer carries much less data than with `txt`, see [Record types](resolvers.md#record-types).
 - **With `-dot` or `-tcp`:** some resolvers answer the queries of a connection one after another, see [Notes on resolver software](resolvers.md#notes-on-resolver-software).
 
