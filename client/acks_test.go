@@ -51,11 +51,11 @@ func TestAckList(t *testing.T) {
 		expected []string
 	}{
 		"nothing":                          {nil, nil, []string{""}},
-		"the oldest first":                 {[][]byte{ackOf(0, 9, 1), ackOf(0, 8, 2, 3), ackOf(0, 7, 4)}, nil, []string{"ack 1 una 0 window 7, ack 2 una 0 window 7, ack 3 una 0 window 7", "ack 1 una 0 window 7, ack 2 una 0 window 7, ack 4 una 0 window 7", ""}},
+		"the oldest first":                 {[][]byte{ackOf(0, 9, 1), ackOf(0, 8, 2, 3), ackOf(0, 7, 4)}, nil, []string{"ack 1 una 0 window 7, ack 2 una 0 window 7, ack 3 una 0 window 7", "ack 4 una 0 window 7", ""}},
 		"needless ones":                    {[][]byte{ackOf(1, 9, 0), ackOf(2, 9, 1), ackOf(3, 9, 2)}, nil, []string{"ack 2 una 3 window 9", ""}},
 		"behind a gap, all are needed":     {[][]byte{ackOf(2, 9, 1), ackOf(2, 9, 4), ackOf(2, 9, 3)}, nil, []string{"ack 4 una 2 window 9, ack 3 una 2 window 9", ""}},
 		"the same segment twice":           {[][]byte{ackOf(0, 9, 5), ackOf(0, 9, 6), ackOf(0, 9, 5)}, nil, []string{"ack 6 una 0 window 9, ack 5 una 0 window 9", ""}},
-		"with data, as many as fit":        {[][]byte{ackOf(0, 9, 1), ackOf(0, 9, 2), ackOf(0, 9, 3)}, data(0, 9, 10), []string{"ack 1 una 0 window 9, ack 2 una 0 window 9, data 7 una 0 window 9", "ack 1 una 0 window 9, ack 2 una 0 window 9, ack 3 una 0 window 9"}},
+		"with data, as many as fit":        {[][]byte{ackOf(0, 9, 1), ackOf(0, 9, 2), ackOf(0, 9, 3)}, data(0, 9, 10), []string{"ack 1 una 0 window 9, ack 2 una 0 window 9, data 7 una 0 window 9", "ack 3 una 0 window 9"}},
 		"data without room":                {[][]byte{ackOf(3, 5, 2)}, data(1, 9, 40), []string{"data 7 una 3 window 5", "ack 2 una 3 window 5"}},
 		"the newest una, not the last one": {[][]byte{ackOf(3, 5, 4), ackOf(2, 9, 5)}, nil, []string{"ack 4 una 3 window 5, ack 5 una 3 window 5"}},
 	} {
@@ -73,7 +73,7 @@ func TestAckList(t *testing.T) {
 			p = nil
 		}
 	}
-	// Each goes twice at most, and not again when una has passed it.
+	// None goes a second time, also if there is room: the server would take the time until then for that of the path.
 	a := &ackList{mtu: mtu}
 	send := func(p []byte, expected string) {
 		t.Helper()
@@ -84,8 +84,7 @@ func TestAckList(t *testing.T) {
 		}
 	}
 	send(ackOf(0, 9, 1), "ack 1 una 0 window 9")
-	send(ackOf(0, 9, 2), "ack 1 una 0 window 9, ack 2 una 0 window 9")
-	send(ackOf(0, 9, 3), "ack 2 una 0 window 9, ack 3 una 0 window 9")
+	send(ackOf(0, 9, 2), "ack 2 una 0 window 9")
 	send(ackOf(4, 9, 0), "ack 0 una 4 window 9")
 	a = &ackList{mtu: mtu}
 	for _, p := range [][]byte{nil, data(0, 9, 1), kcpSegment(kcp.IKCP_CMD_WASK, 0, 0, 0, ""), kcpSegment(kcp.IKCP_CMD_WINS, 0, 0, 0, ""), append(ackOf(0, 9, 1), data(0, 9, 1)...)} {
@@ -133,6 +132,9 @@ func newAckTest(t *testing.T) *ackTest {
 	live.conv.Store(1) // of kcpSegment
 	live.line, live.acks.mtu, live.timeout = line.New(4), 3*kcp.IKCP_OVERHEAD+10, func() time.Duration { return 300 * time.Millisecond }
 	dnsConn.live.Store(live)
+	// The loop looks for the list of the session before it waits for a packet, and that can have been before Store.
+	noteTaken(dnsConn.acksWait)
+	synctest.Wait()
 	return &ackTest{t, livePacketConn{dnsConn, live}, sent}
 }
 
@@ -189,7 +191,7 @@ func TestAcksGoTogether(t *testing.T) {
 			"ack 1"+end+", ack 2"+end+", data 1"+end, // with those that fit
 			"ack 3"+end+", ack 4"+end+", data 2"+end,
 			"ack 5"+end+", ack 6"+end+", ack 7"+end, // nothing else waits
-			"ack 1"+end+", ack 2"+end+", ack 8"+end,
+			"ack 8"+end,
 			"poll", "poll", "poll", "poll") // 8 acknowledgements have taken only 4 queries
 		if time.Since(start) > 0 {
 			t.Errorf("the polls come after %v, expected them at once", time.Since(start))
@@ -305,7 +307,7 @@ func TestOldWindowDoesNotComeBack(t *testing.T) {
 		synctest.Wait()
 		a.expect("data 0 una 0 window 100")
 		a.write(ackOf(0, 99, 10))
-		a.expect("ack 9 una 0 window 99, ack 10 una 0 window 99")
+		a.expect("ack 10 una 0 window 99")
 	})
 }
 

@@ -25,9 +25,6 @@ type ackList struct {
 
 	mu   sync.Mutex
 	list [][]byte // the segments, the oldest first
-	// sent has those that have left once. They go again if there is room beside others: a lost query can have had several, and what
-	// is behind a gap is in no later una.
-	sent [][]byte
 	// wishes is how many queries KCP would have had for acknowledgements, and that they do not need any more. Some of them are
 	// polls instead: when answers get lost, there would be fewer and fewer queries otherwise.
 	wishes int
@@ -66,7 +63,7 @@ func (a *ackList) add(p []byte) bool {
 	defer a.mu.Unlock()
 	for seg := range kcpcheck.Segments(p) {
 		number := binary.LittleEndian.Uint32(seg[kcp.IKCP_SN_OFFSET:])
-		a.list, a.sent = a.without(a.list, number), a.without(a.sent, number)
+		a.list = a.without(a.list, number)
 		a.list = append(a.list, append([]byte(nil), seg...))
 	}
 	a.wishes = min(a.wishes+1, maxWishes)
@@ -125,22 +122,14 @@ func (a *ackList) join(p []byte) []byte {
 		return p
 	}
 	var joined []byte
-	hasRoom := func(more int) bool { return len(joined)+len(p)+more*kcp.IKCP_OVERHEAD <= a.mtu }
 	isNeedless := func(seg []byte) bool { return int32(binary.LittleEndian.Uint32(seg[kcp.IKCP_SN_OFFSET:])-a.una) < 0 }
-	// The last one tells the server how long the path takes. So it goes also if una makes it needless, and those that go again are
-	// before it.
+	// The last one tells the server how long the path takes. So it goes also if una makes it needless. But none goes a second time: if the
+	// first one got lost, the server would measure until the second one, and wait too long with each copy of what is missing here.
 	for len(a.list) > 1 && isNeedless(a.list[0]) {
 		a.list = a.list[1:]
 	}
-	for len(a.list) > 0 && len(a.sent) > 0 && hasRoom(1+len(a.list)) {
-		if !isNeedless(a.sent[0]) {
-			joined = append(joined, a.sent[0]...)
-		}
-		a.sent = a.sent[1:]
-	}
-	for len(a.list) > 0 && hasRoom(1) {
+	for len(a.list) > 0 && len(joined)+len(p)+kcp.IKCP_OVERHEAD <= a.mtu {
 		joined = append(joined, a.list[0]...)
-		a.sent = append(a.sent, a.list[0])
 		a.list = a.list[1:]
 	}
 	if len(joined) > 0 {
