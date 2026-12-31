@@ -52,7 +52,7 @@ cd bin
 ## 2. Generate keys
 
 > [!TIP]
-> **For a server that you want to keep, we suggest DNSTM instead of steps 2 and 3.** It installs `vaydns-server`, and sets up the keys, a proxy, the service and port 53: see [Run a server](run-a-server.md).
+> **For a server that you want to keep, we suggest DNSTM instead of steps 2 and 3.** From step 1, you then need only `vaydns-client`. DNSTM installs `vaydns-server` itself, and sets up the keys, a proxy, the service and port 53: see [Run a server](run-a-server.md).
 
 On the server:
 
