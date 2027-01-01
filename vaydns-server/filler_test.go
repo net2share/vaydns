@@ -8,6 +8,7 @@ import (
 	"math"
 	"math/rand/v2"
 	"net"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -285,8 +286,8 @@ func TestSentBefore(t *testing.T) {
 	}
 }
 
-// When data is sent again, every second answer whose data is in letters has other ones. A full
-// packet has room for that.
+// When data is sent again, every second answer whose data is in letters has other ones, and with A and AAAA, the
+// data is cut at other places in some answers. A full packet has room for that.
 func TestRepeatedAnswers(t *testing.T) {
 	const id = turbotunnel.ClientID("ab")
 	defer func(saved uint16) { recordType = saved }(recordType)
@@ -300,7 +301,10 @@ func TestRepeatedAnswers(t *testing.T) {
 		paths, answers, sizes := newClientPaths(nil), newRecentAnswers(), sizesBelow(testDomain)
 		var before []byte
 		for i, number := range []uint32{0, 0, 0, 1, 0, 256, 256} {
-			hasFiller := nameBased(recordType) && (i == 1 || i == 4 || i == 6)
+			fillers := map[uint16][]int{dns.RRTypeA: {0, 0, 1, 0, 0, 0, 0}, dns.RRTypeAAAA: {0, 0, 1, 0, 0, 0, 0}}[recordType]
+			if nameBased(recordType) {
+				fillers = []int{0, 1, 0, 0, 1, 0, 1}
+			}
 			packet := kcpSegment(1, kcp.IKCP_CMD_PUSH, number, 0, min(sizes.mtu(105)-roomForFiller(recordType), 140)-kcp.IKCP_OVERHEAD)
 			rand.NewChaCha8([32]byte{byte(number)}).Read(packet[kcp.IKCP_OVERHEAD:])
 			ttConn.WriteTo(packet, id)
@@ -321,8 +325,8 @@ func TestRepeatedAnswers(t *testing.T) {
 				t.Fatal(err)
 			}
 			expected := append(binary.BigEndian.AppendUint16(nil, uint16(len(packet))), packet...)
-			if hasFiller {
-				expected = append([]byte{0, 0}, expected...)
+			if fillers != nil {
+				expected = append(make([]byte, 2*fillers[i]), expected...)
 			}
 			if got, err := test.decode(response.Answer); err != nil || !bytes.Equal(got, expected) {
 				t.Errorf("%s: response %d has %x, expected %x, %v", test.name, i, got, expected, err)
@@ -340,6 +344,205 @@ func TestRepeatedAnswers(t *testing.T) {
 			} else {
 				before = data
 			}
+		}
+	}
+}
+
+// cutsTest sends the same packets again and again in answers with A or AAAA.
+type cutsTest struct {
+	t       *testing.T
+	ttConn  *turbotunnel.QueuePacketConn
+	paths   *clientPaths
+	answers *recentAnswers
+	sizes   *payloadSizes
+	asked   byte
+}
+
+func newCutsTest(t *testing.T, rrType uint16, mtu int) *cutsTest {
+	savedType, savedSize := recordType, maxUDPPayload
+	t.Cleanup(func() { recordType, maxUDPPayload = savedType, savedSize })
+	recordType, maxUDPPayload = rrType, mtu
+	ttConn := turbotunnel.NewQueuePacketConn(turbotunnel.DummyAddr{}, 0, 8, "")
+	t.Cleanup(func() { ttConn.Close() })
+	return &cutsTest{t, ttConn, newClientPaths(nil), newRecentAnswers(), sizesBelow(testDomain), 0}
+}
+
+// packets returns the packets in an answer as they are in it, without the fillers, and how many of these there are.
+func (c *cutsTest) packets(response []byte) (packets []byte, fillers int) {
+	c.t.Helper()
+	message, err := dns.MessageFromWireFormat(response)
+	if err != nil || len(message.Answer) == 0 || message.Flags&0x0200 != 0 {
+		return nil, 0
+	}
+	if packets, err = payloadOf(&message, testDomain); err != nil {
+		c.t.Fatal(err)
+	}
+	for len(packets) >= 2 && packets[0] == 0 && packets[1] == 0 {
+		packets, fillers = packets[2:], fillers+1
+	}
+	return packets, fillers
+}
+
+// send returns the responses to one question that comes at the same time from resolvers which accept these sizes, and then once more from
+// one that accepts copySize, if that is not 0. The answer gets these packets.
+func (c *cutsTest) send(nameLen int, packets [][]byte, copySize int, sizes ...int) (responses [][]byte) {
+	c.t.Helper()
+	const id = turbotunnel.ClientID("ab")
+	for _, p := range packets {
+		c.ttConn.WriteTo(p, id)
+	}
+	question := dns.Question{Name: queryWithName(c.t, nil, nameLen).Question[0].Name, Type: recordType, Class: dns.ClassIN}
+	answer, _ := c.answers.get(&answerSpace{testDomain, c.sizes}, []byte{c.asked}, time.Now())
+	c.asked++
+	newRecord := func(size int) *record {
+		resp := &dns.Message{Flags: 0x8400, Question: []dns.Question{question}, Additional: []dns.RR{{Type: dns.RRTypeOPT, Class: 4096}}} // see responseFor
+		return &record{Resp: resp, Addr: turbotunnel.DummyAddr{}, ClientID: id, Answer: answer, Size: size}
+	}
+	send := func(sizes ...int) {
+		ch := make(chan *record, len(sizes))
+		for _, size := range sizes {
+			ch <- newRecord(size)
+		}
+		close(ch)
+		var conn messages
+		if err := sendLoop(&conn, c.paths, c.ttConn, newSessionTable(time.Minute), ch); err != nil {
+			c.t.Fatal(err)
+		}
+		responses = append(responses, conn.sent...)
+	}
+	send(sizes...)
+	if copySize > 0 {
+		send(copySize)
+	}
+	return responses
+}
+
+func randomSegment(size int) []byte {
+	data := make([]byte, size)
+	rand.NewChaCha8([32]byte{1}).Read(data)
+	return append(kcpSegment(1, kcp.IKCP_CMD_PUSH, 0, 0, size)[:kcp.IKCP_OVERHEAD], data...)
+}
+
+// A row of three bytes that a filter drops is in one record with A and AAAA only for some repetitions, wherever it is. These answers
+// have at most one record more than the first one, and only every second one does, or later three of four. Only few rows can also be made by a cut: those that
+// end like the name before the next record begins, and those that begin with the number of a record.
+func TestOtherCuts(t *testing.T) {
+	for _, test := range []struct {
+		rrType            uint16
+		mtu               int
+		longest, repeated int // names of the client, and those of the queries that get the data again
+		attempts          int // after so many, each row was broken; 0 if there is no room for more than the first answer
+	}{
+		{dns.RRTypeA, 1232, 105, 105, 4},
+		{dns.RRTypeA, 1232, 105, 38, 4},
+		{dns.RRTypeAAAA, 1232, 105, 105, 11},
+		{dns.RRTypeAAAA, 1232, 227, 227, 11},
+		{dns.RRTypeAAAA, 512, 105, 38, 11}, // polls have shorter names
+		{dns.RRTypeAAAA, 512, 105, 105, 0},
+		{dns.RRTypeAAAA, 1232, 255, 255, 0},
+		{dns.RRTypeAAAA, 4096, 105, 105, 0}, // there can be 100 records at most
+		{dns.RRTypeA, 1900, 105, 38, 0},
+	} {
+		c := newCutsTest(t, test.rrType, test.mtu)
+		packet := randomSegment(c.sizes.mtu(test.longest) - kcp.IKCP_OVERHEAD)
+		data := packet[kcp.IKCP_OVERHEAD:]
+		size := map[uint16]int{dns.RRTypeA: 4, dns.RRTypeAAAA: 16}[test.rrType] // of the data in a record
+		first := c.send(test.longest, [][]byte{packet}, 0, test.mtu)[0]
+		var responses [][]byte
+		for i := range 43 {
+			response := c.send(test.repeated, [][]byte{packet}, 0, test.mtu)[0]
+			got, fillers := c.packets(response)
+			if !bytes.Equal(got[2:], packet) {
+				t.Fatalf("%+v: repetition %d has %x", test, i+1, got)
+			}
+			usual := len(first) - test.longest + test.repeated
+			expected := append([]int{0, 1, 0, 2, 0, 3, 4, 5, 0, 6, 7, 1, 0, 2, 3, 4, 0, 5, 6, 7, 0, 1}, slices.Repeat([]int{-1}, 43)...)[i]
+			if test.attempts == 0 {
+				expected = 0
+			} else if test.rrType == dns.RRTypeA {
+				expected = min(expected, 1)
+			}
+			isLarger := len(response) == usual+12+size
+			if len(response) > test.mtu || len(response) != usual && !isLarger || isLarger != (fillers > 0) || expected >= 0 && fillers != expected {
+				t.Errorf("%+v: repetition %d has %d bytes and %d fillers, expected %d, the first answer has %d bytes", test, i+1, len(response), fillers, expected, usual)
+			}
+			responses = append(responses, response)
+		}
+		if test.attempts == 0 {
+			continue
+		}
+		rows := 0
+		for at := range len(data) - 2 {
+			row, last := data[at:at+3], -1
+			number := append([]byte{0, byte(size)}, row...) // after the length of a record
+			if bytes.LastIndex(data, row) != at || row[2] == 0xc0 || slices.ContainsFunc(responses, func(r []byte) bool { return bytes.Contains(r, number) }) {
+				continue
+			}
+			rows++
+			for i, response := range responses {
+				if !bytes.Contains(response, row) {
+					last = i
+				} else if i-last >= test.attempts {
+					t.Fatalf("%+v: the row %x at %d is in %d answers one after the other", test, row, at, i-last)
+				}
+			}
+		}
+		if most := len(data) - 2; rows < most*9/10 {
+			t.Errorf("%+v: only %d of %d rows count", test, rows, most)
+		}
+	}
+}
+
+// Whatever a resolver accepts, it gets the packets of an answer again with A and AAAA if it got them the first time, and is not told to
+// ask over TCP only because of the fillers. That is also so if another one with more room asks at the same time, and for a copy later. No
+// answer is larger than -mtu, also over TCP.
+func TestOtherCutsFit(t *testing.T) {
+	const tcp = math.MaxUint16
+	for _, rrType := range []uint16{dns.RRTypeA, dns.RRTypeAAAA} {
+		plain, larger := 0, 0
+		fit := func(mtu, nameLen, step int, sizes ...int) {
+			for length := kcp.IKCP_OVERHEAD + 1; length <= 491; length += step {
+				for _, several := range []bool{false, true} {
+					for _, copySize := range []int{0, 512, 700, 1060, 1232} {
+						c := newCutsTest(t, rrType, mtu)
+						packets := [][]byte{randomSegment(length - kcp.IKCP_OVERHEAD)}
+						if several {
+							packets = append(packets, kcpSegment(1, kcp.IKCP_CMD_ACK, 0, 0, 0), kcpSegment(1, kcp.IKCP_CMD_ACK, 1, 0, 0))
+						}
+						if length > c.sizes.mtu(nameLen) || several && length+2*(2+kcp.IKCP_OVERHEAD) > c.sizes.mtu(nameLen) {
+							break
+						}
+						first := c.send(nameLen, packets, copySize, sizes...)
+						for i := range 4 {
+							for j, response := range c.send(nameLen, packets, copySize, sizes...) {
+								accepted := append(slices.Clone(sizes), copySize)[j]
+								before, _ := c.packets(first[j])
+								got, fillers := c.packets(response)
+								// With several packets, those that had no room the first time can take the place of others.
+								isSame := bytes.Equal(got, before) || several && len(got) > 0
+								if !isSame || len(response) > min(accepted, mtu) {
+									t.Fatalf("type %d, a packet of %d bytes (several: %v), resolvers for %v, a copy for %d: repetition %d for %d has %d bytes and %x, the first one %x", rrType, length, several, sizes, copySize, i+1, accepted, len(response), got, before)
+								}
+								if fillers > 0 {
+									larger++
+								} else if len(got) > 0 {
+									plain++
+								}
+							}
+						}
+					}
+				}
+			}
+		}
+		for _, sizes := range [][]int{{512}, {700}, {1000}, {1060}, {1232}, {tcp}, {1232, 512}, {1232, 700}, {700, 1232}, {1232, 1060}, {1060, tcp}} {
+			fit(1232, 105, 13, sizes...)
+		}
+		fit(1232, 255, 5, tcp)
+		if rrType == dns.RRTypeAAAA {
+			fit(512, 105, 5, tcp)
+		}
+		if plain < 1000 || larger < 1000 {
+			t.Errorf("type %d: %d answers without fillers, %d with some", rrType, plain, larger)
 		}
 	}
 }

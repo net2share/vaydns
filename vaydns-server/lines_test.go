@@ -461,6 +461,61 @@ func TestDownloadOverSlowUplink(t *testing.T) {
 	}
 }
 
+// With few queries per second, a small answer does not wait behind all of a download that KCP can take: with 10, that would be 10 seconds here,
+// and more with the default window. The download goes on meanwhile.
+func TestSmallAnswerBesideDownload(t *testing.T) {
+	t.Parallel()
+	server, pubkey := newServer(t, func(conn net.Conn) {
+		request := make([]byte, 1)
+		if io.ReadFull(conn, request); request[0] == 'd' {
+			conn.Write(make([]byte, 10_000_000))
+		} else {
+			conn.Write(request)
+		}
+	})
+	tunnel := newClient(t, server, pubkey)
+	tunnel.TunnelServer.RPS = 10
+	defer tunnel.Close()
+	open := func(request string) net.Conn {
+		t.Helper()
+		conn, err := tunnel.Dial(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		conn.SetDeadline(time.Now().Add(time.Minute))
+		if _, err := conn.Write([]byte(request)); err != nil {
+			t.Fatal(err)
+		}
+		return conn
+	}
+	download := open("d")
+	defer download.Close()
+	var got atomic.Int64
+	go func() {
+		for buf := make([]byte, 10_000); ; {
+			n, err := download.Read(buf)
+			if got.Add(int64(n)); err != nil {
+				return
+			}
+		}
+	}()
+	waitFor(t, "a steady download", func() bool { return got.Load() > 50_000 })
+	before, start := got.Load(), time.Now()
+	small := open("s")
+	defer small.Close()
+	if _, err := io.ReadFull(small, make([]byte, 1)); err != nil {
+		t.Fatal(err)
+	}
+	d := time.Since(start)
+	t.Logf("the small answer comes after %v, and %d kB of the download meanwhile", d, (got.Load()-before)/1000)
+	if d > 7*time.Second {
+		t.Error("that is too late")
+	}
+	if got.Load() == before {
+		t.Error("the download stands still")
+	}
+}
+
 // While the client is silent, one copy of a lost segment waits, also if the segment came together with an acknowledgement. That one goes once.
 func TestCopyWithAcknowledgement(t *testing.T) {
 	addr := sessionAddr{"client", 7}
@@ -480,6 +535,146 @@ func TestCopyWithAcknowledgement(t *testing.T) {
 		if commands := commandsOf(p); !bytes.Equal(commands, []byte{kcp.IKCP_CMD_PUSH}) {
 			t.Errorf("copy %d has the segments %d, expected only the data", i, commands)
 		}
+	}
+}
+
+// During a download, the times in our packets are those of a full line, and KCP gets its own back. See line.Stamp.
+func TestClockOfFullLine(t *testing.T) {
+	addr := sessionAddr{"client", 7}
+	c, _ := sessionsOf(t, addr)
+	l, queue := c.sessions.line(addr), c.OutgoingQueue(addr.clientID)
+	l.Taken(1000)
+	for number := range uint32(2) {
+		segment := kcpSegment(7, kcp.IKCP_CMD_PUSH, number, 0, 100)
+		binary.LittleEndian.PutUint32(segment[8:], 100_000)
+		c.WriteTo(segment, addr)
+		p := <-queue
+		earlier := 100_000 - binary.LittleEndian.Uint32(p[8:])
+		if isEarlier := earlier >= 1000 && earlier < 100_000; isEarlier != (number == 1) {
+			t.Errorf("the time in segment %d is %d ms earlier", number, earlier)
+		}
+		c.left(p, addr.clientID, &net.UDPAddr{IP: net.IPv4(192, 0, 2, 1)})
+		answer := kcpSegment(7, kcp.IKCP_CMD_ACK, number, number+1, 0)
+		copy(answer[8:12], p[8:12])
+		c.QueueIncoming(answer, addr)
+		buf := make([]byte, 100)
+		if n, _, err := c.ReadFrom(buf); err != nil || n != len(answer) {
+			t.Fatal(n, err)
+		}
+		if written := binary.LittleEndian.Uint32(buf[8:]); written != 100_000 {
+			t.Errorf("KCP gets the time %d back for segment %d, but wrote 100000", written, number)
+		}
+		time.Sleep(1100 * time.Millisecond)
+	}
+}
+
+// The clients see the wait that belongs to the window of the server, not to the default one.
+func TestClockOfWindow(t *testing.T) {
+	addr := sessionAddr{"client", 7}
+	c, conns := sessionsOf(t, addr)
+	nobody, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ln, err := kcp.ServeConn(nil, 0, 0, nobody)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ln.Close()
+	acceptSessions(ln, c.sessions, nil, 1000, "", time.Second, 64) // ends at once
+	c.sessions.remove(conns[0])
+	c.sessions.add(conns[0])
+	l := c.sessions.line(addr)
+	l.Taken(1 << 20)
+	start := time.Now()
+	for number := range uint32(200) {
+		segment, now := kcpSegment(7, kcp.IKCP_CMD_PUSH, number, 0, 100), start.Add(time.Duration(number)*time.Second/10)
+		binary.LittleEndian.PutUint32(segment[8:], 100_000)
+		l.Stamp(segment, now)
+		earlier := 100_000 - binary.LittleEndian.Uint32(segment[8:])
+		l.Check(segment, now, time.Second, false)
+		l.Leaves(segment, now)
+		l.Received(kcpSegment(7, kcp.IKCP_CMD_ACK, number, number+1, 0), now)
+		if number == 199 && (earlier < 9400 || earlier > 9700) { // 1.5 times 64 packets
+			t.Errorf("the time is %d ms earlier, expected 9500", earlier)
+		}
+	}
+}
+
+// A segment that goes again without KCP, see clientPaths.missing, has the time of a full line as well. Otherwise, the server would change the
+// time in its confirmation, but not that in the segment.
+func TestClockOfMissing(t *testing.T) {
+	_, conns := sessionsOf(t, sessionAddr{missingID, 7})
+	synctest.Test(t, func(t *testing.T) {
+		c := newMissingTest(t)
+		l := &sessionLine{Line: line.ForServer(256), conn: conns[0], lost: make(chan []byte, 8)}
+		c.table.lines.Store(sessionAddr{missingID, 7}, l)
+		l.Taken(1000)
+		pass := func(number uint32) []byte {
+			segment := kcpSegment(7, kcp.IKCP_CMD_PUSH, number, 0, 100)
+			l.Stamp(segment, time.Now())
+			l.Check(segment, time.Now(), time.Second, false)
+			return segment
+		}
+		c.send(pass(0), 1)
+		confirmation := kcpSegment(7, kcp.IKCP_CMD_ACK, 0, 1, 0)
+		c.paths.received(missingID, confirmation, time.Now())
+		l.Received(confirmation, time.Now())
+		time.Sleep(20 * time.Second)
+		c.send(pass(1), 2)
+		data, _ := c.poll(time.Second)
+		if len(data) != 1 || numberOf(data[0]) != 1 {
+			t.Fatal("the segment does not go again")
+		}
+		if ago := int32(kcpClock.Check() - binary.LittleEndian.Uint32(data[0][2+8:])); ago < 20_000 || ago > 21_100 {
+			t.Errorf("the time in it is %d ms ago, expected that of a full line, 20 s", ago)
+		}
+	})
+}
+
+// A copy that was held back has the time of a full line once, not twice, and the times in our acknowledgements, which are those of the client, stay.
+func TestClockOfHeldCopy(t *testing.T) {
+	addr := sessionAddr{"client", 7}
+	c, _ := sessionsOf(t, addr)
+	queue, lost, resolver := c.OutgoingQueue(addr.clientID), c.sessions.lostOnes(addr.clientID), &net.UDPAddr{IP: net.IPv4(192, 0, 2, 1)}
+	clockOf := func(p []byte) uint32 { return binary.LittleEndian.Uint32(p[8:]) }
+	segment := func(cmd byte, number, clock uint32, size int) []byte {
+		p := kcpSegment(7, cmd, number, 0, size)
+		binary.LittleEndian.PutUint32(p[8:], clock)
+		return p
+	}
+	c.sessions.line(addr).Taken(10_000)
+	c.WriteTo(segment(kcp.IKCP_CMD_PUSH, 0, 100_000, 100), addr)
+	c.left(<-queue, addr.clientID, resolver)
+	c.QueueIncoming(kcpSegment(7, kcp.IKCP_CMD_ACK, 0, 1, 0), addr)
+	c.ReadFrom(make([]byte, 100))
+	time.Sleep(1100 * time.Millisecond)
+
+	c.WriteTo(segment(kcp.IKCP_CMD_PUSH, 1, 101_100, 100), addr)
+	p := <-queue
+	earlier := 101_100 - clockOf(p)
+	if earlier < 1000 || earlier > 5000 {
+		t.Fatalf("the time is %d ms earlier", earlier)
+	}
+	c.left(p, addr.clientID, resolver)
+	c.WriteTo(segment(kcp.IKCP_CMD_ACK, 1, 5555, 0), addr)
+	if clock := clockOf(<-queue); clock != 5555 {
+		t.Errorf("an acknowledgement has the time %d, expected 5555", clock)
+	}
+	c.WriteTo(segment(kcp.IKCP_CMD_PUSH, 2, 101_100, 100), addr) // waits, so a copy does not go at once
+	time.Sleep(50 * time.Millisecond)
+	c.WriteTo(segment(kcp.IKCP_CMD_PUSH, 1, 101_100, 100), addr)
+	if len(lost) > 0 {
+		t.Fatal("the copy is not held back")
+	}
+	begin := time.Now()
+	select {
+	case p := <-lost:
+		if d := int32(clockOf(p) + earlier - 101_100); d < 0 || d > int32(time.Since(begin).Milliseconds())+50 {
+			t.Errorf("the time in the copy is %d ms after that in the first one, but it was held for %v", d, time.Since(begin))
+		}
+	case <-time.After(20 * time.Second):
+		t.Fatal("no copy")
 	}
 }
 
@@ -509,7 +704,7 @@ func TestSendLoopAndLines(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		c := newMissingTest(t)
 		lost := make(chan []byte, 8)
-		l := &sessionLine{Line: line.ForServer(), conn: conns[0], lost: lost}
+		l := &sessionLine{Line: line.ForServer(256), conn: conns[0], lost: lost}
 		c.table.lines.Store(sessionAddr{missingID, 7}, l)
 		c.table.lost.Store(missingID, lost)
 		room := sizesBelow(testDomain)[0] - 2
@@ -580,7 +775,7 @@ func TestLostOftenGoesAlone(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		c := newMissingTest(t)
 		lost := make(chan []byte, 8)
-		l := &sessionLine{Line: line.ForServer(), lost: lost}
+		l := &sessionLine{Line: line.ForServer(256), lost: lost}
 		c.table.lines.Store(sessionAddr{missingID, 7}, l)
 		c.table.lost.Store(missingID, lost)
 		segment := func(sn uint32) []byte { return kcpSegment(7, kcp.IKCP_CMD_PUSH, sn, 0, 50) }
