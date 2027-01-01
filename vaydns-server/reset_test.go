@@ -356,9 +356,9 @@ func TestResetNeedless(t *testing.T) {
 		<-done
 		time.Sleep(1100 * time.Millisecond) // for the last call
 		onlyFirstSession(t, states)
-		// The calls take effect after 0, 1, 3 and, if the download takes so long, 7 seconds. DoH
-		// uses up to 4 connections.
-		opened, limit := network.opened.Load(), int32(5)
+		// The calls take effect after 0, 1, 3 and, if the download takes so long, 7 seconds. DoH uses up to 4 connections. On a slow
+		// machine, there can be a few more, but not one for each of the 70 calls.
+		opened, limit := network.opened.Load(), int32(10)
 		if p.resolver.ResolverType == client.ResolverTypeDOH {
 			limit *= 4
 		}

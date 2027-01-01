@@ -859,7 +859,7 @@ func TestBackWhenTimeIsOver(t *testing.T) {
 			timer := table.timers[conn]
 			timer.Stop()
 			timer.Timer = time.AfterFunc(20*time.Second, func() {}) // it runs out, but timeOver comes later
-			time.Sleep(20 * time.Second)
+			time.Sleep(20*time.Second + 1)                          // in the same moment, either could be first
 			isBack(table)
 			table.timeOver(conn)
 			if table.open[addr] == nil {
