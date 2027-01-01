@@ -183,8 +183,9 @@ func TestStart(t *testing.T) {
 // -clientid-size has no effect, so the log says nothing about it.
 func TestDeprecatedFlags(t *testing.T) {
 	const dnstt, idSize = `level=warning msg="-dnstt-compat is deprecated`, `level=warning msg="-clientid-size is deprecated`
+	const window = `level=warning msg="-kcp-window-size is deprecated`
 	for args, expected := range map[string]string{"": "", "-dnstt-compat=false": "", "-dnstt-compat": dnstt,
-		"-clientid-size 4": idSize, "-clientid-size 2 -dnstt-compat": dnstt} {
+		"-clientid-size 4": idSize, "-clientid-size 2 -dnstt-compat": dnstt, "-kcp-window-size 128": window, "-queue-size 256": ""} {
 		output, _ := runUntil(t, listening, strings.Fields(args)...)
 		if n := strings.Count(output, "deprecated"); n != min(len(expected), 1) || !strings.Contains(output, expected) {
 			t.Errorf("%q: expected only %q, got:\n%s", args, expected, output)

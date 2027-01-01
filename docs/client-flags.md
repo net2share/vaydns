@@ -96,7 +96,7 @@ These flags apply to all transports (UDP, TCP, DoH, DoT) on the client side. The
 | Flag                   | Description                                                        | Default |
 | ---------------------- | ------------------------------------------------------------------ | ------- |
 | `-queue-size N`        | Packet queue size for transport and DNS layers                     | `512`   |
-| `-kcp-window-size N`   | KCP send/receive window size in packets (0 = queue-size/2). Must be <= queue-size, and is at most 65535. | `0`     |
+| `-kcp-window-size N`   | [Deprecated](upgrading.md#moving-to-v05), but works as before in v0.4. KCP send/receive window size in packets (0 = queue-size/2). Must be <= queue-size, and is at most 65535. Leave it out, see [Websites load slowly beside a download](tuning.md#websites-load-slowly-beside-a-download). | `0`     |
 | `-queue-overflow MODE` | Queue overflow behavior: `drop` (silent discard, KCP retransmits) or `block` (backpressure). | `drop`  |
 
 > **Note:** Keep the default, `drop`: KCP sends lost packets again. With the default sizes, a queue hardly ever overflows. The client and the server can use different modes.

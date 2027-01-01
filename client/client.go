@@ -517,8 +517,13 @@ type Tunnel struct {
 	SessionCheckInterval time.Duration                 // default: 500ms; the pause of Serve after a temporary error of the listener
 	HandshakeTimeout     time.Duration                 // default: 15s
 	PacketQueueSize      int                           // default: QueueSize (512)
-	KCPWindowSize        int                           // default: PacketQueueSize/2
 	QueueOverflowMode    turbotunnel.QueueOverflowMode // default: drop
+
+	// KCPWindowSize is how many packets of KCP can be under way in each direction (default:
+	// PacketQueueSize/2).
+	//
+	// Deprecated: Leave it 0, the default is best. It works as before in v0.4, and goes away in v0.5.
+	KCPWindowSize int
 
 	// MaxSessionBuffer and MaxStreamBuffer limit how many bytes wait in memory for programs that
 	// do not read them, such as a paused download: of all streams of a session together, and of

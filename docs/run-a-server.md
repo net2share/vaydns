@@ -83,7 +83,7 @@ In the browser, set the SOCKS5 proxy to the address after `-listen`, here `127.0
 
 ## Change settings with DNSTM
 
-Where these pages name a flag of the server, such as `-mtu` or `-kcp-window-size`, use the setting of DNSTM. For a new tunnel, `tunnel add` has flags with two dashes, such as `--mtu` and `--kcp-window-size`. For an existing one:
+Where these pages name a flag of the server, such as `-mtu` or `-queue-size`, use the setting of DNSTM. For a new tunnel, `tunnel add` has flags with two dashes, such as `--mtu` and `--queue-size`. For an existing one:
 
 1. Write the configuration to a file. Make a new one each time: loading an old one removes the tunnels that you have added since, with their keys.
 
