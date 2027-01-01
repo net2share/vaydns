@@ -888,7 +888,7 @@ Everything that a program for v0.2.9 uses still works, but these functions and f
 | `NewRateLimiter`, `RateLimiter` | `TunnelServer.RPS`, `Resolver.RPS` |
 | `DNSNameCapacity`, and in the package `dns` the functions for the data in `A`, `AAAA`, `CNAME`, `NS`, `MX` and `SRV` records, `MultiRRCapacity`, `UnnumberedMultiRR` | nothing; only the old message format needs them |
 | `DnsttCompat`, `DnsttIdleTimeout`, `DnsttKeepAlive` | nothing; for a dnstt server, use a dnstt client |
-| `KCPWindowSize` | nothing; the default is best, and in v0.5 the window has a fixed size |
+| `KCPWindowSize` | nothing; the default is best, and in v0.5 the window is 256, or as large as `PacketQueueSize` if that is smaller |
 | `ClientIDSize`, `DefaultClientIDSize` | v0.5 needs no setting for it; in v0.4, it works as before |
 
 `ListenAndServe` stays.

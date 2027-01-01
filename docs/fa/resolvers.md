@@ -1,4 +1,4 @@
-<!-- translated from: 1a26c80dc1d9 -->
+<!-- translated from: c421e99343a8 -->
 # ریزالورها
 
 <div dir="rtl">

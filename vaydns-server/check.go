@@ -93,6 +93,7 @@ type checkedLimits struct {
 }
 
 // checkedDeprecated has the flags that go away in v0.5, and these names with them.
+// -kcp-window-size is not here, because its name kcp_window_size stays.
 type checkedDeprecated struct {
 	DnsttCompat  bool   `json:"dnstt_compat"`
 	ClientIDSize []int  `json:"clientid_size"` // all that the server accepts

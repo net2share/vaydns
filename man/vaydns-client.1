@@ -576,6 +576,8 @@ Default:
 .
 .It Fl queue-size Ar N
 Packet queue size for the transport and DNS layers.
+Keep the default: half of it is the window of KCP, so a smaller one makes
+downloads slower.
 Default:
 .Cm 512 .
 .
