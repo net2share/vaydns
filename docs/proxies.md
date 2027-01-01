@@ -26,7 +26,7 @@ ssh -N -D 127.0.0.1:8000 -o NoHostAuthenticationForLocalhost=yes 127.0.0.1
 curl --proxy socks5h://127.0.0.1:7000/ https://wtfismyip.com/text
 ```
 
-Client-side SOCKS (private, SSH through the tunnel). To give SSH to other people, use [sshtun-user](https://github.com/net2share/sshtun-user#readme): its users can only open tunnels, so they need `ssh -N` as below. Ensure `AllowTcpForwarding yes` (default) is set in sshd_config. The `HostKeyAlias` option lets SSH verify the host key when connecting through the tunnel:
+Client-side SOCKS (private, SSH through the tunnel). To give SSH to other people, use [SSH Tunnel Users](https://github.com/net2share/sshtun-user#readme): its users can only open tunnels, so they need `ssh -N` as below. Ensure `AllowTcpForwarding yes` (default) is set in sshd_config. The `HostKeyAlias` option lets SSH verify the host key when connecting through the tunnel:
 
 ```sh
 # Server — forward directly to SSH
