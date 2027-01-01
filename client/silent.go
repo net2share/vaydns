@@ -7,6 +7,9 @@ import (
 
 // SilentError is the error of OnState while the server does not answer anything, because the network or the resolver has probably
 // failed. The session still waits, and so do all open streams: they go on if an answer comes before Until.
+//
+// errors.As also finds the *ConnectError in Err. So look for a *SilentError first, or a session that still waits looks like a
+// failed attempt to connect.
 type SilentError struct {
 	Since time.Time // when the last answer came
 	Until time.Time // when the session ends if none comes, or a moment later
