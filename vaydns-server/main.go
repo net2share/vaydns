@@ -2098,7 +2098,7 @@ Example:
 	flag.IntVar(&clientIDSize, "clientid-size", 0, "deprecated, but works as before in v0.4; v0.5 ignores it: accept only clients with this client ID size in bytes (default 4 and 2, the defaults of clients since v0.3.0 and before). With many clients, 4 is better, because those with 2 bytes can get the same ID and interrupt each other; then clients before v0.3.0 can only connect if they set 4 too. Ignored when -dnstt-compat is set")
 	flag.StringVar(&recordTypeStr, "record-type", "", "deprecated: without it, the server answers every record type, each client with the one that it uses. With it, only this one: txt, null, cname, a, aaaa, mx, ns, srv, caa, private, https, ptr, or a number from 65280 to 65534")
 	flag.IntVar(&queueSize, "queue-size", turbotunnel.QueueSize, "packet queue size for DNS tunnel transport, at least 32")
-	flag.IntVar(&kcpWindowSize, "kcp-window-size", 0, "KCP send/receive window size in packets (0 = queue-size/2)")
+	flag.IntVar(&kcpWindowSize, "kcp-window-size", 0, "deprecated, but works as before in v0.4; goes away in v0.5: KCP send/receive window size in packets (0 = queue-size/2, which is best)")
 	flag.StringVar(&maxSilentMemoryStr, "max-silent-memory", "auto", "how much memory, in MB, sessions can hold together while they wait for clients that are silent, for example in an outage; above it, the most silent one ends (auto = as long as enough memory is left, and at most half of all memory, or 1 GB if that is more; none = no session waits for longer than twice -idle-timeout)")
 	flag.StringVar(&queueOverflowStr, "queue-overflow", string(turbotunnel.DefaultQueueOverflowMode), "queue overflow behavior: drop or block")
 
@@ -2428,6 +2428,9 @@ Example:
 			os.Exit(process.ExitConfig)
 		}
 		log.Infof("transport config: queue-size=%d kcp-window-size=%d queue-overflow=%s", queueSize, kcpWindowSize, queueOverflowMode)
+		if explicitFlags["kcp-window-size"] {
+			log.Warnf("-kcp-window-size is deprecated, but works as before in v0.4; it goes away in v0.5. Leave it out: the default is best")
+		}
 
 		var wireConfig turbotunnel.WireConfig
 		if compatDnstt {

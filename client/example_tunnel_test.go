@@ -395,7 +395,7 @@ func ExampleTunnel_settings() {
 
 	// Transport queue options
 	t.PacketQueueSize = 512                             // queue capacity
-	t.KCPWindowSize = 256                               // KCP window, at most PacketQueueSize (0 = half of it) and 65535
+	t.KCPWindowSize = 256                               // deprecated: leave it 0 (half of PacketQueueSize), the default is best
 	t.QueueOverflowMode = turbotunnel.QueueOverflowDrop // "drop" or "block"
 
 	// Memory for programs that do not read, see "Speed, traffic and memory"

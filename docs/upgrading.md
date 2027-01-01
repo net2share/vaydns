@@ -84,6 +84,7 @@ These still work, but are deprecated. v0.5 does not have them any more, or ignor
 | `-dnstt-compat` | If both sides are VayDNS, leave it out on both sides at the same time. With `-max-qname-len 253` on the client, queries stay as large as before. For dnstt clients, use the original `dnstt-server`, with the same key file. For a dnstt server, use the original `dnstt-client`. |
 | `-clientid-size` | In v0.4, it works as before, so keep it where you [need it](#client-ids). v0.5 works without it, and ignores the flag. |
 | `-record-type` on the server | Leave it out, each client then uses the type that works for it. On the client, the flag stays. |
+| `-kcp-window-size` | Leave it out on both sides. In v0.4, it works as before. In v0.5, the window is 256, as it is now with the default `-queue-size`. It then no longer depends on `-queue-size`, unless that is below 256. |
 | old functions of the client library | [New ones](client-library.md#from-the-old-functions-to-the-new-ones) |
 
 If your program speaks our message format itself: the description of the new one, with examples in bytes, comes with or before v0.5.

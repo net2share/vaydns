@@ -217,7 +217,7 @@ Known TLS fingerprints for -utls are:
 	flag.IntVar(&clientIDSize, "clientid-size", 0, "deprecated, but works as before in v0.4; v0.5 ignores it: client ID size in bytes; 0 means 4, or 2 if the server does not understand 4, as before v0.3.0, or if a query has almost no room for data (ignored when -dnstt-compat is set)")
 	flag.StringVar(&recordTypeStr, "record-type", "txt", "DNS record type for downstream data (txt, null, cname, a, aaaa, mx, ns, srv, caa, private, https, ptr), or the number of a type for private use from 65280 to 65534; private is 65399")
 	flag.IntVar(&queueSize, "queue-size", turbotunnel.QueueSize, "packet queue size for transport and DNS layers")
-	flag.IntVar(&kcpWindowSize, "kcp-window-size", 0, "KCP send/receive window size in packets (0 = queue-size/2)")
+	flag.IntVar(&kcpWindowSize, "kcp-window-size", 0, "deprecated, but works as before in v0.4; goes away in v0.5: KCP send/receive window size in packets (0 = queue-size/2, which is best)")
 	flag.StringVar(&queueOverflowStr, "queue-overflow", string(turbotunnel.DefaultQueueOverflowMode), "queue overflow behavior: drop or block")
 
 	var logLevel string
@@ -332,6 +332,9 @@ Known TLS fingerprints for -utls are:
 		}
 	} else if given["clientid-size"] {
 		log.Warnf("-clientid-size is deprecated, but works as before in v0.4, so keep it if you need it; v0.5 will ignore it")
+	}
+	if given["kcp-window-size"] {
+		log.Warnf("-kcp-window-size is deprecated, but works as before in v0.4; it goes away in v0.5. Leave it out: the default is best")
 	}
 
 	// The library checks the settings. It goes on with some values that this program has

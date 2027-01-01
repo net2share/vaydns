@@ -423,17 +423,21 @@ Default:
 Packet queue size for the transport and DNS layers, at least 32.
 Lost packets and acknowledgements go first, and have a queue of their own for up
 to 256 packets per client.
+Keep the default: half of it is the window of KCP, so a smaller one makes
+downloads slower.
 Default:
 .Cm 512 .
 .
 .It Fl kcp-window-size Ar N
+Deprecated: it works as before in v0.4, and goes away in v0.5.
+Leave it out, the default is best.
 KCP send and receive window size in packets.
 Must not be larger than
 .Fl queue-size ,
 and is at most 65535.
 0 means half of
 .Fl queue-size .
-Keep the default: since v0.4.1, a smaller window no longer helps small requests
+Since v0.4.1, a smaller window no longer helps small requests
 beside downloads when there are few queries per second, and it makes fast
 downloads and uploads slower.
 Default:
