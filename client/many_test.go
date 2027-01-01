@@ -83,6 +83,35 @@ func (r *lineResolver) udp(addr string) Resolver {
 	}}
 }
 
+// tcp is like udp, but over TCP, with connections that stay open.
+func (r *lineResolver) tcp(addr string) Resolver {
+	return Resolver{ResolverType: ResolverTypeTCP, ResolverAddr: addr, DialContext: func(context.Context, string, string) (net.Conn, error) {
+		ours, theirs := net.Pipe()
+		line := lineConn{r, turbotunnel.NewQueuePacketConn(turbotunnel.DummyAddr{}, 0, 0, "")}
+		go func() {
+			defer line.Close()
+			for {
+				p, err := readMessage(theirs)
+				if err != nil {
+					return
+				}
+				line.WriteTo(p, turbotunnel.DummyAddr{})
+			}
+		}()
+		go func() {
+			defer theirs.Close()
+			p := make([]byte, 4096)
+			for {
+				n, _, err := line.ReadFrom(p)
+				if err != nil || writeMessage(theirs, p[:n]) != nil {
+					return
+				}
+			}
+		}()
+		return ours, nil
+	}}
+}
+
 type dialedLine struct{ lineConn }
 
 func (c dialedLine) RemoteAddr() net.Addr        { return turbotunnel.DummyAddr{} }
@@ -1022,8 +1051,9 @@ func TestLimitCopiesAfterReset(t *testing.T) {
 		l := newLine(t, &lineResolver{rtt: 50 * time.Millisecond})
 		defer l.Close()
 		limiter := NewRateLimiter(20)
-		c := &DNSPacketConn{rateLimiter: limiter, current: new(dnsTransport), replaced: make(chan struct{}), forgedStats: new(ForgedStats),
+		c := &DNSPacketConn{current: new(dnsTransport), replaced: make(chan struct{}), forgedStats: new(ForgedStats),
 			QueuePacketConn: turbotunnel.NewQueuePacketConn(turbotunnel.DummyAddr{}, 0, 0, "")}
+		c.rateLimiter.Store(limiter)
 		c.replace(l.manyConn, turbotunnel.DummyAddr{}, nil)
 		if l.limiter != limiter {
 			t.Error("the copies have no limit")
@@ -3007,3 +3037,41 @@ func (c echoingResolver) LocalAddr() net.Addr              { return turbotunnel.
 func (c echoingResolver) SetDeadline(time.Time) error      { return nil }
 func (c echoingResolver) SetReadDeadline(time.Time) error  { return nil }
 func (c echoingResolver) SetWriteDeadline(time.Time) error { return nil }
+
+// While a TCP resolver rests, its connection drops everything. When a late answer ends the rest, the resolver gets queries again soon, also if
+// the other one fails in that moment.
+func TestManyResolversLateAnswerOverTCP(t *testing.T) {
+	run := func(t *testing.T, otherFails bool) {
+		synctest.Test(t, func(t *testing.T) {
+			slow, other := &lineResolver{rtt: 30 * time.Millisecond}, &lineResolver{rtt: 50 * time.Millisecond}
+			l := &lineTunnel{memory: new(resolverMemory), log: new(lines), answers: make(map[string]int)}
+			l.openWith(t, slow.tcp("192.0.2.1:53"), other.udp("192.0.2.2:53"))
+			defer l.Close()
+			answersAfter := func(d time.Duration) {
+				slow.mu.Lock()
+				defer slow.mu.Unlock()
+				slow.rtt = d
+			}
+			l.run(5*time.Second, 5*time.Millisecond)
+			answersAfter(1600 * time.Millisecond)
+			l.run(1500*time.Millisecond, 5*time.Millisecond)
+			answersAfter(30 * time.Millisecond)
+			l.run(300*time.Millisecond, 5*time.Millisecond)
+			if l.log.count("192.0.2.1:53 does not answer") != 1 || l.log.count("192.0.2.1:53 answers again") != 1 {
+				t.Fatalf("there was no rest that a late answer has ended; log: %q", l.log.text)
+			}
+			if otherFails {
+				other.set(lost)
+			}
+			begin := time.Now()
+			for slow.count(begin) == 0 && time.Since(begin) < time.Minute {
+				l.run(20*time.Millisecond, 5*time.Millisecond)
+			}
+			if d := time.Since(begin); d > 3*time.Second {
+				t.Errorf("the next query reaches the resolver only after %v", d)
+			}
+		})
+	}
+	t.Run("the other one works", func(t *testing.T) { run(t, false) })
+	t.Run("the other one fails", func(t *testing.T) { run(t, true) })
+}

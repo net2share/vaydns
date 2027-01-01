@@ -8,6 +8,7 @@ import (
 	"regexp"
 	"runtime"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -77,6 +78,50 @@ func TestRecvLoopSingleError(t *testing.T) {
 	}
 	if best >= 5*time.Millisecond { // the shortest pause
 		t.Errorf("took %v", best)
+	}
+}
+
+// fullConn gives one query and then an error. Its buffer is full, so WriteTo waits until Close.
+type fullConn struct {
+	net.PacketConn
+	query           []byte
+	writing, closed chan struct{}
+	once            sync.Once
+}
+
+func (c *fullConn) ReadFrom(p []byte) (int, net.Addr, error) {
+	if c.query == nil {
+		<-c.writing
+		return 0, nil, errEnd
+	}
+	n := copy(p, c.query)
+	c.query = nil
+	return n, &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 9}, nil
+}
+
+func (c *fullConn) WriteTo([]byte, net.Addr) (int, error) {
+	close(c.writing)
+	<-c.closed
+	return 0, net.ErrClosed
+}
+
+func (c *fullConn) Close() error { c.once.Do(func() { close(c.closed) }); return nil }
+
+// An answer that cannot be written does not keep a server that has lost its socket.
+func TestRunEndsWhileWriting(t *testing.T) {
+	conn := &fullConn{query: queryWith(t, pollOf("abcd", 0)), writing: make(chan struct{}), closed: make(chan struct{})}
+	ended := make(chan error, 1)
+	go func() {
+		ended <- run(make([]byte, 32), oneDomain(testDomain), "127.0.0.1:1", conn, nil, nil, 10*time.Second, 2*time.Second, 64, 32, "", turbotunnel.WireConfig{ClientIDSize: 4})
+	}()
+	select {
+	case err := <-ended:
+		if err != errEnd {
+			t.Errorf("got %v", err)
+		}
+	case <-time.After(10 * time.Second):
+		conn.Close()
+		t.Fatalf("it has not ended, only after Close: %v", <-ended)
 	}
 }
 

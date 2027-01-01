@@ -18,6 +18,7 @@ Keep the version of `github.com/xtaci/kcp-go/v5` that our `go.mod` has. `go get 
 | a local port that other programs connect to | [`Serve`](#serve-a-local-port), or its short form `ListenAndServe` |
 | to know whether a resolver, a key or a domain works | [`Connect`](#connect-try-a-resolver) |
 | to show the state of the tunnel, or to change the resolver after failures | [`OnState`](#states) |
+| to show how each of several resolvers is doing, or to replace one that fails | [`ResolverStatus` and `OnResolverState`](#how-each-one-is-doing) |
 | connections that go on when the network changes, or after a sleep | [`Reset`](#a-changed-network) |
 | to protect or open the sockets yourself, as in a VPN app | [`DialerControl`, `DialContext` or `Open`](#vpn-apps-and-other-cores) |
 | an app for Android or iOS | [a small wrapper](#phone-apps-with-gomobile) |
@@ -321,7 +322,7 @@ Each message has the attribute `tunnel` with the tunnel domain. Use `Logger.With
 
 | Level | What |
 |---|---|
-| Error | only a panic: in your `OnState`, or a mistake in this library when it reads an answer, which is dropped then |
+| Error | only a panic: in your `OnState` or `OnResolverState`, or a mistake in this library when it reads an answer, which is dropped then |
 | Warn | the tunnel does not work at the moment, or a setting is bad |
 | Info | a session begins, or something else that happens seldom |
 | Debug | single connections, errors that `Connect` or `Dial` return, and all settings |
@@ -365,6 +366,7 @@ r.UDPWorkers = 50                     // concurrent UDP workers (0 = 100), see "
 r.UDPSharedSocket = true              // single socket mode
 r.UDPQueriesPerSocket = 10            // queries from one socket and source port (0 = 5, -1 = keep the socket)
 r.UDPTimeout = 500 * time.Millisecond // per-query timeout
+r.RPS = 700                           // most queries per second to this resolver (0 = no limit of its own), see "Several resolvers"
 r.UDPAcceptErrors = true              // accept the first response, also an error or an empty one (disables forged filtering)
 
 // Tunnel server options
@@ -386,6 +388,7 @@ t.ReconnectMinDelay = 1 * time.Second           // the pause after the first fai
 t.ReconnectMaxDelay = 30 * time.Second          // the longest pause, at least ReconnectMinDelay
 t.SessionCheckInterval = 500 * time.Millisecond // the pause of Serve after a temporary error of the listener
 t.OnState = stateFunc                           // see "States"
+t.OnResolverState = resolverFunc                // see "Several resolvers"
 t.Logger = logger                               // see "Logging"
 
 // Transport queue options
@@ -438,7 +441,7 @@ tunnel := &client.Tunnel{
 
 The tunnel uses all of them together, for one session. It connects if any one of them works, and when one fails, the streams stay open. [Resolvers](resolvers.md#several-resolvers) says how the queries are divided, and what happens with a bad one. All other settings of a `Resolver` are its own, for example `DialerControl`. What the tunnel has learned about a resolver stays when it connects again, and is forgotten after `Reset`, except for a lower rate after a long silence.
 
-`TunnelServer.RPS` is the limit of queries for all of them together. After a long silence that looks like a limit of the resolver, the tunnel also slows down a single one by itself, for some time. When one is at its limit, its queries go to the others. When all are, the queries wait.
+`TunnelServer.RPS` is the limit of queries for all of them together, and `Resolver.RPS` that of a single resolver, also of the field `Resolver`. Set it for a resolver that goes silent after too many queries: the others then get the rest. It is not for a provider: with 700 each for `8.8.8.8:53` and `8.8.4.4:53`, Google gets up to 1,400. If a resolver is in the list twice, the first number counts. A new `RPS` in `SetResolvers` counts at once, and the resolver goes on as it is. One with `Open` begins anew then. Its limit begins anew with each session, too, and after `Reset`. With `-rps-per-resolver`, `vaydns-client` sets the same number for all of them. After a long silence that looks like a limit of the resolver, the tunnel also slows down a single one by itself, for some time. When one is at its limit, its queries go to the others. When all are, the queries wait.
 
 **`ResolverTypeUDP` and `ResolverTypeTCP` show the tunnel domain to everybody on the way,** also if other resolvers in the list are encrypted. To hide it, list only DoH and DoT. The same resolver by two ways, such as UDP and DoH, counts as two, and each is judged by itself.
 
@@ -470,15 +473,82 @@ if err := tunnel.SetResolvers(list); err != nil {
 |---|---|
 | Open connections | They stay open. |
 | A new resolver | It is used as soon as it answers. `SetResolvers` does not wait for that. |
-| One that is not in the list any more | It gets nothing from now on, and what was under way through it goes through the others. That is also so for the resolver in the field `Resolver`, if the tunnel has used that so far. |
+| One that is not in the list any more | It gets nothing from now on, and what was under way through it goes through the others, or is sent again a little later if these are at their limit. That is also so for the resolver in the field `Resolver`, if the tunnel has used that so far. |
 | One that was in the last list, with the same settings | It goes on as it is. The tunnel cannot compare functions: to change `DialContext`, for example, take the resolver out with one call and put it in again with the next. |
-| One that was in the last list, with the same `ResolverType` and `ResolverAddr`, but other settings | It is opened again, and the tunnel begins anew to find out how good it is. |
+| One that was in the last list, with the same `ResolverType` and `ResolverAddr`, but other settings than `RPS` | It is opened again, and the tunnel begins anew to find out how good it is. |
 | One with `Open` | It is always opened again, and the tunnel remembers nothing about it. |
 | None of the last ones is in the list | Everything waits until one of the new ones answers. If none does, the session ends after 15 to 20 seconds, as in any outage. |
 | There is no session | The pause before the next attempt is at most `ReconnectMinDelay` long now. |
 | An empty list | An error, and nothing changes. To stop, use `Close`. |
 
 It can be called at any time and from any goroutine. It returns at once, with an error only if the list is empty or a setting in it can never work. It also sets `tunnel.Resolvers` and empties `tunnel.Resolver`, so do not read or change these two fields in another goroutine meanwhile.
+
+### How each one is doing
+
+`ResolverStatus` says how the resolvers of the list are doing. The field `Resolver` says which one an entry is about: compare its `ResolverType` and `ResolverAddr`, and do not count places. One that is in the list twice counts once. Those with `Open` have no type and no address, see the end of this section. `OnResolverState` gets such an entry for each new state, also while the tunnel connects for the first time. It is not called if only another field changes:
+
+```go
+for _, s := range tunnel.ResolverStatus() {
+	fmt.Println(s.Resolver.ResolverAddr, s.State, s.RoundTrip, s.Answered) // 8.8.8.8:53 in use 31ms 0.97
+}
+```
+
+| State | Meaning | What an app can do |
+|---|---|---|
+| `ResolverConnecting` | It has not answered yet: since it is in the list, since `Reset`, or with this domain. | wait |
+| `ResolverInUse` | It works and gets queries, or would get some if there were more to do. | nothing |
+| `ResolverWaiting` | It works, but another one is more than twice as good. It gets a query now and then, to see whether that has changed. | nothing |
+| `ResolverResting` | It has worked, but does not answer at the moment. It gets fewer and fewer queries until it answers again. | Replace it if it has been silent for a minute and others work. If none works, wait: it is most likely the network. |
+| `ResolverUnusable` | It is no use here, although others work: no answer at all for 30 seconds, only short queries or small answers get through, or it has been silent for 10 minutes. An outage of all for more than 30 seconds does not count. | replace it |
+
+A resolver never stays unusable for good: if it works later, the state changes again. But mostly, that needs another network or another domain.
+
+| Field | Meaning |
+|---|---|
+| `Resolver`, `Domain` | the entry of your list as you gave it, and the tunnel domain |
+| `Since` | when the state began; zero if the tunnel has not used the resolver yet |
+| `Err` | why it is not in use, or gets fewer queries than it could: `ErrNoAnswer`, `ErrResolverRefused`, `ErrNoServer` (the resolver works, but gets nothing useful from the tunnel server: that may be down, or out of its reach), `ErrForged`, `ErrSizeLimit` or `ErrRateLimit` (the tunnel slows it down by itself, see [Several resolvers](#several-resolvers); your own `RPS` is no error), to compare with `errors.Is`. All others are errors of the connection to the resolver. `nil` if nothing is wrong, or nothing is known yet. |
+| `LastAnswer` | when the last answer of the tunnel server came through it, or zero |
+| `SilentSince` | since when no answer of the tunnel server has come through it although it was asked, or since when its connection fails; zero if neither is so. An error of the resolver is no answer. It begins with the first query that is overdue, so at least 5 seconds before `ResolverInUse` ends, and stays the same over all rests until an answer comes. With `ResolverResting`, it is never zero. An outage of all for more than 30 seconds does not count: after it, `SilentSince` is the end of the outage. An idle tunnel asks rarely, so an old `LastAnswer` alone says nothing. |
+| `Answered` | the share of its last 128 queries that have an answer of the tunnel server, from 0 to 1; also 0 if there were none yet. An outage of the network does not count. |
+| `RoundTrip`, `SlowRoundTrip` | how long the answers take: `RoundTrip` is the median, and one of ten takes `SlowRoundTrip` or longer. Both are 0 as long as they are not known, for example in an idle tunnel. |
+
+This app has more resolvers than it uses, `list` and `spare`. While another one is in use, it replaces each one that is unusable, or that rests and has been silent for a minute:
+
+```go
+for range time.Tick(10 * time.Second) {
+	states, changed := tunnel.ResolverStatus(), false
+	works := slices.ContainsFunc(states, func(s client.ResolverStatus) bool { return s.State == client.ResolverInUse })
+	for _, s := range states {
+		fails := s.State == client.ResolverUnusable || s.State == client.ResolverResting && time.Since(s.SilentSince) >= time.Minute
+		i := slices.IndexFunc(list, func(r client.Resolver) bool {
+			return r.ResolverType == s.Resolver.ResolverType && r.ResolverAddr == s.Resolver.ResolverAddr
+		})
+		if works && fails && i >= 0 && len(spare) > 0 { // without any that works, it is most likely the network
+			list[i], spare, changed = spare[0], append(spare[1:], list[i]), true
+		}
+	}
+	if changed {
+		if err := tunnel.SetResolvers(list); err != nil {
+			fmt.Println(err)
+		}
+	}
+}
+```
+
+- **Do not replace one after a shorter silence:** in a network with heavy losses, good resolvers are silent now and then.
+- **Measure the silence with `SilentSince`,** not with `Since`. After an outage of all, the others may rest a few seconds longer than the first one. Their `Since` is still from before the outage, so an app would replace good ones.
+- **If none is in use,** the states cannot say whether that is the network, the server or all of these resolvers. So this app then does nothing. Take others after some failed attempts to connect, as in [States](#states).
+- **`Since`, `LastAnswer` and `SilentSince` can be zero.** Check that with `IsZero` before you calculate with them or pass them on, for example to an app in another language.
+- The calls of `OnResolverState` are like those of [`OnState`](#states) and in one order with them, never two at once. So the function may take long, and it may use the tunnel.
+- A resolver that works must look different for 5 seconds before that is a new state, because a short silence is normal. After three changes within 10 minutes, it is a minute, so one that goes back and forth does not call you all the time. All other changes count at once, such as the first answer or the end of a rest.
+- If more than 100 calls wait for your function, older ones about the same resolver are left out.
+- After `Reset`, and with another domain, each one begins with `ResolverConnecting` again. A new session with the same domain goes on with the last states, and does not report them again.
+- After `SetResolvers` has taken one out, a change that was waiting for your function can still come. After `Close`, none does, except for one that is just about to begin.
+- One with `Open` begins anew with each `SetResolvers`, as [above](#changing-the-list).
+- **Several with `Open` look the same,** because they have no type and no address, and functions cannot be compared. Only `ResolverStatus` can tell them apart, by the order: its entries come in that of the list. `OnResolverState` cannot, so call `ResolverStatus` there. The app above does not work with several of them.
+- `vaydns-client` uses the resolvers in the same way, but has no states: it takes no commands while it runs. Its log says when a resolver rests and when it answers again.
+- For a tunnel with a single resolver, use `Resolvers` with one entry. With the field `Resolver`, there is no status.
 
 ## TLS fingerprint
 
@@ -566,7 +636,7 @@ resolver := client.Resolver{
 
 ### Open
 
-Here the tunnel only exchanges DNS messages with a `net.PacketConn` of yours. All other fields of the `Resolver` stay empty.
+Here the tunnel only exchanges DNS messages with a `net.PacketConn` of yours. All other fields of the `Resolver` except `RPS` stay empty.
 
 ```go
 resolver := client.Resolver{
@@ -600,7 +670,9 @@ resolver := client.Resolver{
 
 To use several resolvers, you do not need this, see [Several resolvers](#several-resolvers).
 
-It opens only the connection to the resolver and does not ask the tunnel server. To find out whether a tunnel works, use [`Tunnel.Connect`](#connect-try-a-resolver).
+A limit of queries (`RPS`) has no effect on what `PacketConn` returns. Set it beside `Open`, as in `client.Resolver{Open: ..., RPS: 700}`.
+
+`PacketConn` opens only the connection to the resolver and does not ask the tunnel server. To find out whether a tunnel works, use [`Tunnel.Connect`](#connect-try-a-resolver).
 
 Give `PacketConn` the context of `Open`, as here, also when you replace a connection later. The context carries `PacketQueueSize` and `QueueOverflowMode` of the tunnel, its domain and record type for the filter against forged answers, and what also counts after a reconnect: the time that a DoH resolver has told the client to wait, how much a TCP or DoT resolver allows on each connection, and the TLS fingerprint that has worked.
 
@@ -736,7 +808,7 @@ The only connections are those to the resolver, and `Protect` keeps them out of 
 
 ## Speed, traffic and memory
 
-**UDP workers.** Over UDP, a worker waits for the answer to its query before it sends the next one, so `UDPWorkers` limits the speed. More of them can make a tunnel faster when the resolver is far away, but public resolvers limit the number of queries, and may then stop answering for a while. In our tests, Google (`8.8.8.8`) went silent for a domain for about 15 minutes after about a minute with around 1,000 queries per second, from all users of the domain together. With `TunnelServer.RPS = 700` and one client, it kept answering in a test of 4 minutes. `RPS` counts for each tunnel, so several busy ones need a smaller number.
+**UDP workers.** Over UDP, a worker waits for the answer to its query before it sends the next one, so `UDPWorkers` limits the speed. More of them can make a tunnel faster when the resolver is far away, but public resolvers limit the number of queries, and may then stop answering for a while. In our tests, Google (`8.8.8.8`) went silent for a domain for about 15 minutes after about a minute with around 1,000 queries per second, from all users of the domain together. With `TunnelServer.RPS = 700` and one client, it kept answering in a test of 4 minutes. Both `RPS` count for each tunnel, so several busy ones need a smaller number.
 
 **An idle tunnel.** With the defaults, an open tunnel that nobody uses needs about 70 MB a day over UDP. With a `KeepAlive` of 5 s on both sides (`-keepalive 5s` on the server), it is about 30 MB. In return, messages that the server sends by itself arrive later.
 
@@ -767,7 +839,7 @@ Everything that a program for v0.2.9 uses still works, but these functions and f
 | `UTLSClientHelloID`, `SampleUTLSDistribution`, `UTLSLookup`, `UTLSClientHelloIDMap`, `UTLSDialContext`, `NewUTLSRoundTripper` | [`Resolver.Fingerprints`](#tls-fingerprint), `FingerprintNames` |
 | `NewDNSPacketConn`, `DNSPacketConn`, `turbotunnel.WireConfig` | `Tunnel`, with [`Resolver.Open`](#vpn-apps-and-other-cores) for a transport of your own |
 | `NewUDPPacketConn`, `NewTLSPacketConn`, `NewHTTPPacketConn`, their types, `ForgedStats` | [`Resolver.PacketConn`](#packetconn-our-transports-in-yours) |
-| `NewRateLimiter`, `RateLimiter` | `TunnelServer.RPS` |
+| `NewRateLimiter`, `RateLimiter` | `TunnelServer.RPS`, `Resolver.RPS` |
 | `DNSNameCapacity`, and in the package `dns` the functions for the data in `A` and `AAAA` records, `MultiRRCapacity`, `UnnumberedMultiRR` | nothing; only the old message format needs them |
 | `DnsttCompat`, `DnsttIdleTimeout`, `DnsttKeepAlive` | nothing; for a dnstt server, use a dnstt client |
 | `ClientIDSize`, `DefaultClientIDSize` | v0.5 needs no setting for it; in v0.4, it works as before |

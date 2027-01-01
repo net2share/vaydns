@@ -63,7 +63,7 @@ func TestCopySettings(t *testing.T) {
 		case reflect.String:
 			f.SetString(field.Name)
 		case reflect.Func:
-			f.Set(reflect.ValueOf(func(State, error) {}))
+			f.Set(reflect.MakeFunc(f.Type(), func([]reflect.Value) []reflect.Value { return nil }))
 		case reflect.Pointer:
 			f.Set(reflect.New(f.Type().Elem()))
 		case reflect.Slice:
@@ -253,7 +253,7 @@ func TestStateQueueBlocked(t *testing.T) {
 	link := &stateSource{onState: func(state State, err error) {
 		blocked <- struct{}{}
 		<-block
-		got = append(got, stateChange{nil, state, err})
+		got = append(got, stateChange{state: state, err: err})
 	}}
 	q.add(link, StateConnected, nil)
 	<-blocked
@@ -269,7 +269,7 @@ func TestStateQueueBlocked(t *testing.T) {
 	close(block)
 	eventually(t, "the goroutine is still running", func() bool { q.mu.Lock(); defer q.mu.Unlock(); return !q.running })
 	n := len(got)
-	if got[n-2].state != StateConnected || got[n-1] != (stateChange{nil, StateDisconnected, last}) {
+	if got[n-2].state != StateConnected || got[n-1] != (stateChange{state: StateDisconnected, err: last}) {
 		t.Errorf("the last states are %v", got[n-3:])
 	}
 
@@ -291,7 +291,7 @@ func TestStateQueueBlocked(t *testing.T) {
 	q.end(link, last)
 	close(block)
 	eventually(t, "the goroutine is still running", idle)
-	expected := []stateChange{{nil, StateConnected, nil}, {nil, StateDisconnected, ended}, {nil, StateConnected, nil}}
+	expected := []stateChange{{state: StateConnected}, {state: StateDisconnected, err: ended}, {state: StateConnected}}
 	if !slices.Equal(got[n:], expected) {
 		t.Errorf("after the end of a link: %v", got[n:])
 	}

@@ -350,6 +350,7 @@ var (
 	socketControl   func(network, address string, c syscall.RawConn) error
 	dialFunction    func(ctx context.Context, network, address string) (net.Conn, error)
 	stateFunc       func(state client.State, err error)
+	resolverFunc    func(status client.ResolverStatus)
 	logger          *slog.Logger
 )
 
@@ -367,6 +368,7 @@ func ExampleTunnel_settings() {
 	r.UDPSharedSocket = true              // single socket mode
 	r.UDPQueriesPerSocket = 10            // queries from one socket and source port (0 = 5, -1 = keep the socket)
 	r.UDPTimeout = 500 * time.Millisecond // per-query timeout
+	r.RPS = 700                           // most queries per second to this resolver (0 = no limit of its own), see "Several resolvers"
 	r.UDPAcceptErrors = true              // accept the first response, also an error or an empty one (disables forged filtering)
 
 	// Tunnel server options
@@ -388,6 +390,7 @@ func ExampleTunnel_settings() {
 	t.ReconnectMaxDelay = 30 * time.Second          // the longest pause, at least ReconnectMinDelay
 	t.SessionCheckInterval = 500 * time.Millisecond // the pause of Serve after a temporary error of the listener
 	t.OnState = stateFunc                           // see "States"
+	t.OnResolverState = resolverFunc                // see "Several resolvers"
 	t.Logger = logger                               // see "Logging"
 
 	// Transport queue options

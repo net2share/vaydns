@@ -130,7 +130,7 @@ type Resolver struct {
 	DialContext func(ctx context.Context, network, address string) (net.Conn, error)
 
 	// Open, if set, opens a transport of the program that is used instead of ours. It
-	// replaces the whole resolver, so all other fields must be empty: use
+	// replaces the whole resolver, so all other fields except RPS must be empty: use
 	// Resolver{Open: ...}, not NewResolver.
 	//
 	// The connection carries whole DNS messages: WriteTo sends a query to any resolver,
@@ -145,6 +145,13 @@ type Resolver struct {
 	// ReadFrom or WriteTo ends the session, except for a timeout or a syscall.Errno such as
 	// ENETUNREACH: these can pass.
 	Open func(ctx context.Context) (net.PacketConn, error)
+
+	// RPS is how many queries per second this resolver gets at most; 0 or less means no limit of its own. The limit of
+	// TunnelServer.RPS is for all together, and counts as well. With several resolvers, the others get what this
+	// one may not get any more. A new number in SetResolvers does not open the resolver again, except for one with
+	// Open. The limit of such a one begins anew with each session, SetResolvers and Reset. RPS has no effect on what
+	// PacketConn returns: set it where Open is.
+	RPS float64
 
 	// UDP transport settings (only apply to ResolverTypeUDP).
 	UDPWorkers      int           // concurrent UDP workers (0 or less = DefaultUDPWorkers)
@@ -423,8 +430,8 @@ type Tunnel struct {
 
 	// Resolvers, if set, are used together for one session. Then Resolver must be empty. The tunnel
 	// connects if any one of them works, and when one fails, the streams stay open. Those that answer
-	// fast and lose little get the queries. RPS is the limit for all together. SetResolvers changes
-	// the list during the session.
+	// fast and lose little get the queries. TunnelServer.RPS is the limit for all together, and
+	// Resolver.RPS that of each one. SetResolvers changes the list during the session.
 	//
 	// Two are the same if ResolverType and ResolverAddr are equal; the second one is ignored. The same
 	// resolver over UDP and DoH, for example, counts as two. With UDP or TCP in the list, everybody on
@@ -449,6 +456,23 @@ type Tunnel struct {
 	// Close itself is not reported, and no call begins after it, except for one that was
 	// just about to. So one call can still be running when Close returns.
 	OnState func(state State, err error)
+
+	// OnResolverState, if set, is called when one of Resolvers gets another state, also while the tunnel
+	// connects, but not if only another field of its status changes. When the tunnel uses a resolver for the first
+	// time, the state is ResolverConnecting, and also after Reset or with another domain. A new session with the
+	// same domain goes on with the last states.
+	//
+	// One that works must look different for 5 seconds before that is a new state, or for a minute after three
+	// changes in 10 minutes. All other changes count at once, such as the first answer or the end of a rest.
+	//
+	// The calls are like those of OnState, and in one order with them: there is never more than one at a time.
+	// So the function may use the tunnel, for example SetResolvers. A change that is waiting for the function
+	// still comes after SetResolvers has taken the resolver out. If more than 100 calls wait, older ones about the
+	// same resolver are left out. After Close, at most one call can come that was just about to begin.
+	//
+	// Resolvers with Open have no type and no address. If there are several, only the order in ResolverStatus tells
+	// them apart. The Initiate* steps do not call this function.
+	OnResolverState func(status ResolverStatus)
 
 	// Logger is for the messages of Connect, Dial and Serve; nil means slog.Default(). To
 	// turn them off, use slog.New(slog.DiscardHandler). Each has the attribute "tunnel" with
@@ -789,7 +813,7 @@ func (t *Tunnel) tcpLimit(r Resolver) *tcpLimit {
 		}
 		t.tcpLimits[key] = limit
 	}
-	limit.setNoRepeats(t.TunnelServer.RPS > 0)
+	limit.setNoRepeats(t.TunnelServer.RPS > 0 || r.RPS > 0)
 	return limit
 }
 
@@ -816,7 +840,7 @@ func (t *Tunnel) forgetLimits() {
 // WriteTo. ctx is only for connecting. The caller has called checkConnection.
 func (r Resolver) connect(ctx context.Context, o connectOptions) (net.PacketConn, net.Addr, error) {
 	if r.Open != nil {
-		o.opened = new(openedResolvers)
+		o.opened, o.rps = new(openedResolvers), r.RPS
 		conn, err := r.Open(context.WithValue(ctx, connectOptionsKey{}, o))
 		if err == nil && conn == nil {
 			err = errors.New("Open returned neither a connection nor an error")
@@ -976,9 +1000,17 @@ func (t *Tunnel) InitiateDNSPacketConn(domain dns.Name) error {
 	return nil
 }
 
+// rateLimiter returns the limit for all queries. That for each of Resolvers is in manyConn. The original has it for all
+// sessions, so that it also holds when one follows another.
+func (t *Tunnel) rateLimiter() *RateLimiter {
+	rps := t.TunnelServer.RPS
+	if !t.ownMemory().isSet() { // else Resolver is from before SetResolvers
+		rps = lowerLimit(rps, t.Resolver.RPS)
+	}
+	return cmp.Or(t.original, t).queryRate.limiter(rps)
+}
+
 func (t *Tunnel) openDNS(tr *transport, domain dns.Name) {
-	// The original has it for all sessions, so that the limit also holds when one follows another.
-	rateLimiter := cmp.Or(t.original, t).queryRate.limiter(t.TunnelServer.RPS)
 	maxQnameLen := t.TunnelServer.effectiveMaxQnameLen()
 	rrType, _ := t.TunnelServer.rrType() // see check
 	isAnswer := func(resp *dns.Message) bool { return isAnswer(resp, domain, rrType) }
@@ -988,7 +1020,7 @@ func (t *Tunnel) openDNS(tr *transport, domain dns.Name) {
 		// The original remembers it for later sessions.
 		search = newIDSearch(&cmp.Or(t.original, t).idMemory, tr.forgedStats.logger())
 	}
-	tr.dnsPacketConn = newDNSPacketConn(tr.resolverConn, tr.remoteAddr, domain, rateLimiter, maxQnameLen, t.TunnelServer.MaxNumLabels, t.TunnelServer.wireConfig(domain), tr.forgedStats, rrType, t.effectivePacketQueueSize(), t.effectiveQueueOverflowMode(), search)
+	tr.dnsPacketConn = newDNSPacketConn(tr.resolverConn, tr.remoteAddr, domain, t.rateLimiter(), maxQnameLen, t.TunnelServer.MaxNumLabels, t.TunnelServer.wireConfig(domain), tr.forgedStats, rrType, t.effectivePacketQueueSize(), t.effectiveQueueOverflowMode(), search)
 }
 
 // InitiateKCPConn opens a KCP connection over the DNS packet connection.

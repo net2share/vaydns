@@ -41,7 +41,7 @@ jobs:
       - name: Test
         shell: bash # with pipefail
         run: |
-          go test -race -v -timeout 15m ./... | tee "$RUNNER_TEMP/race.log"
+          go test -race -v -timeout 25m ./... | tee "$RUNNER_TEMP/race.log"
           again=$(sed -n 's/.*--- SKIP: \(TestPool[A-Za-z0-9_]*\).*/\1/p' "$RUNNER_TEMP/race.log" | sort -u | tr '\n' '|')
           if [ -n "$again" ]; then
             go test -race -v -count=1 -parallel 1 -run "^(${again%|})\$" ./client | tee "$RUNNER_TEMP/again.log"
@@ -87,7 +87,7 @@ jobs:
         env:
           CGO_ENABLED: '0'
           GOARCH: '386'
-        run: go test -timeout 15m ./client ./dns ./noise ./turbotunnel ./internal/kcpcheck ./internal/line ./internal/smux ./vaydns-server
+        run: go test -timeout 25m ./client ./dns ./noise ./turbotunnel ./internal/kcpcheck ./internal/line ./internal/smux ./vaydns-server
 
   # linux/mips, for routers, is the only big-endian release. QEMU is slow, so
   # this runs only tests that read and write packets.
