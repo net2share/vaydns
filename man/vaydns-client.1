@@ -61,7 +61,8 @@ to specify what form of DNS to use.
 If there are several, of the same or of different kinds,
 the client uses all these resolvers together for one session.
 It starts if any one of them works, and goes on when one fails.
-A resolver that is slow or loses many queries gets few or none while there are better ones,
+A resolver that is much slower or loses many queries gets few or none while there are better
+ones,
 and one that does not answer is tried again with growing pauses.
 The same resolver in two ways, for example with
 .Fl udp

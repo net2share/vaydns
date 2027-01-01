@@ -392,6 +392,20 @@ func (l *Line) Look(p []byte) (wait time.Duration, ok bool) {
 	return wait, ok
 }
 
+// IsConfirmed returns whether the other side has everything in p. Ask it when a packet would leave: a copy can be confirmed while it waits,
+// and then it must not take the place of another one. A packet with anything else than data is never confirmed.
+func (l *Line) IsConfirmed(p []byte) bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	for seg := range kcpcheck.Segments(p) {
+		number := binary.LittleEndian.Uint32(seg[kcp.IKCP_SN_OFFSET:])
+		if seg[4] != kcp.IKCP_CMD_PUSH || int32(number-l.first) >= 0 && !l.segments[number].confirmed {
+			return false
+		}
+	}
+	return true
+}
+
 // Next is for a packet that was lost, after its next copy has got a place. It returns when to call Check for one more, or 0 if it has not
 // left yet. This one can get lost as well, and KCP notices only the first time early that something was lost. Some networks drop a packet
 // every time, so the wait gets longer. But it goes on: if 40 of 100 answers get lost, some packets need a dozen copies, and KCP can take a

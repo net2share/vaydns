@@ -4,11 +4,13 @@ import (
 	"bytes"
 	"encoding/binary"
 	"net"
+	"strings"
 	"sync"
 	"testing"
 	"testing/synctest"
 	"time"
 
+	"github.com/net2share/vaydns/dns"
 	"github.com/net2share/vaydns/internal/line"
 	"github.com/net2share/vaydns/turbotunnel"
 	"github.com/xtaci/kcp-go/v5"
@@ -384,6 +386,136 @@ func TestEachPacketIsCounted(t *testing.T) {
 		}
 		<-sent
 	})
+}
+
+// A copy that is confirmed while it waits does not take the place of other data or of a poll. All else leaves.
+func TestConfirmedInQueue(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		sent := make(blockedConn)
+		transport := gatedConn{sent, make(chan struct{})}
+		dnsConn := NewDNSPacketConn(transport, turbotunnel.DummyAddr{}, testDomain(t), nil, 0, 0, turbotunnel.WireConfig{ClientIDSize: 4}, nil, 0, 0, "")
+		defer func() { dnsConn.Close(); transport.Close() }()
+		live := newLiveness()
+		live.conv.Store(1) // of kcpSegment
+		live.line = line.New(4)
+		dnsConn.live.Store(live)
+		data := func(number uint32) []byte { return kcpSegment(kcp.IKCP_CMD_PUSH, 0, number, 0, "data") }
+		ofOther := data(0)
+		ofOther[0]++ // another session
+		withAck := append(kcpSegment(kcp.IKCP_CMD_ACK, 0, 0, 0, ""), data(0)...)
+		put := func(packets ...[]byte) {
+			for _, p := range packets {
+				dnsConn.WriteTo(p, turbotunnel.DummyAddr{})
+			}
+			synctest.Wait()
+		}
+		expect := func(what string, packet []byte) {
+			t.Helper()
+			begin := time.Now()
+			if payload := packetOf(t, <-sent); !bytes.Equal(payload, packet) {
+				t.Errorf("%s: %x has left, expected %x", what, payload, packet)
+			}
+			if d := time.Since(begin); d > 0 {
+				t.Errorf("%s: that took %v", what, d)
+			}
+			synctest.Wait()
+		}
+
+		put(data(0)) // the loop takes it at once, and waits for the transport
+		expect("the first one", data(0))
+		put(data(1), data(0), data(0), withAck, ofOther, data(2), data(1)) // the loop waits with the first one
+		live.line.Received(kcpSegment(kcp.IKCP_CMD_ACK, 0, 0, 0, ""), time.Now())
+		expect("before the copies", data(1))
+		expect("a copy with an acknowledgement", withAck)
+		expect("one of another session", ofOther)
+		expect("new data", data(2))
+		expect("a copy that is not confirmed", data(1))
+
+		// After Reset, a copy is there to get an answer.
+		put(data(3))
+		dnsConn.urgent <- data(0)
+		expect("the next data", data(3))
+		expect("an urgent copy", data(0))
+
+		put(data(4), data(0), data(0))
+		dnsConn.pollChan <- struct{}{}
+		expect("the data before the poll", data(4))
+		expect("a poll", nil)
+
+		// The loop waits for a packet now, and there is nothing else.
+		put(data(0))
+		select {
+		case p := <-sent:
+			t.Errorf("a confirmed copy makes the loop send %x", packetOf(t, p))
+		default:
+		}
+	})
+}
+
+// KCP writes, answers arrive and the sending loop takes packets, all at the same time. This is for the race detector.
+func TestConfirmedAtTheSameTime(t *testing.T) {
+	queue := turbotunnel.NewQueuePacketConn(turbotunnel.DummyAddr{}, 0, 0, "")
+	defer queue.Close()
+	dnsConn := &DNSPacketConn{QueuePacketConn: queue}
+	live := newLiveness()
+	live.conv.Store(1) // of kcpSegment
+	live.line = line.New(4)
+	dnsConn.live.Store(live)
+	conn, outgoing := livePacketConn{dnsConn, live}, queue.OutgoingQueue(turbotunnel.DummyAddr{})
+	const segments = 2000
+	var writers, loops sync.WaitGroup
+	writers.Go(func() {
+		for number := range uint32(segments) {
+			conn.WriteTo(kcpSegment(kcp.IKCP_CMD_PUSH, 0, number, 0, "data"), turbotunnel.DummyAddr{})
+		}
+	})
+	writers.Go(func() {
+		for number := range uint32(segments) {
+			live.line.Received(kcpSegment(kcp.IKCP_CMD_ACK, 0, number, number/2, ""), time.Now())
+		}
+	})
+	done := make(chan struct{})
+	for range 2 {
+		loops.Go(func() {
+			for {
+				select {
+				case <-done:
+					return
+				case p := <-outgoing:
+					dnsConn.leaves(p, len(outgoing))
+				default:
+					live.line.IsConfirmed(kcpSegment(kcp.IKCP_CMD_PUSH, 0, segments/2, 0, "data"))
+				}
+			}
+		})
+	}
+	writers.Wait()
+	close(done)
+	loops.Wait()
+}
+
+// packetOf returns the packet in a query, or nil if it is a poll.
+func packetOf(t *testing.T, query []byte) []byte {
+	message, err := dns.MessageFromWireFormat(query)
+	if err != nil {
+		t.Fatal(err)
+	}
+	labels, ok := message.Question[0].Name.TrimSuffix(testDomain(t))
+	if !ok {
+		t.Fatal("another domain")
+	}
+	payload, err := base32Encoding.DecodeString(strings.ToUpper(string(bytes.Join(labels, nil))))
+	if err != nil {
+		t.Fatal(err)
+	}
+	payload = payload[4:] // the ClientID
+	if len(payload) == pollNonceLen {
+		return nil
+	}
+	if payload[0] == 0 { // filler
+		payload = payload[1:]
+	}
+	return payload[1:][:payload[0]]
 }
 
 // In a download with few queries per second, there are more acknowledgements in the queue than anything else. Data must not have to

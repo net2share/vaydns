@@ -1097,12 +1097,17 @@ func (c *DNSPacketConn) waitForRoom() {
 	}
 }
 
-// leaves tells the session of p that sendLoop has taken it from the queue.
-func (c *DNSPacketConn) leaves(p []byte, queued int) {
+// leaves tells the session of p that sendLoop has taken it from the queue, and returns whether to send it: not if it is a copy that was
+// confirmed while it waited. With several resolvers, that happens to many that have gone to the slower ones.
+func (c *DNSPacketConn) leaves(p []byte, queued int) bool {
 	if live := c.live.Load(); live != nil && len(p) >= kcp.IKCP_OVERHEAD && binary.LittleEndian.Uint32(p) == live.conv.Load() {
 		live.line.Queued(queued)
+		if live.line.IsConfirmed(p) {
+			return false
+		}
 		live.line.Leaves(p, time.Now())
 	}
+	return true
 }
 
 // noteTaken is for a transport, after it has taken a message from its outgoing queue.
@@ -1185,7 +1190,9 @@ func (c *DNSPacketConn) sendLoop() {
 			case <-closed:
 				return
 			case p = <-outgoing:
-				c.leaves(p, len(outgoing))
+				if !c.leaves(p, len(outgoing)) {
+					continue
+				}
 			default:
 				p = acks.join(nil)
 				onlyAcks = p != nil
@@ -1197,7 +1204,9 @@ func (c *DNSPacketConn) sendLoop() {
 				return
 			case p = <-c.urgent:
 			case p = <-outgoing:
-				c.leaves(p, len(outgoing))
+				if !c.leaves(p, len(outgoing)) {
+					continue
+				}
 			case <-searchAgain:
 				c.search.wakeUp() // for the select above
 				continue
