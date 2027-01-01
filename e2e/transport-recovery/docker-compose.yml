@@ -79,7 +79,7 @@ services:
     command: >
       vaydns-client -udp 172.28.0.10:53 -pubkey-file /keys/server.pub
       -domain s.example.com -listen 0.0.0.0:7000
-      -idle-timeout 10s -keepalive 2s -session-check-interval 500ms
+      -idle-timeout 10s -keepalive 2s
       -reconnect-min 1s -reconnect-max 5s -log-level info
     depends_on:
       server:
