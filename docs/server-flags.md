@@ -15,8 +15,9 @@ If DNSTM runs your server, it sets these flags, see [Change settings with DNSTM]
 | `-pubkey-file PATH`  | With `-gen-key`, write the public key to this file                | —          |
 | `-force`             | With `-gen-key`, replace key files that exist and are not empty   | `false`    |
 | `-mtu N`             | Largest DNS response in bytes, at most 4096. See [Payload sizes](tuning.md#payload-sizes). At least `377`; some [record types](resolvers.md#record-types) need more. | `1232`     |
-| `-idle-timeout D`    | Session idle timeout, the same as on the clients. The server ends a session after twice this time without any packet from the client, or after at least 5 minutes if programs behind it have stopped taking their data. | `10s`      |
+| `-idle-timeout D`    | Session idle timeout, the same as on the clients. The server ends a session after twice this time without any packet from the client. One with an open connection, or with one that has closed less than a minute before, has 12 times this time, at most 2 minutes, but at least twice this time, because the network or a resolver may have failed. See `-max-silent-memory` for how much memory these can hold. If programs behind the server have stopped taking their data, a session has at least 5 minutes. | `10s`      |
 | `-keepalive D`       | Keepalive ping interval, the same as on the clients. Must be less than `-idle-timeout`. `0` means the default. | `2s`      |
+| `-max-silent-memory N` | How much memory, in MB, sessions can hold together that wait for a silent client, for example in an outage. It is a rough sum. Above it, the one that has been silent the longest ends, and its client connects again. 1000 MB are enough for about 2,000 clients with one idle connection each, or for 700 with a full download each. With `auto`, sessions wait as long as enough memory is left, see [Memory](#memory). With a number, they also end earlier when little is left. With `none`, no session waits, and all end after twice `-idle-timeout`. | `auto` |
 | `-fallback ADDR`     | UDP endpoint to forward non-DNS packets to (e.g. `127.0.0.1:8888`), for at most 4096 senders at a time: when one more comes, the one that has been silent the longest is dropped | —          |
 | `-dnstt-compat`      | [Deprecated](upgrading.md#moving-to-v05). Use original dnstt wire format (8-byte ClientID, padding prefixes). Also changes some defaults, see [dnstt compatibility](upgrading.md#what--dnstt-compat-changes). | `false`    |
 | `-clientid-size N`   | [Deprecated](upgrading.md#moving-to-v05), but works as before in v0.4. Accept only clients with this ClientID size in bytes. Normally, leave it out. With many users, set `4`, see [Client IDs](upgrading.md#client-ids). No effect with `-dnstt-compat`. | `4` and `2` |
@@ -31,6 +32,16 @@ If DNSTM runs your server, it sets these flags, see [Change settings with DNSTM]
 ## Connections of a session
 
 A session has at most 2048 connections at a time. One that the client has closed counts until the program behind the server has closed it too, at most about a minute. Only if the program has stopped reading in the middle of a large upload (about 4 MB with TCP, 0.4 MB with a Unix socket), it counts until the session ends. More are closed at once, the others go on, and the log says so.
+
+## Memory
+
+After an outage with many clients, the server can need much more memory than before for up to 2 minutes: some clients open a new session, while the server still keeps the old one. With `-max-silent-memory auto`, the default, this needs no settings:
+
+- **On Linux,** the server looks once a second how much memory is left: on the computer, and below the limits of its container or service, such as `MemoryMax=` of systemd. An eighth of the memory, but at most 256 MB, stays free for other programs. When little is left, the server first cleans up its memory more often. If that is not enough, the sessions that have been silent the longest end.
+- Silent sessions never hold more than half of the memory. If half of it is less than 1 GB, the limit is 1 GB, so there only the memory that is left counts.
+- **On other systems,** the server cannot see how much memory is left. There, `auto` means 256 MB. The same holds on Linux if nothing says how much there is: in a container that hides `/proc/meminfo` and has no limit of its own.
+
+This works in the same way for several servers on one computer. If you set the environment variable `GOMEMLIMIT` of Go, the server does not change that limit, and ends silent sessions when it comes near it.
 
 ## Checking the settings
 
@@ -73,10 +84,13 @@ vaydns-server -check -udp :53 -privkey-file server.key -domain t.example.com -up
   "mtu": 1232,
   "idle_timeout": "10s",
   "session_timeout": "20s",
+  "outage_timeout": "2m0s",
   "keepalive": "2s",
   "queue_size": 512,
   "kcp_window_size": 256,
   "queue_overflow": "drop",
+  "max_silent_memory": "auto",
+  "max_silent_memory_bytes": 1073741824,
   "log_level": "info",
   "answer_bytes": {"a": 173, "aaaa": 491, "caa": 929, "cname": 145, "https": 929, "mx": 145, "ns": 145, "null": 929, "private": 929, "ptr": 145, "srv": 145, "txt": 929},
   "limits": {
@@ -109,11 +123,12 @@ vaydns-server -check -udp :53 -privkey-file server.key -domain t.example.com -up
 |---|---|
 | `version`, `go_version`, `platform` | The version of the server, the version of Go with which it was built, and the system and processor for which it was built |
 | those of flags, such as `mtu` | The value in effect, as the flag takes it. |
+| `max_silent_memory_bytes` | How many bytes `max_silent_memory` stands for on this computer. It is the upper limit. Sessions can end earlier when little memory is left, also with a number. |
 | `public_key`, `key_source` | The key for the clients, and where the private key comes from: `file`, `flag`, or `new` if the server would make a new one at each start. Then `public_key` is empty. The private key is not in the output. |
 | `domains`, `domain_count` | The domains without repetitions. They are all from `domain_file`, if it is not empty. |
 | `shortest_domain`, `longest_domain` | What one of the domains allows if it is the only one: a longer domain leaves less room. With several of the same length, it is the first one. |
 | `query_bytes`, `answer_bytes` | The largest packet that fits into one query and into one answer, for clients with the default settings. 24 bytes of it are the header of KCP. `query_bytes` is `0` if they cannot use the domain. A record type is missing if they cannot use it with this `-mtu`, or because the domain is too long for it. The `answer_bytes` outside of the two domains is what is in effect: clients can use all domains, so the one with the least room counts, of those that can use the type. |
-| `session_timeout` | A session ends after this time without any packet from the client. Only while 4 MB of its data wait for the upstream, it has at least 5 minutes. |
+| `session_timeout`, `outage_timeout` | A session ends after `session_timeout` without any packet from the client. With an open connection, or one that has closed less than a minute before, it has `outage_timeout`, because the network or a resolver may have failed. With `-max-silent-memory none`, both are the same. Only while 4 MB of its data wait for the upstream, it has at least 5 minutes. |
 | `min_mtu`, `min_mtu_by_type` | With a smaller `-mtu`, the server does not start, or clients cannot use this type. For the types that are missing, `-mtu` does not matter. A number below `min_mtu`, as for `null` and `private`, counts only with `-record-type`: without it, the server needs room for `txt` as well. |
 | `max_mtu`, `max_kcp_window_size` | With a larger `-mtu` or `-kcp-window-size`, the server uses this value |
 | `max_domain_length` | The longest domain, in characters, for clients with the default settings |

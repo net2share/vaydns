@@ -20,6 +20,8 @@ Also in `shaper.go`: a `Write` that has reached its deadline leaves its place to
 
 `session.go`, `writeFrameInternal`: when a `Write` ends early, because of its deadline or the end of the session, its data is either not sent any more or copied already. It reports what is sent, also when the peer has closed the stream, and only that counts for the window of the peer. Otherwise, the program could change data that is sent later, and after a few deadlines the stream could stand still. v1.5.64 has the same for deadlines. But when `Close` has given up after 30 seconds, v1.5.64 never sends the end of the stream. We still send it, unless more than 2,000 streams were waiting all the time. `WriteBuffers` is gone, as in v1.5.64.
 
+`session.go`, `Unread`: new, for the server, which limits the memory of sessions that get no packets.
+
 `session.go`, window updates: they go into the queue even if the deadline of `Read` has passed or the queue is full. Otherwise, a download with short read deadlines can stand still for good.
 
 `session.go`, `OpenStream`: the stream is registered before the peer hears of it. Otherwise, an answer that comes at once could be dropped, such as a greeting, or the end of the stream. Versions since v1.5.60 have the same order.

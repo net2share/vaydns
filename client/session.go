@@ -28,8 +28,8 @@ func (s *session) close() {
 }
 
 // open opens a stream in the session s. The caller must call release after it has closed the
-// stream. With careful, the stream is not from a session that is probably dead.
-func (l *link) open(ctx context.Context, s *session, log logger, careful bool) (stream *smux.Stream, release func(), err error) {
+// stream. If s is probably dead, it waits for a sign of life, or returns an error at its end.
+func (l *link) open(ctx context.Context, s *session, log logger) (stream *smux.Stream, release func(), err error) {
 	release = func() {}
 	if s.places != nil {
 		if err := l.waitForPlace(ctx, s, log); err != nil {
@@ -40,10 +40,7 @@ func (l *link) open(ctx context.Context, s *session, log logger, careful bool) (
 	// smux does not wait for an answer when it opens a stream, so that also works when
 	// nobody is there any more. If the server is suspiciously quiet, wait for its answer
 	// to the stream. That takes as long as the path does.
-	var heard <-chan struct{}
-	if careful {
-		heard = l.suspicious(s)
-	}
+	heard := l.suspicious(s)
 	conv := s.conn.GetConv()
 	s.live.use() // the frame for a new stream has no data, so smux would not count as in use
 	stream, err = openStream(ctx, conv, l.settings.OpenStreamTimeout, s.OpenStream)
@@ -68,19 +65,34 @@ func (l *link) suspicious(s *session) <-chan struct{} {
 	return s.live.nextPacket()
 }
 
+// isSilent returns whether the server has not answered for so long that new connections should wait, or has not shown since then that it
+// still has the session.
+func (l *link) isSilent(s *session) bool {
+	return s.live.unanswered() >= min(l.settings.silentTime(), l.settings.OpenStreamTimeout) || s.live.outage.Load() != nil
+}
+
 // waitForLife waits until heard is closed, unless it is nil.
 func (l *link) waitForLife(ctx context.Context, s *session, heard <-chan struct{}) error {
 	if heard == nil {
 		return nil
 	}
 	conv := s.conn.GetConv()
-	select {
-	case <-heard:
-		return nil
-	case <-s.CloseChan():
-		return fmt.Errorf("session %08x is lost: %w", conv, s.live.reason())
-	case <-ctx.Done():
-		return fmt.Errorf("session %08x does not answer: %w", conv, context.Cause(ctx))
+	timer := time.NewTimer(l.settings.OpenStreamTimeout)
+	defer timer.Stop()
+	for {
+		select {
+		case <-timer.C: // the session may wait for much longer
+			return timeoutError(fmt.Sprintf("session %08x does not answer: timed out after %v", conv, l.settings.OpenStreamTimeout))
+		case <-heard:
+			if heard = s.live.nextPacket(); s.live.outage.Load() == nil {
+				return nil
+			}
+			// The packet can be from before an outage in which the server has given up the session.
+		case <-s.CloseChan():
+			return fmt.Errorf("session %08x is lost: %w", conv, s.live.reason())
+		case <-ctx.Done():
+			return fmt.Errorf("session %08x does not answer: %w", conv, context.Cause(ctx))
+		}
 	}
 }
 

@@ -113,7 +113,16 @@ func (c *idCounter) attempt(t *testing.T, tunnel *client.Tunnel) (short, long bo
 	return short, long, err
 }
 
-// loseSession makes the tunnel lose its session, for which it needs a short IdleTimeout.
+// withoutSilence returns an OnState that passes on all states but a silence, in which the session still waits.
+func withoutSilence(states chan<- client.State) func(client.State, error) {
+	return func(state client.State, err error) {
+		if !errors.As(err, new(*client.SilentError)) {
+			states <- state
+		}
+	}
+}
+
+// loseSession makes the tunnel lose its session, for which it needs a short IdleTimeout: that takes 12 times as long.
 func (c *idCounter) loseSession(t *testing.T, states <-chan client.State) {
 	t.Helper()
 	c.off.Store(true)
@@ -243,7 +252,7 @@ func TestShortIDAllTypes(t *testing.T) {
 			tunnel := newClient(t, counter.start(t, server), pubkey)
 			defer tunnel.Close()
 			states := make(chan client.State, 100)
-			tunnel.OnState = func(state client.State, _ error) { states <- state }
+			tunnel.OnState = withoutSilence(states)
 			tunnel.TunnelServer.MaxQnameLen, tunnel.TunnelServer.RecordType, tunnel.Logger = tightNames, recordType, new(refusals).logger()
 			tunnel.HandshakeTimeout, tunnel.IdleTimeout, tunnel.KeepAlive = 4*time.Second, time.Second, 200*time.Millisecond
 			if short, long, err := counter.attempt(t, tunnel); err == nil || !short || long {
@@ -275,7 +284,7 @@ func TestShortIDAfterOutage(t *testing.T) {
 	tunnel := newClient(t, counter.start(t, newSizedServer(t, privkey, 0)), pubkey)
 	defer tunnel.Close()
 	states := make(chan client.State, 100)
-	tunnel.OnState = func(state client.State, _ error) { states <- state }
+	tunnel.OnState = withoutSilence(states)
 	tunnel.TunnelServer.MaxQnameLen, tunnel.Logger = tightNames, refused.logger()
 	tunnel.HandshakeTimeout, tunnel.IdleTimeout, tunnel.KeepAlive = 2*time.Second, time.Second, 200*time.Millisecond
 	counter.off.Store(true)
@@ -328,7 +337,7 @@ func TestShortIDEndedAttempt(t *testing.T) {
 				tunnel := newClient(t, addr, pubkey)
 				defer tunnel.Close()
 				states := make(chan client.State, 100)
-				tunnel.OnState = func(state client.State, _ error) { states <- state }
+				tunnel.OnState = withoutSilence(states)
 				tunnel.TunnelServer.MaxQnameLen, tunnel.Logger = tightNames, new(refusals).logger()
 				tunnel.HandshakeTimeout, tunnel.IdleTimeout, tunnel.KeepAlive = 4*time.Second, time.Second, 200*time.Millisecond
 				counter.empty, counter.calm = nobody, true

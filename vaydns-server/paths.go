@@ -10,6 +10,7 @@ import (
 
 	"github.com/jellydator/ttlcache/v3"
 	"github.com/net2share/vaydns/dns"
+	"github.com/net2share/vaydns/internal/kcpcheck"
 	"github.com/net2share/vaydns/turbotunnel"
 	"github.com/xtaci/kcp-go/v5"
 )
@@ -71,6 +72,11 @@ const (
 	// How often to measure the round trip of a client.
 	roundTripTime = 5 * time.Second
 
+	// If a client asks nothing for longer than clientOutage, or does not acknowledge anything although something waits for
+	// that, the network or its resolver has probably failed, see skipOutage. That counts for oldTime, because the times of KCP begin again after 49 days.
+	clientOutage = 5 * time.Second
+	oldTime      = 10 * time.Minute
+
 	// How many clients to remember at most, and for each of them how many networks of resolvers. A
 	// large resolver asks from several.
 	maxPaths    = 1 << 14
@@ -119,6 +125,12 @@ type clientPath struct {
 	una    uint32                  // the first segment that the client has not confirmed
 	lost   []lostSegment           // those from una on that were sent again, in order
 	latest [kcp.IKCP_OVERHEAD]byte // the header of the last segment that was sent
+
+	queried time.Time // when the last question came
+	waits   time.Time // since when a segment waits for its acknowledgement, or when the last new one came if that is later
+	acked   uint32    // the time of KCP in the newest acknowledgement
+	back    time.Time // when the last outage was over, or zero
+	backAt  uint32    // the same in the time of KCP
 }
 
 // fullSizeQuery is a query of a client for a full-size response.
@@ -224,9 +236,61 @@ func (p *clientPaths) get(id turbotunnel.ClientID, f func(*clientPath)) {
 	f(path)
 }
 
-// query records the length of the name in a query.
-func (p *clientPaths) query(id turbotunnel.ClientID, nameLen int) {
-	p.get(id, func(path *clientPath) { path.longestName = max(path.longestName, nameLen) })
+// query records a query, and the length of the name in it.
+func (p *clientPaths) query(id turbotunnel.ClientID, nameLen int, now time.Time) {
+	p.get(id, func(path *clientPath) {
+		path.longestName = max(path.longestName, nameLen)
+		if !path.queried.IsZero() && now.Sub(path.queried) > clientOutage {
+			path.back, path.backAt = now, kcpClock.Check()
+		}
+		path.queried = now
+	})
+}
+
+// skipOutage returns a KCP packet from a client as KCP should get it.
+//
+// KCP takes the time from sending data to its acknowledgement for the round trip. For what it has sent before or in an outage, that
+// is as long as the outage: the data waits here for a query, and the client gets it when it is back. Then KCP would wait for up to a
+// minute before it repeats what gets lost, and clients give up before. So it does not measure with anything from before the end of
+// the last outage.
+//
+// It measures with the last acknowledgement in a packet, unless its time is in the future. So the packet gets one more, for data
+// that KCP does not have any more. The client does the same, see skipLateTime there.
+//
+// In some outages, only the answers get lost, or the resolver goes on asking. Then questions come all the time, but no acknowledgement.
+func (p *clientPaths) skipOutage(id turbotunnel.ClientID, packet []byte, now time.Time) []byte {
+	p.get(id, func(path *clientPath) {
+		if !kcpcheck.Exact(packet) {
+			return
+		}
+		var ack []byte // the last one
+		for seg := packet; len(seg) > 0; seg = seg[kcp.IKCP_OVERHEAD+int(binary.LittleEndian.Uint32(seg[20:])):] {
+			if seg[4] == kcp.IKCP_CMD_ACK {
+				ack = seg[:kcp.IKCP_OVERHEAD]
+			}
+		}
+		if ack == nil {
+			return
+		}
+		ts, clock := binary.LittleEndian.Uint32(ack[8:]), kcpClock.Check()
+		isNew := path.acked == 0 || int32(ts-path.acked) > 0
+		if isNew {
+			if !path.waits.IsZero() && now.Sub(path.waits) > clientOutage {
+				path.back, path.backAt = now, clock
+			}
+			path.waits, path.acked = now, ts
+		}
+		switch {
+		case !isNew && int32(clock-ts) > 1000: // the resolver repeats an old query, maybe while the client is gone
+		case path.back.IsZero() || now.Sub(path.back) > oldTime || int32(ts-path.backAt) >= 0:
+			return
+		}
+		n := len(packet)
+		packet = append(packet[:n:n], ack...)
+		binary.LittleEndian.PutUint32(packet[n+8:], ts+1<<30)
+		binary.LittleEndian.PutUint32(packet[n+12:], binary.LittleEndian.Uint32(ack[16:])-1)
+	})
+	return packet
 }
 
 // longestName returns the length of the longest name that the client has sent.
@@ -425,6 +489,9 @@ func (p *clientPaths) sent(id turbotunnel.ClientID, payload []byte, now time.Tim
 					before = max(before, int(*repeated))
 					path.keep(lostSegment{sn, segment, now})
 					return
+				}
+				if int32(path.una-path.next) >= 0 { // nothing else waits
+					path.waits = now
 				}
 				path.next, *repeated = sn+1, 0
 				if now.Sub(path.since) >= roundTripTime {

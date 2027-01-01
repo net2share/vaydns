@@ -37,6 +37,9 @@ const (
 	slowFactor    = 5
 	// stuckInterval is the shortest time between two sessions that end because they are stuck.
 	stuckInterval = 30 * time.Second
+	// outagePause is how long a pause without any packet is an outage. What was sent in it says nothing. But with heavy losses, there are such
+	// pauses as well, so what was counted before stays.
+	outagePause = 5 * time.Second
 )
 
 var errStuck = errors.New("a packet does not get through, although others do")
@@ -67,7 +70,8 @@ type stuck struct {
 	first, lastAttempt time.Time // when the first and the last of them were
 	segment            []byte
 	sent, answered     int64         // of queries, before that
-	pause              time.Duration // the longest time without any packet since then
+	pause              time.Duration // the longest time without any packet since then, except for outages
+	before             counted       // when the last packet arrived
 
 	// The first segment of the server that has not arrived.
 	next         uint32
@@ -78,6 +82,24 @@ type stuck struct {
 	latestAt     time.Time
 	slowest      time.Duration // how much later than that another one arrived
 	missingPause time.Duration // like pause
+}
+
+// counted is what stuck.skip needs.
+type counted struct {
+	attempts       int
+	sent, answered int64 // of queries, since the start
+}
+
+// progress is up to which segment the server has everything of us, and we of the server.
+type progress struct {
+	sent, got uint32
+	isLate    bool // whether the last packet of the server had waited there for long, see returns.add
+}
+
+func (s *stuck) progress() progress {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return progress{s.number, s.next, s.delay.Duration >= outagePause}
 }
 
 // serverDelay is for how long the last packet of the server has waited in its queue. During a
@@ -159,8 +181,13 @@ func (s *stuck) repeat(number uint32, now time.Time) (p []byte, isFirst bool) {
 func (s *stuck) receive(p []byte, now time.Time, timeout time.Duration) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	pause := now.Sub(s.previous)
-	s.previous, s.pause, s.missingPause = now, max(s.pause, pause), max(s.missingPause, pause)
+	if pause := now.Sub(s.previous); pause >= outagePause {
+		s.skip(pause, now)
+	} else {
+		s.pause, s.missingPause = max(s.pause, pause), max(s.missingPause, pause)
+	}
+	s.previous = now
+	defer func() { s.before = counted{s.attempts, s.queries.sent.Load(), s.queries.answered.Load()} }()
 	s.delay.update(p, now)
 	for seg := range segments(p) {
 		number := binary.LittleEndian.Uint32(seg[kcp.IKCP_SN_OFFSET:])
@@ -186,6 +213,23 @@ func (s *stuck) receive(p []byte, now time.Time, timeout time.Duration) bool {
 	}
 	last := s.last.Load()
 	return last == nil || now.Sub(*last) >= stuckInterval
+}
+
+// skip is for an outage that ends now: everything goes on as if it had not been there.
+func (s *stuck) skip(pause time.Duration, now time.Time) {
+	sent, answered := s.queries.sent.Load(), s.queries.answered.Load()
+	switch {
+	case s.attempts == 0:
+	case s.before.attempts == 0: // all were in it, and the server may have got the last one
+		s.attempts, s.first, s.pause, s.sent, s.answered = 1, now, 0, sent, answered
+	default:
+		s.attempts, s.first = s.before.attempts, s.first.Add(pause)
+		s.sent += sent - s.before.sent
+		s.answered += answered - s.before.answered
+	}
+	if !s.since.IsZero() {
+		s.since, s.latestAt = s.since.Add(pause), s.latestAt.Add(pause)
+	}
 }
 
 // isRefused returns whether the server never gets our segment. The time of an outage does not

@@ -51,6 +51,13 @@ const (
 	// outageAfter is for how long after the next keepalive the server may be quiet before that
 	// counts as an outage. See answered.
 	outageAfter = 3 * time.Second
+	// maxPatience is the most that a session waits for the first answer after an outage, unless
+	// IdleTimeout is more than half of it. See Tunnel.patience.
+	maxPatience = 2 * time.Minute
+	// maxReturns is how often answers can come back after a silence without anything new in one of the directions. After that, the session
+	// waits no longer than usual. Otherwise, one that cannot go on would wait for ever, for example if a filter does not like a packet, and
+	// lets nothing at all through for a while each time that it comes.
+	maxReturns = 2
 	// silentTime is after how long without a packet the network may have failed, in
 	// addition to the time that the path needs. See skipLateTime.
 	silentTime = time.Second
@@ -80,9 +87,11 @@ type liveness struct {
 	grace   atomic.Int64                  // see giveTime; since start
 
 	// See answered. The times are since start.
-	quiet  time.Duration // without any answer, after which there is an outage
-	answer atomic.Int64  // when the server has answered a query last, or 0
-	outage atomic.Pointer[outage]
+	quiet    time.Duration // without any answer, after which there is an outage
+	patience time.Duration // without any answer, after which the session ends, if that is longer than usual; set before watch
+	answer   atomic.Int64  // when the server has answered a query last, or 0
+	outage   atomic.Pointer[outage]
+	returns  returns
 
 	ended atomic.Pointer[error] // see reason
 
@@ -142,6 +151,28 @@ func (l *liveness) silence() time.Duration {
 	return time.Duration(l.now() - max(wait, l.data.Load()))
 }
 
+// unanswered returns for how long the server has not answered any query.
+func (l *liveness) unanswered() time.Duration {
+	if answer := l.answer.Load(); answer != 0 {
+		return time.Duration(l.now() - answer)
+	}
+	return 0
+}
+
+// waitsFor returns for how much longer the session waits for an answer in a silence. While no program takes its data, smux does not wait for
+// any, and that time does not count.
+func (l *liveness) waitsFor() time.Duration {
+	wait := l.wait.Load()
+	if wait == 0 {
+		return l.patience
+	}
+	silent := max(wait, l.data.Load())
+	if o := l.outage.Load(); o != nil {
+		silent = o.silent
+	}
+	return max(l.waitTime()-time.Duration(l.now()-silent), 0)
+}
+
 // nextPacket returns a channel that is closed when the next packet of the server arrives. An
 // acknowledgement is enough.
 func (l *liveness) nextPacket() <-chan struct{} {
@@ -168,11 +199,50 @@ type outage struct {
 	over   int64 // the first answer after it, or after another pause of resumeTime
 }
 
+// returns counts how often the server has answered again after a silence since both directions got something new. See maxReturns.
+type returns struct {
+	mu    sync.Mutex
+	times int
+	since progress
+}
+
+// isOver is whether something new has got through in both directions. With keepalives, that is so soon after each outage.
+func (r *returns) isOver(p progress) bool { return p.sent != r.since.sent && p.got != r.since.got }
+
+func (r *returns) add(p progress) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	switch {
+	case r.times == 0 || r.isOver(p):
+		r.times, r.since = 0, p
+	case p.isLate: // during a download, the acknowledgement for our data can still wait at the server behind hundreds of packets
+		return
+	}
+	r.times++
+}
+
+func (r *returns) tooMany(p progress) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.times >= maxReturns && !r.isOver(p)
+}
+
+// waitTime returns patience, or 0 if it makes no sense to wait again.
+func (l *liveness) waitTime() time.Duration {
+	if l.returns.tooMany(l.stuck.progress()) {
+		return 0
+	}
+	return l.patience
+}
+
 // answered is called for every answer of the server, also if it has nothing for this session.
 func (l *liveness) answered() {
 	now := l.now()
 	last := l.answer.Swap(now)
 	pause := time.Duration(now - last)
+	if last != 0 && pause > l.quiet {
+		l.returns.add(l.stuck.progress())
+	}
 	if o := l.outage.Load(); o != nil {
 		if pause > resumeTime {
 			l.outage.CompareAndSwap(o, &outage{o.silent, o.begin, now})
@@ -200,19 +270,23 @@ func (l *liveness) survived(p []byte) {
 	if ack != nil && binary.LittleEndian.Uint32(ack[16:]) > 0 && int64(l.sentTime(ack).Sub(l.start)) > o.begin+int64(time.Second) ||
 		time.Duration(now-o.over) > resumeTime && lastSegment(p, kcp.IKCP_CMD_PUSH) != nil {
 		l.data.Store(now)
+		// The time for the rest of a message begins again as well: nothing could arrive in the outage.
+		if wait := l.wait.Load(); wait != 0 {
+			l.wait.CompareAndSwap(wait, now)
+		}
 		l.outage.CompareAndSwap(o, nil)
 	}
 }
 
 // afterOutage returns for how much longer to wait for data because of an outage. As long as
-// the server does not answer any query, nothing says that it has lost the session, and it
-// keeps that for twice the IdleTimeout. When it has answered again for resumeTime without
+// the server does not answer any query, nothing says that it has lost the session, so the client
+// waits for patience. When it has answered again for resumeTime without
 // data, it does not have it any more. One answer says little: a resolver may send queries from
 // before on at once, while the client pauses.
 func (l *liveness) afterOutage(maxSilence, silent time.Duration) time.Duration {
 	now, answer, o := l.now(), l.answer.Load(), l.outage.Load()
 	isQuiet := time.Duration(now-answer) > l.quiet
-	left := maxSilence*4/3 - silent
+	left := max(maxSilence*4/3, l.waitTime()) - silent
 	switch {
 	case answer == 0 || o == nil && !isQuiet:
 		return 0
@@ -356,9 +430,9 @@ func (c livePacketConn) ReadFrom(p []byte) (int, net.Addr, error) {
 			c.use()
 		}
 		if n >= kcp.IKCP_OVERHEAD && binary.LittleEndian.Uint32(p) == conv {
+			c.survived(p[:n]) // first, for waitForLife
 			c.received()
 			c.line.Received(p[:n], time.Now())
-			c.survived(p[:n])
 			if c.stuck.receive(p[:n], time.Now(), c.timeout()) {
 				c.isStuck()
 			}

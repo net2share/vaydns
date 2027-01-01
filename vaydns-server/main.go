@@ -555,6 +555,7 @@ func acceptStreams(conn *kcp.UDPSession, sessions *sessionTable, privkey []byte,
 			defer func() {
 				handled.Add(-1) // before Close, which can wait for the path
 				log.Debugf("stream %08x:%d closed", conn.GetConv(), stream.ID())
+				sessions.streamClosed(conn) // first, because Close can wait until after the outage
 				stream.Close()
 			}()
 			err := handleStream(ctx, sessions, stream, upstream, conn.GetConv())
@@ -1151,7 +1152,7 @@ func recvLoop(domains *domains, dnsConn survive.Reader, ttConn *turbotunnel.Queu
 			} else if ans, repeated = answers.get(space, question, now); repeated {
 				payload = nil // KCP has these packets already
 			}
-			paths.query(clientID, nameLen(name))
+			paths.query(clientID, nameLen(name), now)
 			if overTCP {
 				paths.arrived(clientID, addr, ans.told.Load())
 				paths.overTCP(clientID, now, ans.truncated.Load())
@@ -1906,7 +1907,7 @@ func longDomain(domain dns.Name, wireConfig turbotunnel.WireConfig) string {
 	return warning
 }
 
-func run(privkey []byte, domains *domains, upstream string, dnsConn net.PacketConn, dnsListener net.Listener, fallbackAddr *net.UDPAddr, idleTimeout time.Duration, keepAlive time.Duration, queueSize int, kcpWindowSize int, queueOverflowMode turbotunnel.QueueOverflowMode, wireConfig turbotunnel.WireConfig) error {
+func run(privkey []byte, domains *domains, upstream string, dnsConn net.PacketConn, dnsListener net.Listener, fallbackAddr *net.UDPAddr, idleTimeout time.Duration, keepAlive time.Duration, queueSize int, kcpWindowSize int, queueOverflowMode turbotunnel.QueueOverflowMode, wireConfig turbotunnel.WireConfig, configure ...func(*sessionTable)) error {
 	var sending sync.WaitGroup
 	defer sending.Wait() // for what still writes to dnsConn, which ends when that is closed
 	defer dnsConn.Close()
@@ -1935,6 +1936,9 @@ func run(privkey []byte, domains *domains, upstream string, dnsConn net.PacketCo
 	ttConn := turbotunnel.NewQueuePacketConn(turbotunnel.DummyAddr{}, idleTimeout*2, queueSize, queueOverflowMode)
 	defer ttConn.Close() // nobody serves the sessions any more after this, so they end
 	sessions := newSessionTable(idleTimeout)
+	for _, f := range configure {
+		f(sessions)
+	}
 	ln, err := kcp.ServeConn(nil, 0, 0, sessionPacketConn{ttConn, sessions})
 	if err != nil {
 		return fmt.Errorf("opening KCP listener: %v", err)
@@ -1947,6 +1951,17 @@ func run(privkey []byte, domains *domains, upstream string, dnsConn net.PacketCo
 	answers, paths, names := newRecentAnswers(), newClientPaths(tcp), newShortNames()
 	served := servedForms()
 	sessions.ended = paths.ended
+	sessions.queued = func(id turbotunnel.ClientID) int { return len(ttConn.OutgoingQueue(id)) }
+	sessions.dropQueued = func(id turbotunnel.ClientID) {
+		for queue := ttConn.OutgoingQueue(id); ; {
+			select {
+			case <-queue:
+			default:
+				return
+			}
+		}
+	}
+	sessions.skipOutage = paths.skipOutage
 	sessions.mtu = func(id turbotunnel.ClientID, namesAreKnown bool) (mtu, basis int) {
 		nameLen := maxNameLen
 		if namesAreKnown {
@@ -2040,6 +2055,7 @@ func main() {
 	var recordTypeStr string
 	var queueSize int
 	var kcpWindowSize int
+	var maxSilentMemoryStr string
 	var queueOverflowStr string
 
 	flag.Usage = func() {
@@ -2074,7 +2090,7 @@ Example:
 	// idle-timeout: if no packet is received from a client for twice this
 	// long, the tunnel session is considered dead and torn down. Should
 	// match the client's -idle-timeout.
-	flag.StringVar(&idleTimeoutStr, "idle-timeout", defaultIdleTimeout.String(), "session idle timeout (e.g. 10s, 1m); a session ends after twice this time without any packet from the client")
+	flag.StringVar(&idleTimeoutStr, "idle-timeout", defaultIdleTimeout.String(), "session idle timeout (e.g. 10s, 1m); a session ends after twice this time without any packet from the client, or after 12 times this time, at most 2m, but at least twice this time, if it has an open connection or one has closed less than a minute before")
 	// keepalive: how often smux sends keepalive pings. Must be shorter than
 	// idle-timeout. Should match the client's -keepalive value.
 	flag.StringVar(&keepAliveStr, "keepalive", defaultKeepAlive.String(), "keepalive ping interval (e.g. 2s, 500ms); must be less than idle-timeout")
@@ -2083,6 +2099,7 @@ Example:
 	flag.StringVar(&recordTypeStr, "record-type", "", "deprecated: without it, the server answers every record type, each client with the one that it uses. With it, only this one: txt, null, cname, a, aaaa, mx, ns, srv, caa, private, https, ptr, or a number from 65280 to 65534")
 	flag.IntVar(&queueSize, "queue-size", turbotunnel.QueueSize, "packet queue size for DNS tunnel transport, at least 32")
 	flag.IntVar(&kcpWindowSize, "kcp-window-size", 0, "KCP send/receive window size in packets (0 = queue-size/2)")
+	flag.StringVar(&maxSilentMemoryStr, "max-silent-memory", "auto", "how much memory, in MB, sessions can hold together while they wait for clients that are silent, for example in an outage; above it, the most silent one ends (auto = as long as enough memory is left, and at most half of all memory, or 1 GB if that is more; none = no session waits for longer than twice -idle-timeout)")
 	flag.StringVar(&queueOverflowStr, "queue-overflow", string(turbotunnel.DefaultQueueOverflowMode), "queue overflow behavior: drop or block")
 
 	var logLevel string
@@ -2382,6 +2399,11 @@ Example:
 			fmt.Fprintf(os.Stderr, "-queue-size (%d) must be at least %d\n", queueSize, minQueueSize)
 			os.Exit(process.ExitConfig)
 		}
+		maxSilentMemory, err := silentMemory(maxSilentMemoryStr, "/")
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "-max-silent-memory: %v\n", err)
+			os.Exit(process.ExitConfig)
+		}
 		if kcpWindowSize < 0 {
 			fmt.Fprintf(os.Stderr, "-kcp-window-size (%d) must be >= 0\n", kcpWindowSize)
 			os.Exit(process.ExitConfig)
@@ -2453,6 +2475,10 @@ Example:
 		if check {
 			list := served.current.Load()
 			list.logSizes() // for its warnings
+			outageTimeout := patience(idleTimeout)
+			if maxSilentMemory == 0 {
+				outageTimeout = 2 * idleTimeout
+			}
 			settings := checkedSettings{
 				Version:        buildinfo.Version(version),
 				KeySource:      "new",
@@ -2464,10 +2490,13 @@ Example:
 				Fallback:       fallbackAddrString,
 				IdleTimeout:    idleTimeout.String(),
 				SessionTimeout: (2 * idleTimeout).String(),
+				OutageTimeout:  outageTimeout.String(),
 				Keepalive:      keepAlive.String(),
 				QueueSize:      queueSize,
 				KCPWindowSize:  kcpWindowSize,
 				QueueOverflow:  string(queueOverflowMode),
+				SilentMemory:   maxSilentMemoryStr,
+				SilentBytes:    maxSilentMemory,
 				LogLevel:       level.String(),
 				Warnings:       append([]string{}, checked.warnings...),
 			}
@@ -2485,7 +2514,11 @@ Example:
 			return
 		}
 
-		err = run(privkey, served, upstream, dnsConn, dnsListener, fallbackAddr, idleTimeout, keepAlive, queueSize, kcpWindowSize, queueOverflowMode, wireConfig)
+		err = run(privkey, served, upstream, dnsConn, dnsListener, fallbackAddr, idleTimeout, keepAlive, queueSize, kcpWindowSize, queueOverflowMode, wireConfig,
+			func(t *sessionTable) {
+				t.maxSilentMemory = maxSilentMemory
+				go watchMemory(t, "/", nil)
+			})
 		if err != nil {
 			log.Fatalf("%v", err)
 		}

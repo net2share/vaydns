@@ -46,6 +46,8 @@ const (
 	resetTime = 5 * time.Second
 	// If the session ends within afterTime, Reset is the reason to connect again at once.
 	afterTime = 10 * time.Second
+	// silencePace is how often to look whether the server answers again after a silence.
+	silencePace = 200 * time.Millisecond
 )
 
 // Reset tells the tunnel that the network has changed: a phone has gone from Wi-Fi to mobile
@@ -194,14 +196,16 @@ const (
 	noReset       afterReset = iota
 	noAnswer                 // or the session has ended for another reason
 	serverAnswers            // but does not know the session
+	answersAgain             // the same after a silence without a call of Reset
 )
 
-// resetting is what Reset has set off during a session. Only link.run uses it.
+// resetting is what Reset, or a silence of the server, has set off during a session. Only link.run uses it.
 type resetting struct {
 	link     *link
 	s        *session
 	began    time.Time        // the last replacement
-	interval time.Duration    // until the next one
+	called   time.Time        // the same, but only for calls of Reset
+	interval time.Duration    // between this call and the next one
 	due      <-chan time.Time // for the next one, or nil
 	opened   chan *opening    // the attempts that have ended
 	done     chan struct{}    // closed at the end of the session
@@ -221,6 +225,12 @@ type resetting struct {
 	first    int64     // l.answers() when there was the first one
 	firstAt  time.Time // when that was
 	seen     int64     // l.answers() when retry was set
+
+	// See checkSilence.
+	look      <-chan time.Time
+	lookAt    time.Time // when look is due
+	bySilence bool      // whether a silence was the reason to connect to the resolver again, and not Reset
+	reported  time.Time // when a program has learned of the silence last, or zero if there is none
 }
 
 // retired is an old connection. A timer closes it at the time until, or end does.
@@ -242,6 +252,7 @@ func (l *link) stay(s *session) (afterReset, error) {
 	r := &resetting{link: l, s: s, opened: make(chan *opening), done: make(chan struct{})}
 	defer r.end()
 	log := l.settings.logger()
+	r.lookAfter(l.settings.silentTime())
 	for {
 		select {
 		case <-l.ctx.Done():
@@ -259,13 +270,15 @@ func (l *link) stay(s *session) (afterReset, error) {
 			log.Warnf("session %08x transport error: %v", s.conn.GetConv(), err)
 			return r.state(err), fmt.Errorf("the connection to the resolver has failed: %w", err)
 		case <-l.resets:
-			if wait := time.Until(r.began.Add(r.interval)); wait <= 0 || r.leaves() {
-				r.begin()
+			if wait := time.Until(r.called.Add(r.interval)); wait <= 0 || r.leaves() {
+				r.begin(false)
 			} else if r.due == nil {
 				r.due = time.After(wait)
 			}
 		case <-r.due:
-			r.begin()
+			r.begin(false)
+		case <-r.look:
+			r.lookAfter(r.checkSilence())
 		case <-r.retry:
 			if answers := l.answers(); r.probe != nil && answers > r.seen {
 				r.seen, r.retry = answers, time.After(r.wait) // the connection works
@@ -278,7 +291,9 @@ func (l *link) stay(s *session) (afterReset, error) {
 			if r.forgotten() {
 				return serverAnswers, errLost
 			}
-			r.ask()
+			if r.retry != nil { // the server has not answered for the session yet
+				r.ask()
+			}
 		}
 	}
 }
@@ -292,9 +307,52 @@ func (r *resetting) state(reason error) afterReset {
 	case r.retry == nil && time.Since(r.began) >= afterTime:
 		return noReset
 	case errors.Is(reason, errLost) && !r.replaced.Before(r.began) && r.link.answers() > 0:
+		if r.bySilence {
+			return answersAgain
+		}
 		return serverAnswers
+	case r.bySilence:
+		return noReset
 	}
 	return noAnswer
+}
+
+func (r *resetting) lookAfter(d time.Duration) { r.look, r.lookAt = time.After(d), time.Now().Add(d) }
+
+// checkSilence finds out whether the server still answers, and returns when to look again. After silentTime without any answer, the
+// network or the resolver has probably failed for longer. The session waits for the end of that, see liveness.patience, but a program
+// has to learn of it: it may have another resolver, or tell somebody. So OnState gets an error now, and again after each HandshakeTimeout,
+// as if attempts to connect failed. Meanwhile, the client connects to the resolver again and again, as after Reset. With Resolver.Open,
+// that can be another one, and then the session goes on there.
+func (r *resetting) checkSilence() time.Duration {
+	t, live, now := r.link.settings, r.s.live, time.Now()
+	limit, silent, path := t.silentTime(), live.unanswered(), r.link.tr.forgedStats.pathStats()
+	if path == nil {
+		path = new(pathStats)
+	}
+	switch {
+	case silent < limit && r.reported.IsZero():
+		path.reset() // for the error if the next silence begins now
+		return limit - silent
+	case silent < limit && live.outage.Load() == nil: // it still has the session
+		r.link.states.add(&r.link.source, StateConnected, nil)
+		t.logger().Infof("session %08x goes on: the server answers again", r.s.conn.GetConv())
+		r.reported = time.Time{}
+		return limit - silent
+	case silent < limit:
+	case now.Sub(r.lookAt) > time.Second: // the computer was asleep, and what has arrived is not read yet
+		return resumeTime
+	case r.reported.IsZero() && live.waitsFor() == 0: // it ends now, see waitTime
+	case r.reported.IsZero():
+		t.logger().Warnf("session %08x: no answer for %v; the session goes on if one comes within %v", r.s.conn.GetConv(), silent.Round(time.Second), live.waitsFor().Round(time.Second))
+		r.begin(true)
+		fallthrough
+	case now.Sub(r.reported) >= t.HandshakeTimeout:
+		r.link.states.add(&r.link.source, StateDisconnected, t.silentError(path, live))
+		path.reset()
+		r.reported = now
+	}
+	return silencePace
 }
 
 // pace returns how long to wait for an answer over a new connection, and the longest interval
@@ -314,17 +372,28 @@ func nextInterval(last, since, longest time.Duration) time.Duration {
 	return min(max(2*last, resetInterval), longest)
 }
 
-func (r *resetting) begin() {
+func (r *resetting) begin(bySilence bool) {
 	roundTrip := time.Duration(r.s.conn.GetSRTT()) * time.Millisecond
 	var longest time.Duration
 	r.wait, longest = pace(roundTrip)
-	r.interval = nextInterval(r.interval, time.Since(r.began), longest)
-	r.began, r.due, r.delay = time.Now(), nil, minRedialDelay
+	if !bySilence {
+		r.interval = nextInterval(r.interval, time.Since(r.called), longest)
+		r.called, r.due = time.Now(), nil
+	}
+	r.began, r.delay = time.Now(), minRedialDelay
 	r.probe = nil // an answer to the last question says nothing about the network of now
-	r.link.settings.forgetLimits()
+	// While a call of Reset may still wait for its answer, what it has promised stays.
+	if !bySilence || r.retry == nil {
+		r.bySilence = bySilence
+	}
 	r.known, r.settled = &knownSession{conv: r.s.conn.GetConv()}, false
-	r.s.live.giveTime(resetTime + r.wait - answerTime)
-	r.link.settings.logger().Debugf("session %08x: connecting to the resolver again, because the network has changed", r.s.conn.GetConv())
+	why := "there are no answers"
+	if !bySilence {
+		why = "the network has changed"
+		r.link.settings.forgetLimits()
+		r.s.live.giveTime(resetTime + r.wait - answerTime)
+	}
+	r.link.settings.logger().Debugf("session %08x: connecting to the resolver again, because %s", r.s.conn.GetConv(), why)
 	r.open()
 }
 
@@ -466,7 +535,8 @@ func (r *resetting) forgotten() bool {
 	if r.first == 0 { // before that, the question may still be on its way
 		r.first, r.firstAt = answers, time.Now()
 	}
-	return answers-r.first >= forgottenAnswers && time.Since(r.firstAt) >= forgottenTime
+	// After a silence, the server says it, or liveness finds it out. That is slower, but the path may be bad then, and transfers wait.
+	return !r.bySilence && answers-r.first >= forgottenAnswers && time.Since(r.firstAt) >= forgottenTime
 }
 
 // end closes everything except for the current connection. It does not wait for a Close that

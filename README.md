@@ -9,7 +9,7 @@ Userspace DNS tunnel with support for DoH, DoT, and plaintext DNS over UDP or TC
 - **End-to-end encryption** — Noise protocol with server authentication by public key
 - **TLS fingerprint camouflage** — the client's TLS connections look like those of a browser, or random (uTLS)
 - **Censorship resistance** — forged answers are ignored, the source ports of UDP queries change all the time, and data that a filter drops is sent again in another form
-- **Auto-recovery** — the client keeps connections in short outages, and [reconnects by itself](docs/client-flags.md#what-the-client-does-by-itself)
+- **Auto-recovery** — the client keeps connections in outages of up to 2 minutes, if the other end waits as well, and [reconnects by itself](docs/client-flags.md#what-the-client-does-by-itself)
 
 ## Architecture
 

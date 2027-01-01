@@ -388,6 +388,7 @@ func (t *Tunnel) trySession(ctx context.Context, tr *transport, mtu int, started
 	if err != nil {
 		return nil, err
 	}
+	live.patience = t.patience()
 	started(path, live)
 	var rw io.ReadWriteCloser
 	err = untilDone(ctx, conn, func() (err error) {

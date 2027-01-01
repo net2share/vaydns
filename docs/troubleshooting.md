@@ -81,6 +81,8 @@ The network may block the resolver, or filter or change DNS messages. Try these 
 | `resolver … does not answer, but others do` (client) | This is no error: the client uses the others, and tries this one again. |
 | `resolver … answers only short queries`, or `… has answered only short queries so far` (client) | It takes only short names, see [Resolvers that take only short names](resolvers.md#resolvers-that-take-only-short-names). |
 | `resolver … loses all answers with more than … bytes of data` (client) | Use a smaller [`-mtu`](tuning.md#payload-sizes) on the server. |
+| `no answer for 20s; the session goes on if one comes within …` (client) | The network or the resolver has probably failed. Open connections wait, see [What the client does by itself](client-flags.md#what-the-client-does-by-itself). When it is over, the log says `goes on: the server answers again`. |
+| `session … ends, because little memory is left`, or `… ends: too many clients do not answer` (server) | After an outage, for example, many clients are silent at once. The one that has been silent the longest has to connect again, see [Memory](server-flags.md#memory). |
 | `resolvers need DNS over TCP for large responses, but no query has arrived over TCP` (server) | Open port 53 for TCP as well, see [Port 53](dns-setup.md#port-53). |
 | `no DNS over TCP, which some resolvers need` (server) | The server cannot use its TCP port, for example because another program has it. Free the port, or set `-tcp none`. |
 | `generating a temporary one-time keypair` (server) | The server has no key file, so clients cannot connect any more after its next start. Use `-privkey-file`. |

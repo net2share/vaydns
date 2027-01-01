@@ -44,8 +44,21 @@ const (
 	repeatTime = defaultHandshakeTimeout
 
 	// maxStall is for how many times maxSilence the packets of a session
-	// keep it although no data gets complete.
+	// keep it although no data gets complete, or for its patience if that is longer: when only the
+	// answers get lost, a transfer stands still, but packets arrive.
 	maxStall = 5
+
+	// maxPatience is the most that a session with open streams waits for its client while no packet arrives, unless maxSilence is
+	// more. The network or a resolver can fail for that long, and then transfers go on. The client waits as long, see patience there.
+	maxPatience = 2 * time.Minute
+	// recentUse is for how long a session counts like one with an open stream after its last one has closed. While somebody browses, none is
+	// open at times, and the next one can be on its way when the network fails.
+	recentUse = time.Minute
+	// What a session holds (measured): mostly KCP's own tables, the buffers of a stream, and each packet that waits for the client, once in
+	// KCP and once or twice in the queue.
+	sessionMemory = 420 << 10
+	streamMemory  = 50 << 10
+	packetMemory  = 1800
 
 	// stalledSilence is the least that maxStalledSilence is. A client whose
 	// streams are all stalled may send only window probes, up to two minutes
@@ -123,6 +136,11 @@ func (c sessionPacketConn) ReadFrom(p []byte) (int, net.Addr, error) {
 			if c.sessions.seen(a) {
 				if l := c.sessions.line(a); l != nil {
 					l.Received(p[:n], time.Now())
+				}
+				if c.sessions.skipOutage != nil { // after Received, which turns the times back
+					if q := c.sessions.skipOutage(a.clientID, p[:n:n], time.Now()); len(q) <= len(p) {
+						n = copy(p, q)
+					}
 				}
 				return n, addr, err
 			}
@@ -557,13 +575,16 @@ func acknowledges(p []byte, number uint32) bool {
 // its ClientID had before.
 //
 // An established session ends when smux has waited for data for maxSilence while
-// no packet of the session arrived, or for maxStall times as long in any case.
+// no packet of the session arrived, or for stallTime in any case.
+// With open streams, or one that has closed within recentUse, it waits for a packet for patience, unless all that do hold more
+// than maxSilentMemory. With 0, none does.
 // While smux does not wait for data, it ends when no packet has arrived for
 // maxStalledSilence. An accepted one ends when it has not been established after
 // maxSilence.
 type sessionTable struct {
 	start             time.Time // of our clock for programClock
 	maxSilence        time.Duration
+	patience          time.Duration // at least maxSilence
 	maxStalledSilence time.Duration
 	mu                sync.Mutex
 	open              map[sessionAddr]*kcp.UDPSession // all that have not ended
@@ -575,10 +596,14 @@ type sessionTable struct {
 	established       map[turbotunnel.ClientID]*kcp.UDPSession
 	handovers         map[turbotunnel.ClientID]*handover
 	timers            map[*kcp.UDPSession]*readTimer // of accepted and established ones
+	silent            []*kcp.UDPSession              // those that wait for longer than maxSilence, the most silent one first
+	silentMemory      int64                          // what they hold
 
 	handshakeWarning limitedWarning // for sessions without a Noise handshake
 	sameIDWarning    limitedWarning // for clients with the same short ClientID
 	streamsWarning   limitedWarning // for streams above maxStreams
+	silentWarning    limitedWarning // for sessions above maxSilentMemory
+	memoryWarning    limitedWarning // for silent sessions that end because the machine has little memory left
 
 	// mtu returns the size of KCP packets that fit into the responses to all queries
 	// of a client, or 0 to leave it as it is, and a number for what this is based on: with
@@ -589,12 +614,25 @@ type sessionTable struct {
 	// window is that of KCP, in packets, see -kcp-window-size.
 	window int
 
+	// skipOutage, if it is not nil, is clientPaths.skipOutage.
+	skipOutage func(id turbotunnel.ClientID, packet []byte, now time.Time) []byte
+
 	// ended, if it is not nil, is called at the end of each session.
 	ended func(addr sessionAddr)
 
 	// The constants of the same names, which tests shorten.
 	sessionEndTimeout, finishedTimeout time.Duration
 	maxStreams                         int
+
+	// maxSilentMemory is how much memory all sessions together can hold, in bytes, that wait for longer than maxSilence, see -max-silent-memory.
+	// Most of the clients that are silent for so long do not come back. Above it, the one that has been silent the longest ends. It is a rough
+	// sum of what is in use, and the process has up to twice as much, until the next garbage collection.
+	maxSilentMemory int64
+
+	// queued, if it is not nil, returns how many packets wait for a client, and dropQueued drops them after its last session. They would
+	// only take memory, and hold up sayLost.
+	queued     func(id turbotunnel.ClientID) int
+	dropQueued func(id turbotunnel.ClientID)
 }
 
 // readTimer ends a session whose data does not arrive, or whose client is gone
@@ -602,8 +640,13 @@ type sessionTable struct {
 type readTimer struct {
 	*time.Timer
 	waiting bool      // smux waits for data
-	since   time.Time // when it began to
+	since   time.Time // when it began to; the time of a long silence is added
 	closer  io.Closer // the smux session, or the KCP one until there is one
+	packet  time.Time // when the last packet arrived, for sessions that are established
+	used    time.Time // when the last stream closed, or zero
+	silent  time.Time // since when it is in sessionTable.silent, or zero
+	renewed int       // how often it had run out when it was set again, but timeOver was not called yet
+	memory  int64     // what it has held since then, a part of sessionTable.silentMemory
 
 	// Only for short ClientIDs.
 	clock    programClock
@@ -633,12 +676,18 @@ type handover struct {
 	skip    bool // leave the next response to the older session
 }
 
+// patience returns for how long a session with open streams waits for its client. The client calculates it in the same way.
+func patience(idleTimeout time.Duration) time.Duration {
+	return max(2*idleTimeout, min(12*idleTimeout, maxPatience))
+}
+
 func newSessionTable(idleTimeout time.Duration) *sessionTable {
 	return &sessionTable{
 		start: time.Now(),
 		// Clients up to v0.2.9 give up a session after one to two idle timeouts. They
 		// cannot tell when the server has, so it must not do so earlier.
 		maxSilence:        2 * idleTimeout,
+		patience:          patience(idleTimeout),
 		maxStalledSilence: max(stalledSilence, 2*idleTimeout),
 		open:              make(map[sessionAddr]*kcp.UDPSession),
 		numbers:           make(map[turbotunnel.ClientID]int),
@@ -649,6 +698,7 @@ func newSessionTable(idleTimeout time.Duration) *sessionTable {
 		sessionEndTimeout: sessionEndTimeout,
 		finishedTimeout:   finishedTimeout,
 		maxStreams:        maxStreams,
+		maxSilentMemory:   defaultSilentMemory,
 		window:            256,
 	}
 }
@@ -716,7 +766,7 @@ func (t *sessionTable) accept(conn *kcp.UDPSession) error {
 	}
 	oldest := push(&t.accepted, conn, maxAcceptedSessions)
 	t.forget(oldest)
-	t.timers[conn] = &readTimer{Timer: time.AfterFunc(t.maxSilence, func() { t.end(conn) }), closer: conn}
+	t.timers[conn] = &readTimer{Timer: time.AfterFunc(t.maxSilence, func() { t.timeOver(conn) }), closer: conn}
 	t.mu.Unlock()
 	if oldest != nil {
 		oldest.Close()
@@ -743,12 +793,102 @@ func (t *sessionTable) closer(conn *kcp.UDPSession) io.Closer {
 	return conn
 }
 
+// timeOver is called when the timer of a session has run out. If no packets arrive any more, one that is in use waits for longer, once.
+func (t *sessionTable) timeOver(conn *kcp.UDPSession) {
+	ends := []*kcp.UDPSession{conn}
+	t.mu.Lock()
+	timer := t.timers[conn]
+	if timer != nil && timer.renewed > 0 { // the client came back in this moment
+		timer.renewed--
+		t.mu.Unlock()
+		return
+	}
+	if timer != nil && timer.waiting && timer.silent.IsZero() && t.patience > t.maxSilence && time.Since(timer.packet) > t.maxSilence/2 {
+		if sess, ok := timer.closer.(muxSession); ok && (sess.NumStreams() > 0 || !timer.used.IsZero() && timer.packet.Sub(timer.used) < recentUse) {
+			ends = nil
+			timer.silent, timer.memory = time.Now(), t.memoryOf(conn, sess)
+			timer.Reset(t.patience - t.maxSilence)
+			t.silent = append(t.silent, conn)
+			t.silentMemory += timer.memory
+			ends = t.longestSilent(t.silentMemory - t.maxSilentMemory)
+		}
+	}
+	t.mu.Unlock()
+	for _, silent := range ends {
+		if silent != conn {
+			t.silentWarning.log(log.Warnf, "session %08x ends: too many clients do not answer, and their sessions hold more than %d MB; this one has been silent the longest", silent.GetConv(), t.maxSilentMemory>>20)
+		}
+		t.end(silent)
+	}
+}
+
+// longestSilent takes sessions that hold about n bytes from the silent ones, and returns them to be ended. t.mu must be held.
+func (t *sessionTable) longestSilent(n int64) (conns []*kcp.UDPSession) {
+	for n > 0 && len(t.silent) > 0 {
+		conn := t.silent[0]
+		n -= t.timers[conn].memory
+		t.isBack(conn, t.timers[conn])
+		conns = append(conns, conn)
+	}
+	return conns
+}
+
+// anySilent returns whether any session waits for longer than maxSilence.
+func (t *sessionTable) anySilent() bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return len(t.silent) > 0
+}
+
+// makeRoom ends the sessions that have been silent the longest, until n bytes are free or none is left.
+func (t *sessionTable) makeRoom(n int64) {
+	t.mu.Lock()
+	ends := t.longestSilent(n)
+	t.mu.Unlock()
+	for _, conn := range ends {
+		t.memoryWarning.log(log.Warnf, "session %08x ends, because little memory is left: many clients do not answer, and this one has been silent the longest", conn.GetConv())
+		t.end(conn)
+	}
+}
+
+// streamClosed records that a stream of a session has closed.
+func (t *sessionTable) streamClosed(conn *kcp.UDPSession) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if timer := t.timers[conn]; timer != nil {
+		timer.used = time.Now()
+	}
+}
+
+// muxSession is what the table needs of an smux session.
+type muxSession interface {
+	NumStreams() int
+	Unread() int
+}
+
+// memoryOf returns about how much memory a session holds that gets no packets. t.mu must be held.
+func (t *sessionTable) memoryOf(conn *kcp.UDPSession, sess muxSession) int64 {
+	memory := sessionMemory + sess.NumStreams()*streamMemory + sess.Unread()
+	if addr, ok := conn.RemoteAddr().(sessionAddr); ok && t.queued != nil {
+		memory += t.queued(addr.clientID) * packetMemory
+	}
+	return int64(memory)
+}
+
 func (t *sessionTable) end(conn *kcp.UDPSession) {
 	t.mu.Lock()
 	c := t.closer(conn)
 	t.forget(conn)
 	t.mu.Unlock()
 	c.Close()
+}
+
+// isBack makes a session one that is not silent any more. t.mu must be held.
+func (t *sessionTable) isBack(conn *kcp.UDPSession, timer *readTimer) {
+	if take(&t.silent, conn) {
+		t.silentMemory -= timer.memory
+		timer.silent, timer.memory = time.Time{}, 0
+	}
 }
 
 // establish makes an accepted session that has received data the session of its
@@ -794,16 +934,27 @@ func (t *sessionTable) wait(conn *kcp.UDPSession, waiting bool) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	if timer := t.timers[conn]; timer != nil {
-		timer.Stop()
+		t.isBack(conn, timer)
 		timer.waiting = waiting
 		if waiting {
 			timer.since = time.Now()
-			timer.Reset(t.maxSilence)
+			timer.renew(t.maxSilence)
 		} else {
-			timer.Reset(t.maxStalledSilence)
+			timer.renew(t.maxStalledSilence)
 		}
 	}
 }
+
+// renew sets the timer again. sessionTable.mu must be held.
+func (r *readTimer) renew(d time.Duration) {
+	if !r.Stop() {
+		r.renewed++
+	}
+	r.Reset(d)
+}
+
+// stallTime returns for how long the packets of a session keep it although no data gets complete.
+func (t *sessionTable) stallTime() time.Duration { return max(maxStall*t.maxSilence, t.patience) }
 
 // seen records that a packet of a session has arrived, and reports whether the
 // session is open. The packet may complete no data yet: on a slow or lossy path,
@@ -814,12 +965,17 @@ func (t *sessionTable) seen(addr sessionAddr) (open bool) {
 	defer t.mu.Unlock()
 	if conn := t.established[addr.clientID]; conn != nil && conn.RemoteAddr() == net.Addr(addr) {
 		timer := t.timers[conn]
+		if !timer.silent.IsZero() { // no data could arrive since the last packet, so that time does not count below
+			timer.since = timer.since.Add(min(time.Since(timer.packet), time.Since(timer.since)))
+			t.isBack(conn, timer)
+		}
+		timer.packet = time.Now()
 		d := t.maxStalledSilence
 		if timer.waiting {
-			d = min(t.maxSilence, maxStall*t.maxSilence-time.Since(timer.since))
+			d = min(t.maxSilence, t.stallTime()-time.Since(timer.since))
 		}
-		if d > 0 && timer.Stop() { // it has not run out
-			timer.Reset(d)
+		if d > 0 {
+			timer.renew(d)
 		}
 	}
 	return t.open[addr] != nil
@@ -853,6 +1009,7 @@ func (t *sessionTable) remove(conn *kcp.UDPSession) bool {
 	t.forget(conn)
 	if timer := t.timers[conn]; timer != nil {
 		timer.Stop()
+		t.isBack(conn, timer)
 		delete(t.timers, conn)
 	}
 	if addr, ok := conn.RemoteAddr().(sessionAddr); ok {
@@ -863,6 +1020,9 @@ func (t *sessionTable) remove(conn *kcp.UDPSession) bool {
 		t.endHandover(addr.clientID, conn)
 		if t.ended != nil {
 			t.ended(addr)
+		}
+		if t.dropQueued != nil && t.established[addr.clientID] == nil && len(withClientID(t.accepted, addr.clientID))+len(withClientID(t.pending, addr.clientID)) == 0 {
+			t.dropQueued(addr.clientID)
 		}
 	}
 	return known

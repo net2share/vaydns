@@ -40,10 +40,10 @@ func (t *Tunnel) Check() error {
 // it again and again has to wait in between. Only a call just when a session is ending that
 // began less than ReconnectMinDelay ago returns an error at once, and the next one connects.
 //
-// If the server has been silent for a suspicious time, Connect waits for a sign of life or for
-// a new session, as Dial does. Servers before v0.2.7 are often silent for some seconds, so that
-// can take up to 2.5 seconds although all is well. After Close, Connect returns an error that
-// matches net.ErrClosed.
+// If the server has been silent for a suspicious time, Connect waits for a sign of life, at most
+// OpenStreamTimeout, or for a new session, as Dial does. Servers before v0.2.7 are often silent
+// for some seconds, so that can take up to 2.5 seconds although all is well. After Close,
+// Connect returns an error that matches net.ErrClosed.
 func (t *Tunnel) Connect(ctx context.Context) error {
 	l, err := t.linkFor(ctx, useSession)
 	if err != nil {
@@ -110,9 +110,9 @@ func withSession[T any](ctx context.Context, l *link, now bool, f func(*session)
 //
 // Dial does not wait for the program behind the server, so an error of that comes with the
 // first Read. When a session is lost, the tunnel notices it only after 1.5 times IdleTimeout,
-// or up to twice IdleTimeout if the server does not answer anything at all. A stream from that
-// time fails later. But when nothing has come from the server for 2.5 times KeepAlive, Dial
-// waits for a sign of life, or for a new session.
+// or after up to 2 minutes if the server does not answer anything at all, see IdleTimeout. A stream
+// from that time fails later. But when nothing has come from the server for 2.5 times KeepAlive, Dial
+// waits for a sign of life, at most OpenStreamTimeout, or for a new session.
 //
 // Read of the stream returns io.EOF only if the server has closed it. When the session is
 // lost, that is another error, which matches net.ErrClosed. The program has to close the
@@ -124,7 +124,7 @@ func (t *Tunnel) Dial(ctx context.Context) (net.Conn, error) {
 		return nil, err
 	}
 	return withSession(ctx, l, false, func(s *session) (net.Conn, error) {
-		stream, release, err := l.open(ctx, s, l.settings.logger(), true)
+		stream, release, err := l.open(ctx, s, l.settings.logger())
 		if err != nil {
 			return nil, err
 		}
@@ -165,7 +165,7 @@ func (t *Tunnel) Serve(ctx context.Context, ln net.Listener) (err error) {
 		return err
 	}
 	defer func() { t.leaveLink(l, err) }() // also if the program recovers from a panic in Accept
-	f := &forwarder{link: l, ln: ln, close: closeListener, log: l.settings.slogLogger(), careful: true}
+	f := &forwarder{link: l, ln: ln, close: closeListener, log: l.settings.slogLogger()}
 	if err := l.add(f, nil); err != nil {
 		return err
 	}
@@ -309,7 +309,7 @@ type stateSource struct {
 	log             logger
 
 	// Protected by the queue.
-	connected bool // whether the last state is StateConnected
+	connected bool // whether there is a session: the last state is StateConnected, or has a SilentError
 	closed    bool // whether there are no more states
 }
 
@@ -339,7 +339,8 @@ func (q *stateQueue) add(from *stateSource, state State, err error) {
 	if from.closed {
 		return
 	}
-	from.connected = state == StateConnected
+	_, isSilent := err.(*SilentError)
+	from.connected = state == StateConnected || isSilent
 	if len(q.waiting) >= maxStates && state == StateDisconnected {
 		last := len(q.waiting) - 1
 		for last >= 0 && q.waiting[last].resolver != nil {
@@ -957,7 +958,7 @@ func (l *link) lost(s *session, after afterReset, reason error) {
 	// Not after setTransport: the Close of a transport of the program can take long.
 	l.states.add(&l.source, StateDisconnected, reason)
 	l.tries = 0
-	if after == serverAnswers {
+	if after == serverAnswers || after == answersAgain {
 		l.tries = 1 // the new connection to the resolver works
 	} else {
 		l.setTransport(transport{})
@@ -971,7 +972,7 @@ func (l *link) lost(s *session, after afterReset, reason error) {
 	// If every session breaks at once, do not reconnect without a pause.
 	reason = &ConnectError{Err: reason, reason: "the last session was too short to try again at once"}
 	l.failed, l.failedAt, l.delay = reason, s.began, l.settings.ReconnectMinDelay
-	if after != noReset && !ended {
+	if (after == noAnswer || after == serverAnswers) && !ended {
 		l.delay = min(l.delay, resetInterval) // since the beginning, so it is over in most cases
 		if l.attempt == nil {                 // Dial would only connect when it is called
 			l.attempt = newAttempt()

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# Test: Transport recovery — kill DNS resolver, restart, verify client recovers
-# This tests that the client rebuilds the full transport stack (resolver +
-# DNSPacketConn) on reconnect, not just the session layers.
+# Test: Transport recovery — stop the DNS resolver, start it again, verify that the client recovers.
+# After a short outage, the session goes on. After more than two minutes, it has ended, and the client
+# rebuilds the full transport stack (resolver + DNSPacketConn), not just the session layers.
 set -euo pipefail
 cd "$(dirname "$0")"
 
@@ -31,61 +31,55 @@ for i in $(seq 1 30); do
     sleep 1
 done
 
-# Kill the DNS resolver to poison the transport layer.
-# The server is still running — only the DNS path is broken.
-echo "--- Killing DNS resolver (poisoning transport) ---"
-docker compose kill dns
-sleep 25 # more than twice the idle timeout, so that the session ends
+logged() { [[ $(docker compose logs client 2>&1) == *"$1"* ]]; }
 
-# Restart the DNS resolver.
-echo "--- Restarting DNS resolver ---"
-docker start "$(docker compose ps -a -q dns)"
+# outage SECONDS stops the DNS resolver for that long. The server goes on running, only the DNS path is broken.
+outage() {
+    echo "--- Stopping the DNS resolver for $1 s ---"
+    docker compose kill dns
+    sleep "$1"
+    docker start "$(docker compose ps -a -q dns)"
+}
 
-if ! docker compose logs client 2>&1 | grep "closed, reconnecting"; then
+# recovered waits until a new request works, and then checks a full download.
+recovered() {
+    echo "--- Waiting for tunnel recovery (up to 30s) ---"
+    local start=$SECONDS size
+    until docker compose exec -T client curl -s \
+        --socks5-hostname localhost:7000 --proxy-user user:pass \
+        --connect-timeout 3 --max-time 10 http://heavy/ 2>/dev/null | grep -q "Welcome to nginx"; do
+        if [ $((SECONDS - start)) -ge 30 ]; then
+            docker compose logs client server
+            echo "=== FAIL (no recovery within 30s) ==="
+            exit 1
+        fi
+        sleep 1
+    done
+    echo "  Recovered after ~$((SECONDS - start))s"
+    size=$(docker compose exec -T client curl -s --socks5-hostname localhost:7000 --proxy-user user:pass \
+        --max-time 300 -w '%{size_download}' -o /dev/null http://heavy/bigfile 2>&1) || true
+    if [ "$size" != 10485760 ]; then
+        docker compose logs client server
+        echo "=== FAIL (a download of ${size:-0} instead of 10485760 bytes after the recovery) ==="
+        exit 1
+    fi
+}
+
+# The client notices a short outage, but keeps the session.
+outage 25
+recovered
+if ! logged "the session goes on if one comes" || ! logged "goes on: the server answers again" || logged "closed, reconnecting"; then
     docker compose logs client
-    echo "=== FAIL (the client did not notice the outage) ==="
+    echo "=== FAIL (the session has to go on after a short outage) ==="
     exit 1
 fi
 
-# Verify recovery within 30s.
-# The client must rebuild its transport stack to recover.
-echo "--- Waiting for tunnel recovery (up to 30s) ---"
-recovery_start=$SECONDS
-for i in $(seq 1 30); do
-    if docker compose exec -T client curl -s \
-        --socks5-hostname localhost:7000 --proxy-user user:pass \
-        --connect-timeout 3 --max-time 10 http://heavy/ 2>/dev/null | grep -q "Welcome to nginx"; then
-        recovery_elapsed=$((SECONDS - recovery_start))
-        echo ""
-        echo "  Recovered after ~${recovery_elapsed}s"
-
-        # Verify a full download works after recovery
-        echo "--- Verifying full download after recovery ---"
-        post_output=$(docker compose exec -T client \
-            curl -s --socks5-hostname localhost:7000 --proxy-user user:pass \
-            --max-time 300 \
-            -w '\nsize_download=%{size_download}\n' \
-            -o /dev/null \
-            http://heavy/bigfile 2>&1) || true
-        post_size=$(echo "$post_output" | grep '^size_download=' | cut -d= -f2)
-        expected_size=10485760
-        if [ "${post_size:-0}" = "$expected_size" ]; then
-            echo "  Post-recovery download: ${post_size} bytes — OK"
-            echo "=== PASS ==="
-            exit 0
-        else
-            echo "  Post-recovery download: expected $expected_size, got ${post_size:-0}"
-            docker compose logs client server
-            echo "=== FAIL ==="
-            exit 1
-        fi
-    fi
-    printf "."
-    sleep 1
-done
-
-echo ""
-echo "--- Client did not recover after DNS resolver restart ---"
-docker compose logs client server
-echo "=== FAIL ==="
-exit 1
+# After two minutes, the session ends, and the client has to build up everything again.
+outage 130
+recovered
+if ! logged "closed, reconnecting"; then
+    docker compose logs client
+    echo "=== FAIL (the session has to end after a long outage) ==="
+    exit 1
+fi
+echo "=== PASS ==="
