@@ -903,6 +903,8 @@ func TestResetDuringAttempt(t *testing.T) {
 		conn, err := network.dial(ctx, n, address)
 		if err == nil && early {
 			before.Store(conn.LocalAddr().String(), nil)
+		} else if err == nil {
+			before.Delete(conn.LocalAddr().String()) // the system can use a port again
 		}
 		return conn, err
 	}
@@ -940,7 +942,7 @@ func TestResetDuringAttempt(t *testing.T) {
 	for range 5 {
 		echoWithin(t, conn, 20*time.Second)
 	}
-	if later := old(); later != n {
+	if later := old(); later > n {
 		t.Errorf("%d requests over connections from before Reset", later-n)
 	}
 	if later := network.opened.Load(); later > all+4 { // DoH uses up to 4
