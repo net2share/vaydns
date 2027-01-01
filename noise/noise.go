@@ -176,6 +176,9 @@ func newConfig() noise.Config {
 // NewClient wraps an io.ReadWriteCloser in a Noise protocol as a client, and
 // returns after completing the handshake. It returns a non-nil error if there
 // is an error during the handshake.
+//
+// Deprecated: Use a client.Tunnel, which makes the handshake itself. It goes away in v0.5, which
+// has another handshake.
 func NewClient(rwc io.ReadWriteCloser, serverPubkey []byte) (io.ReadWriteCloser, error) {
 	config := newConfig()
 	config.Initiator = true
@@ -214,6 +217,8 @@ func NewClient(rwc io.ReadWriteCloser, serverPubkey []byte) (io.ReadWriteCloser,
 // NewServer wraps an io.ReadWriteCloser in a Noise protocol as a server, and
 // returns after completing the handshake. It returns a non-nil error if there
 // is an error during the handshake.
+//
+// Deprecated: Only the server needs it. It goes away in v0.5, which has another handshake.
 func NewServer(rwc io.ReadWriteCloser, serverPrivkey []byte) (io.ReadWriteCloser, error) {
 	config := newConfig()
 	config.Initiator = false

@@ -17,9 +17,13 @@ import (
 // ClientID is backed by a string (immutable and comparable) so it can serve as
 // a map key in RemoteMap while supporting variable sizes. The default size is
 // 4 bytes; dnstt compatibility mode uses 8.
+//
+// Deprecated: Only the old message format needs it. It goes away in v0.5.
 type ClientID string
 
 // NewClientID generates a random ClientID of the given byte size.
+//
+// Deprecated: Only the old message format needs it. It goes away in v0.5.
 func NewClientID(size int) ClientID {
 	buf := make([]byte, size)
 	_, err := rand.Read(buf)
