@@ -4,7 +4,7 @@
 ایمیج `ghcr.io/net2share/vaydns` هر دو برنامه را دارد و آن‌ها را با یوزر ۶۵۵۳۲ اجرا می‌کند، نه با کاربر root. از v0.4.0 به بعد، برای `amd64` و `arm64` و `armv7` است. قبل از آن، فقط برای `amd64` بود.
 
 ```sh
-# کلیدها در یک ولوم، و کلید عمومی برای کلاینت.
+# ‎کلیدها در یک ولوم، و کلید عمومی برای کلاینت.
 docker run --rm -v vaydns-keys:/keys ghcr.io/net2share/vaydns \
   vaydns-server -gen-key -privkey-file /keys/server.key -pubkey-file /keys/server.pub
 docker run --rm -v vaydns-keys:/keys ghcr.io/net2share/vaydns cat /keys/server.pub

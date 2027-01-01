@@ -164,7 +164,7 @@ done
 به طور پیش‌فرض، VayDNS از فرمت پیامی استفاده می‌کند که سبک‌تر از فرمت dnstt است (یک ClientID با ۴ بایت، بدون padding). فلگ `-dnstt-compat` هم روی کلاینت و هم روی سرور، فرمت اصلی dnstt را برمی‌گرداند. با آن، VayDNS می‌تواند با برنامه‌های اصلی dnstt کار کند.
 
 ```sh
-# سرور VayDNS که از کلاینت‌های اصلی dnstt کانکشن قبول می‌کند
+# ‎سرور VayDNS که از کلاینت‌های اصلی dnstt کانکشن قبول می‌کند
 ./vaydns-server -udp :5300 -dnstt-compat -privkey-file server.key \
   -domain t.example.com -upstream 127.0.0.1:8000
 
