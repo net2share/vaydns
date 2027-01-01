@@ -554,7 +554,8 @@ func TestPoolStopsWhenBusy(t *testing.T) {
 	}
 }
 
-// A device on the way counts the messages that get no answer as well.
+// A device on the way counts the messages that get no answer as well. This is about connections that work: when none of them answers, the
+// oldest one gets all messages that wait, see next.
 func TestPoolLostWithWindow(t *testing.T) {
 	t.Parallel()
 	server := &poolServer{delay: 10 * time.Millisecond, silent: 20}
@@ -562,15 +563,15 @@ func TestPoolLostWithWindow(t *testing.T) {
 	limit.window, limit.conns, limit.until, limit.tryWindow = 2, someConns, time.Now().Add(time.Hour), time.Now().Add(time.Hour)
 	limit.hold.until = time.Now().Add(time.Hour) // no trial
 	c := newPoolTest(t, server.start(t), dialTCP, dialTCP, limit)
-	start, most := time.Now(), 0
+	start, tried := time.Now(), false
 	c.work("3 seconds", func() bool {
-		for i := range maxTCPConns {
-			most = max(most, c.underWayOn(i))
-		}
+		c.connMu.Lock()
+		defer c.connMu.Unlock()
+		tried = tried || slices.ContainsFunc(c.conns, func(conn *tcpConn) bool { return conn.tried })
 		return time.Since(start) > 3*time.Second
 	})
-	if most > 3 { // one more when it gives no answers, see TestPoolAsksAgain
-		c.errorf("%d messages under way on a connection", most)
+	if tried {
+		c.errorf("a connection that works got more than two messages")
 	}
 }
 

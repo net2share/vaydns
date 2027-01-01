@@ -433,7 +433,7 @@ type filteredConn struct {
 }
 
 func (c filteredConn) WriteTo(b []byte, addr net.Addr) (int, error) {
-	if resp, err := dns.MessageFromWireFormat(b); err == nil && len(resp.Answer) == 1 {
+	if resp, err := dns.MessageFromWireFormat(b); err == nil && len(resp.Answer) == 1 && resp.Answer[0].Type == dns.RRTypeTXT {
 		payload, _ := dns.DecodeRDataTXT(resp.Answer[0].Data)
 		for len(payload) >= 2 {
 			end := 2 + int(binary.BigEndian.Uint16(payload))
