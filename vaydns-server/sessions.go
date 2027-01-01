@@ -179,8 +179,12 @@ func (c sessionPacketConn) WriteTo(p []byte, addr net.Addr) (int, error) {
 	if !ok {
 		return c.QueuePacketConn.WriteTo(p, addr)
 	}
+	l := c.sessions.line(a)
+	if l != nil && kcpcheck.Valid(p) {
+		l.Stamp(p, time.Now())
+	}
 	c.sessions.keep(p, a)
-	if l := c.sessions.line(a); l != nil && kcpcheck.Valid(p) {
+	if l != nil && kcpcheck.Valid(p) {
 		return len(p), c.write(p, a, l, time.Time{})
 	}
 	return c.QueuePacketConn.WriteTo(p, a.clientID)
@@ -390,6 +394,13 @@ func (t *sessionTable) line(addr sessionAddr) *sessionLine {
 	return line
 }
 
+// stamp is Line.Stamp for a packet that does not come from KCP now. Without an open session, it does nothing.
+func (t *sessionTable) stamp(p []byte, clientID turbotunnel.ClientID) {
+	if l := t.line(sessionAddr{clientID, binary.LittleEndian.Uint32(p)}); l != nil {
+		l.Stamp(p, time.Now())
+	}
+}
+
 // lostOnes returns the queue of the packets for a client that go before others. It is nil if it has no session.
 func (t *sessionTable) lostOnes(clientID turbotunnel.ClientID) chan []byte {
 	l, _ := t.lost.Load(clientID)
@@ -575,6 +586,9 @@ type sessionTable struct {
 	// has sent a name of its full length. If mtu is nil, sessions keep the size that they start with.
 	mtu func(id turbotunnel.ClientID, namesAreKnown bool) (mtu, basis int)
 
+	// window is that of KCP, in packets, see -kcp-window-size.
+	window int
+
 	// ended, if it is not nil, is called at the end of each session.
 	ended func(addr sessionAddr)
 
@@ -635,6 +649,7 @@ func newSessionTable(idleTimeout time.Duration) *sessionTable {
 		sessionEndTimeout: sessionEndTimeout,
 		finishedTimeout:   finishedTimeout,
 		maxStreams:        maxStreams,
+		window:            256,
 	}
 }
 
@@ -677,7 +692,7 @@ func (t *sessionTable) add(conn *kcp.UDPSession) {
 		}
 		t.open[addr] = conn
 		lost, _ := t.lost.LoadOrStore(addr.clientID, make(chan []byte, maxLostPackets))
-		t.lines.Store(addr, &sessionLine{Line: line.ForServer(), conn: conn, lost: lost.(chan []byte)})
+		t.lines.Store(addr, &sessionLine{Line: line.ForServer(t.window), conn: conn, lost: lost.(chan []byte)})
 	}
 	oldest := push(&t.pending, conn, maxPendingSessions)
 	t.forget(oldest)
@@ -945,6 +960,10 @@ func (c *sessionConn) Write(p []byte) (int, error) {
 			}
 			c.mtu, c.basis = mtu, basis
 		}
+		if l := c.sessions.line(addr); l != nil {
+			l.SetSegment(c.mtu - kcp.IKCP_OVERHEAD)
+			l.Taken(len(p)) // before KCP has it, because the first packet can leave during the Write
+		}
 	}
 	return c.UDPSession.Write(p)
 }
@@ -955,6 +974,16 @@ type smuxConn struct {
 	conn      *kcp.UDPSession
 	sessions  *sessionTable
 	establish sync.Once
+}
+
+// WaitForRoom is called by smux before it chooses the next frame, so that a small answer does not have to wait behind downloads. smux sends the
+// beginning of each stream first, but only from what KCP does not have yet, and with 10 queries per second, a full window of KCP takes 25 s.
+func (c *smuxConn) WaitForRoom(closed <-chan struct{}) {
+	if addr, ok := c.conn.RemoteAddr().(sessionAddr); ok {
+		if l := c.sessions.line(addr); l != nil {
+			l.Wait(closed)
+		}
+	}
 }
 
 func (c *smuxConn) Read(p []byte) (int, error) {
