@@ -278,7 +278,7 @@ or 554 if clients set a larger
 .It Fl idle-timeout Ar DURATION
 Session idle timeout.
 A session ends after twice this time without any packet from the client,
-or after ten times this time if packets arrive but complete no data,
+or after ten times this time if packets arrive but bring nothing new,
 and not before 2 minutes with the default settings.
 One with an open connection,
 or with one that closed less than a minute before the silence,
@@ -286,6 +286,10 @@ waits for a packet for 12 times this time,
 at most 2 minutes, but at least twice this time,
 because the network or a resolver may have failed, see
 .Fl max-silent-memory .
+Until the first data of its client is complete,
+a new one ends if nothing new arrives for the same time,
+and in any case after 10 minutes,
+or after twice this time if that is longer.
 While its streams do not take their data,
 it ends after 5 minutes without any packet,
 or after twice this time if that is longer.

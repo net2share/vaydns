@@ -341,6 +341,13 @@ func (l *Line) QueueIsGone() {
 	l.gone = l.places
 }
 
+// HasData returns whether the other side has not confirmed all that KCP has passed on.
+func (l *Line) HasData() bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.passed != l.first
+}
+
 // Repeats returns whether KCP has passed on a segment of p before.
 func (l *Line) Repeats(p []byte) bool {
 	l.mu.Lock()
