@@ -2,8 +2,6 @@
 
 Userspace DNS tunnel with support for DoH, DoT, and plaintext DNS over UDP or TCP. It carries TCP connections inside DNS messages, for networks where little else gets through.
 
-> VayDNS is a fork of [dnstt](https://www.bamsoftware.com/software/dnstt/) by David Fifield, with protocol optimizations and additional features. The wire protocol differs from upstream dnstt by default. Up to v0.4, the [`-dnstt-compat`](docs/upgrading.md#dnstt-compatibility) flag enables interoperability with original dnstt clients and servers.
-
 ## Features
 
 - **Multiple transports** — DNS over HTTPS (DoH), DNS over TLS (DoT), and plaintext DNS over UDP or TCP
@@ -90,4 +88,4 @@ The `client` package (`github.com/net2share/vaydns/client`) provides a reusable 
 
 ## License
 
-VayDNS is a fork of [dnstt](https://www.bamsoftware.com/software/dnstt/) by David Fifield. The original dnstt is public domain. VayDNS is also released under [CC0 1.0](COPYING).
+VayDNS started as a fork of [dnstt](https://www.bamsoftware.com/software/dnstt/) by David Fifield, and now has its own message format. The original dnstt is public domain. VayDNS is also released under [CC0 1.0](COPYING).
