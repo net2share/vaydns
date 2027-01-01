@@ -167,8 +167,9 @@ type manyConn struct {
 	domain    string
 	memory    *resolverMemory
 	mu        *sync.Mutex // that of memory
-	ways      []*way
-	number    int64 // of the next query
+	entries   []*entry
+	ways      []*way // of all entries
+	number    int64  // of the next query
 	times     [1024]time.Time
 	busySince time.Time // the first query after the last transferPause
 	largest   int       // of all answers, in bytes of data
@@ -187,19 +188,26 @@ type manyConn struct {
 	warning   rarely    // about errors of the network
 }
 
-// way is one of the resolvers of a manyConn.
-type way struct {
-	*judgement
-	condition *resolverCondition
-	many      *manyConn
-	resolver  Resolver
-	name      string
-	cancel    context.CancelFunc
-	err       error // why it is not open, or nil
-	renew     bool  // whether startRest has closed its connection
+// entry is one of the resolvers of a manyConn, with its connection, which all its ways use.
+type entry struct {
+	*resolverRecord
+	many     *manyConn
+	resolver Resolver
+	name     string
+	ways     []*way
+	cancel   context.CancelFunc
+	err      error // why it is not open, or nil
+	renew    bool  // whether stopConn has closed its connection
 
 	conn     *wayConn    // nil while it is not open
 	filtered atomic.Bool // whether conn passes on only answers of the server
+}
+
+// way is an entry for the domain of the tunnel: what we know about the resolver, its state and its queries belong to both.
+type way struct {
+	*entry
+	*judgement
+	condition *resolverCondition
 
 	asks    map[uint16]*ask // by the ID of the query, those that can still have an answer
 	waiting []*ask          // not overdue yet, the oldest first
@@ -284,7 +292,6 @@ type judgement struct {
 	rateAt     time.Time
 	answerRate float64 // of its answers, per second
 	pace       bucket  // of queries, see aboveAnswered
-	failed     bool    // whether its connection has failed since the last answer
 	better     bool    // whether that has shown that it is better than we thought, see lookGain
 
 	// Since the last answer.
@@ -307,15 +314,19 @@ type judgement struct {
 	limited    backOff // when it gets at most maxRate, see safeRate
 	maxRate    float64
 	allowance  bucket // of queries, for maxRate
+}
 
+// resolverRecord is what a tunnel knows about a resolver whatever the domain is.
+type resolverRecord struct {
+	failed  bool         // whether its connection has failed since the last answer
 	limiter *RateLimiter // for Resolver.RPS, or nil
 	rps     float64      // that it is for
 }
 
 // limit makes the resolver get at most rps queries per second.
-func (j *judgement) limit(rps float64) {
-	if rps != j.rps {
-		j.limiter, j.rps = NewRateLimiter(rps), rps
+func (r *resolverRecord) limit(rps float64) {
+	if rps != r.rps {
+		r.limiter, r.rps = NewRateLimiter(rps), rps
 	}
 }
 
@@ -326,9 +337,10 @@ type resolverMemory struct {
 	list       []Resolver
 	conns      []*manyConn
 	judgements map[resolverKey]*judgement
-	conditions []*resolverCondition     // for each of list, or nil if it is there twice
-	report     func(*resolverCondition) // for OnResolverState, or nil
-	domain     dns.Name                 // that they are about, or nil before the first session
+	records    map[resolverKey]*resolverRecord // without a domain in the key
+	conditions []*resolverCondition            // for each of list, or nil if it is there twice
+	report     func(*resolverCondition)        // for OnResolverState, or nil
+	domain     dns.Name                        // that they are about, or nil before the first session
 
 	// An outage can last longer than a connection.
 	outage    time.Time // when the first query was overdue after which nobody has answered, or zero
@@ -361,30 +373,54 @@ func (m *resolverMemory) judgement(r Resolver, domain string) *judgement {
 	return m.judgements[key]
 }
 
+// record returns what is known about r for all domains. The caller holds mu.
+func (m *resolverMemory) record(r Resolver) *resolverRecord {
+	if r.Open != nil {
+		return new(resolverRecord)
+	}
+	key := r.key("")
+	if m.records == nil {
+		m.records = make(map[resolverKey]*resolverRecord)
+	}
+	if m.records[key] == nil {
+		m.records[key] = new(resolverRecord)
+	}
+	return m.records[key]
+}
+
 // forget is for another network: all resolvers may be better or worse there.
 func (m *resolverMemory) forget() {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	for key := range m.judgements {
-		m.forgetOne(key)
+		m.forgetJudgement(key)
+	}
+	for key := range m.records {
+		m.forgetRecord(key)
 	}
 	m.outage, m.backSince = time.Time{}, time.Time{}
 	m.forgetConditions()
 }
 
-// forgetOne forgets a judgement. Only the limit of one that went silent after too many queries stays
+// forgetJudgement forgets one of them. Only the limit of one that went silent after too many queries stays
 // for some time: that is not for a network, but for the domain. The caller holds mu.
-func (m *resolverMemory) forgetOne(key resolverKey) {
+func (m *resolverMemory) forgetJudgement(key resolverKey) {
 	old := m.judgements[key]
 	delete(m.judgements, key)
-	isLimited := time.Since(old.limited.until) < old.limited.duration
-	if isLimited || old.limiter.isInUse(time.Now()) {
+	if time.Since(old.limited.until) < old.limited.duration {
 		j := newJudgement()
-		if isLimited {
-			j.limited, j.maxRate = old.limited, old.maxRate
-		}
-		j.limiter, j.rps = old.limiter, old.rps // the resolver still remembers the last second
+		j.limited, j.maxRate = old.limited, old.maxRate
 		m.judgements[key] = j
+	}
+}
+
+// forgetRecord forgets one of them, except for a limit that still counts: the resolver remembers the last second as well. The
+// caller holds mu.
+func (m *resolverMemory) forgetRecord(key resolverKey) {
+	old := m.records[key]
+	delete(m.records, key)
+	if old.limiter.isInUse(time.Now()) {
+		m.records[key] = &resolverRecord{limiter: old.limiter, rps: old.rps}
 	}
 }
 
@@ -397,9 +433,18 @@ func (m *resolverMemory) set(list []Resolver) (conns []*manyConn, wasSet bool) {
 	find := func(list []Resolver, key resolverKey) int {
 		return slices.IndexFunc(list, func(r Resolver) bool { return r.Open == nil && r.key(key.domain) == key })
 	}
+	goesOn := func(key resolverKey) bool {
+		i, old := find(list, key), find(m.list, key)
+		return i >= 0 && old >= 0 && sameSettings(list[i], m.list[old])
+	}
 	for key := range m.judgements {
-		if i, old := find(list, key), find(m.list, key); i < 0 || old < 0 || !sameSettings(list[i], m.list[old]) {
-			m.forgetOne(key)
+		if !goesOn(key) {
+			m.forgetJudgement(key)
+		}
+	}
+	for key := range m.records {
+		if !goesOn(key) {
+			m.forgetRecord(key)
 		}
 	}
 	m.setConditions(list, func(r Resolver) int {
@@ -418,7 +463,7 @@ func (m *resolverMemory) set(list []Resolver) (conns []*manyConn, wasSet bool) {
 func sameSettings(a, b Resolver) bool {
 	x, y := reflect.ValueOf(a), reflect.ValueOf(b)
 	for i := range x.NumField() {
-		if x.Type().Field(i).Name == "RPS" { // see judgement.limit
+		if x.Type().Field(i).Name == "RPS" { // see resolverRecord.limit
 			continue
 		}
 		switch f, g := x.Field(i), y.Field(i); f.Kind() {
@@ -564,16 +609,16 @@ func (w *way) isOpen() bool { return w.conn != nil && !w.resting && !w.isPaused(
 
 // isPaused returns whether a DoH resolver has asked for a pause. Then, its connection drops all
 // queries.
-func (w *way) isPaused() bool {
-	left, _ := w.pauseLeft()
+func (e *entry) isPaused() bool {
+	left, _ := e.pauseLeft()
 	return left > 0
 }
 
-func (w *way) pauseLeft() (left time.Duration, asked bool) {
-	if w.conn == nil {
+func (e *entry) pauseLeft() (left time.Duration, asked bool) {
+	if e.conn == nil {
 		return 0, false
 	}
-	if conn, ok := w.conn.PacketConn.(interface{ pause() (time.Duration, bool) }); ok {
+	if conn, ok := e.conn.PacketConn.(interface{ pause() (time.Duration, bool) }); ok {
 		return conn.pause()
 	}
 	return 0, false
@@ -1065,16 +1110,10 @@ func (c *manyConn) startRest(w *way, now time.Time) {
 	if w.longLost > 0 && w.longChance < byChance { // see check
 		w.rest = maxRest
 	}
-	if w.conn != nil {
-		if conn, ok := w.conn.PacketConn.(*TLSPacketConn); ok {
-			conn.rest()
-		} else if w.resolver.Open != nil || w.resolver.UDPSharedSocket {
-			// It may be dead without an error. Our other transports open new connections by themselves.
-			w.renew = true
-			go w.conn.Close()
-		}
-	}
 	w.resting = true
+	if !slices.ContainsFunc(w.ways, func(other *way) bool { return !other.resting }) {
+		w.stopConn()
+	}
 	if !w.isLogged && (now.Sub(w.loggedAt) >= logPause || w.rest >= goodRest) {
 		w.isLogged, w.loggedAt = true, now
 		what := "does not answer, but others do"
@@ -1082,6 +1121,20 @@ func (c *manyConn) startRest(w *way, now time.Time) {
 			what = "has answered only short queries so far, which are not enough for the tunnel"
 		}
 		c.say(logger.Warnf, "resolver %s %s; trying it again after %v, then less and less often", w.name, what, w.rest.Round(time.Second))
+	}
+}
+
+// stopConn is for a resolver of which all ways rest. The caller holds mu.
+func (e *entry) stopConn() {
+	if e.conn == nil {
+		return
+	}
+	if conn, ok := e.conn.PacketConn.(*TLSPacketConn); ok {
+		conn.rest()
+	} else if e.resolver.Open != nil || e.resolver.UDPSharedSocket {
+		// It may be dead without an error. Our other transports open new connections by themselves.
+		e.renew = true
+		go e.conn.Close()
 	}
 }
 
@@ -1155,20 +1208,30 @@ func (c *manyConn) whenAllowed(now time.Time, f func(now time.Time)) {
 	})
 }
 
-// received handles a message from w. isGood is whether it can be an answer of the server.
-func (c *manyConn) received(w *way, p []byte, isGood bool) {
+// askedFor returns the ask that p answers, or nil. The caller holds mu.
+func (e *entry) askedFor(p []byte) *ask {
+	id := uint16(p[0])<<8 | uint16(p[1])
+	for _, w := range e.ways {
+		if a := w.asks[id]; a != nil && isAnswerTo(p, a.p) {
+			return a
+		}
+	}
+	return nil
+}
+
+// received handles a message from e. isGood is whether it can be an answer of the server.
+func (c *manyConn) received(e *entry, p []byte, isGood bool) {
 	good, size := isGood && len(p) >= 12 && p[3]&0xf == dns.RcodeNoError && p[6]|p[7] != 0, 0
 	if good {
-		size, good = c.answerSize(p, w.filtered.Load())
+		size, good = c.answerSize(p, e.filtered.Load())
 	}
 	if len(p) < 2 {
 		return
 	}
-	id := uint16(p[0])<<8 | uint16(p[1])
 	c.mu.Lock()
 	now := time.Now()
-	a := w.asks[id]
-	if a != nil && (!isAnswerTo(p, a.p) || now.Sub(a.sent) > lateAnswerTime) || c.ctx.Err() != nil {
+	a := e.askedFor(p)
+	if a != nil && now.Sub(a.sent) > lateAnswerTime || c.ctx.Err() != nil {
 		a = nil // also after a sleep of the computer, during which nobody has forgotten it
 	}
 	switch {
@@ -1176,9 +1239,9 @@ func (c *manyConn) received(w *way, p []byte, isGood bool) {
 	case good:
 		c.gotAnswer(a, size, now)
 	case a.lost && !isForged(p):
-		if kind := a.miss(); kind == missNothing && !c.retired && w.condition.misses[kind] > 0 {
-			w.condition.misses[kind]--
-			w.condition.misses[missNoServer]++
+		if kind := a.miss(); kind == missNothing && !c.retired && a.w.condition.misses[kind] > 0 {
+			a.w.condition.misses[kind]--
+			a.w.condition.misses[missNoServer]++
 		}
 		a.inVain = true // it has reached the resolver, whose repeats have failed, too
 	case !a.lost: // The real answer may still follow, if this one was forged.
@@ -1186,10 +1249,10 @@ func (c *manyConn) received(w *way, p []byte, isGood bool) {
 		// A limit for queries refuses them at once. If an error comes only after the time for asking the server,
 		// that may have data that is too large for this resolver, and waits for a query through another one.
 		a.isFailure = p[3]&0xf == dns.RcodeServerFailure
-		a.inVain = a.isFailure && w.rtt > 0 && 4*now.Sub(a.sent) > 3*w.rtt
+		a.inVain = a.isFailure && a.w.rtt > 0 && 4*now.Sub(a.sent) > 3*a.w.rtt
 		a.denied = !a.forged && !a.inVain
-		w.waiting = slices.DeleteFunc(w.waiting, func(other *ask) bool { return other == a })
-		w.waiting = slices.Insert(w.waiting, 0, a)
+		a.w.waiting = slices.DeleteFunc(a.w.waiting, func(other *ask) bool { return other == a })
+		a.w.waiting = slices.Insert(a.w.waiting, 0, a)
 		c.overdue(a, now)
 		// The server has most likely not got a denied query. So without data, there is nothing to bring back.
 		if !a.denied || a.hasData {
@@ -1420,13 +1483,13 @@ func openMany(ctx context.Context, memory *resolverMemory, domain string, o conn
 		var errs openErrors
 		c.mu.Lock()
 		open := false
-		for _, w := range c.ways {
-			open = open || w.conn != nil
-			if w.err != nil {
-				errs = append(errs, fmt.Errorf("%s: %w", w.name, w.err))
+		for _, e := range c.entries {
+			open = open || e.conn != nil
+			if e.err != nil {
+				errs = append(errs, fmt.Errorf("%s: %w", e.name, e.err))
 			}
 		}
-		failed := len(errs) == len(c.ways)
+		failed := len(errs) == len(c.entries)
 		c.mu.Unlock()
 		switch {
 		case open:
@@ -1463,48 +1526,58 @@ func (c *manyConn) update() {
 	c.mu.Lock()
 	now := time.Now()
 	var again []*dnsQuery
-	keep := make(map[*judgement]bool)
-	var added []*way
+	keep := make(map[*resolverRecord]bool)
+	var added []*entry
 	for i, r := range c.memory.list {
-		j := c.memory.judgement(r, c.domain)
-		if keep[j] {
+		record := c.memory.record(r)
+		if keep[record] {
 			continue // it is there twice
 		}
-		j.limit(r.RPS)
-		keep[j] = true
-		if !slices.ContainsFunc(c.ways, func(w *way) bool { return w.judgement == j }) {
-			added = append(added, &way{judgement: j, condition: c.memory.conditions[i], many: c, resolver: r, name: r.name(), asks: make(map[uint16]*ask)})
+		record.limit(r.RPS)
+		keep[record] = true
+		if !slices.ContainsFunc(c.entries, func(e *entry) bool { return e.resolverRecord == record }) {
+			e := &entry{resolverRecord: record, many: c, resolver: r, name: r.name()}
+			e.ways = []*way{{entry: e, judgement: c.memory.judgement(r, c.domain), condition: c.memory.conditions[i], asks: make(map[uint16]*ask)}}
+			added = append(added, e)
 		}
 	}
 	c.ways = slices.DeleteFunc(c.ways, func(w *way) bool {
-		if keep[w.judgement] {
+		if keep[w.resolverRecord] {
 			return false
 		}
 		for _, a := range w.waiting {
 			again = append(again, a.dnsQuery)
 		}
 		c.spare += float64(len(w.waiting)) // all of them go to others at once
+		return true
+	})
+	c.entries = slices.DeleteFunc(c.entries, func(e *entry) bool {
+		if keep[e.resolverRecord] {
+			return false
+		}
 		// First the context, so that run does not take the end of the connection for a failure.
-		w.cancel()
-		if w.conn != nil {
-			w.conn.leave()
+		e.cancel()
+		if e.conn != nil {
+			e.conn.leave()
 		}
 		return true
 	})
-	for _, w := range c.ways { // RPS may be another one now
-		if w.conn != nil {
-			c.share(w)
+	for _, e := range c.entries { // RPS may be another one now
+		if e.conn != nil {
+			c.share(e)
 		}
 	}
 	if !c.retired && c.ctx.Err() == nil {
-		for _, w := range added {
+		for _, e := range added {
 			var ctx context.Context
-			ctx, w.cancel = context.WithCancel(c.ctx)
-			c.ways = append(c.ways, w)
-			if w.condition.begin(now) {
-				c.reportState(w.condition)
+			ctx, e.cancel = context.WithCancel(c.ctx)
+			c.entries, c.ways = append(c.entries, e), append(c.ways, e.ways...)
+			for _, w := range e.ways {
+				if w.condition.begin(now) {
+					c.reportState(w.condition)
+				}
 			}
-			go c.run(ctx, w)
+			go c.run(ctx, e)
 		}
 	}
 	c.askAgain(again, now)
@@ -1545,7 +1618,7 @@ func (r Resolver) name() string {
 // run keeps the connection to a resolver open. Our transports connect again by themselves, so they
 // hardly ever fail. One of the program can also fail each time just after it was opened. So the pause
 // before the next attempt gets longer until there was an answer.
-func (c *manyConn) run(ctx context.Context, w *way) {
+func (c *manyConn) run(ctx context.Context, e *entry) {
 	delay := minRedialDelay
 	for ctx.Err() == nil {
 		// The context for Open ends when its connection is closed, not before. While there is none
@@ -1553,15 +1626,15 @@ func (c *manyConn) run(ctx context.Context, w *way) {
 		life, end := context.WithCancel(context.WithoutCancel(ctx))
 		stop := context.AfterFunc(ctx, end)
 		o := c.o
-		o.unusable = func(p []byte) { c.received(w, p, false) }
-		packetConn, addr, err := w.resolver.connect(life, o)
+		o.unusable = func(p []byte) { c.received(e, p, false) }
+		packetConn, addr, err := e.resolver.connect(life, o)
 		stop()
 		if err == nil {
 			conn := &wayConn{PacketConn: packetConn, addr: addr, queries: make(chan []byte, positiveOr(c.o.queueSize, turbotunnel.QueueSize)), closed: make(chan struct{})}
 			stop := context.AfterFunc(ctx, func() { conn.Close() })
-			c.use(w, conn, nil)
+			c.use(e, conn, nil)
 			go c.send(conn)
-			err = c.receive(w, conn)
+			err = c.receive(e, conn)
 			if reason := conn.failure.Load(); reason != nil {
 				err = *reason
 			}
@@ -1576,7 +1649,7 @@ func (c *manyConn) run(ctx context.Context, w *way) {
 		if ctx.Err() != nil {
 			return
 		}
-		if hasAnswered := c.use(w, nil, err); hasAnswered {
+		if hasAnswered := c.use(e, nil, err); hasAnswered {
 			delay = minRedialDelay
 		}
 		select {
@@ -1658,30 +1731,32 @@ func (c *manyConn) networkError(what string, err error) {
 
 // use notes that the connection to a resolver is open, or why it is not. It returns whether there was an
 // answer since the last failure.
-func (c *manyConn) use(w *way, conn *wayConn, err error) (hasAnswered bool) {
+func (c *manyConn) use(e *entry, conn *wayConn, err error) (hasAnswered bool) {
 	c.mu.Lock()
-	hasAnswered = !w.failed
-	w.conn, w.err = conn, err
-	w.filtered.Store(false)
+	hasAnswered = !e.failed
+	e.conn, e.err = conn, err
+	e.filtered.Store(false)
 	switch {
 	case conn != nil:
-		c.share(w)
-	case w.renew: // that was us
-		w.renew, w.err = false, nil
+		c.share(e)
+	case e.renew: // that was us
+		e.renew, e.err = false, nil
 	default:
 		c.o.forgedStats.pathStats().failed(err)
-		if !w.failed {
-			c.say(logger.Warnf, "resolver %s cannot be used: %v; trying it again and again", w.name, err)
+		if !e.failed {
+			c.say(logger.Warnf, "resolver %s cannot be used: %v; trying it again and again", e.name, err)
 		}
-		w.failed = true
+		e.failed = true
 		now := time.Now()
-		if w.condition.silentSince.IsZero() {
-			w.condition.silentSince = now
-		}
-		if works := c.othersWork(w, now); works && w.condition.brokenSince.IsZero() {
-			w.condition.brokenSince = now
-		} else if !works && c.memory.outage.IsZero() { // without any connection, no query can be overdue
-			c.memory.outage = now
+		for _, w := range e.ways {
+			if w.condition.silentSince.IsZero() {
+				w.condition.silentSince = now
+			}
+			if works := c.othersWork(w, now); works && w.condition.brokenSince.IsZero() {
+				w.condition.brokenSince = now
+			} else if !works && c.memory.outage.IsZero() { // without any connection, no query can be overdue
+				c.memory.outage = now
+			}
 		}
 	}
 	c.setTimer(time.Now())
@@ -1690,32 +1765,32 @@ func (c *manyConn) use(w *way, conn *wayConn, err error) (hasAnswered bool) {
 	return hasAnswered
 }
 
-// share gives the transport of w what it needs from the layer above: an HTTPPacketConn the rate limit for its
+// share gives the transport of e what it needs from the layer above: an HTTPPacketConn the rate limit for its
 // copies, a TLSPacketConn whether it may make any, and a UDPPacketConn the filter with which it waits for an
 // answer of the server after a forged one. One from NewUDPPacketConn does not know what these look like. The
 // caller holds mu.
-func (c *manyConn) share(w *way) {
-	if doh, ok := w.conn.PacketConn.(*HTTPPacketConn); ok {
+func (c *manyConn) share(e *entry) {
+	if doh, ok := e.conn.PacketConn.(*HTTPPacketConn); ok {
 		doh.limiter.Store(c.limiter)
-		doh.ownLimit.Store(w.limiter)
+		doh.ownLimit.Store(e.limiter)
 	}
-	if conn, ok := w.conn.PacketConn.(*TLSPacketConn); ok {
-		conn.limit.setNoRepeats(c.limiter != nil || w.limiter != nil)
+	if conn, ok := e.conn.PacketConn.(*TLSPacketConn); ok {
+		conn.limit.setNoRepeats(c.limiter != nil || e.limiter != nil)
 	}
-	conn, ok := w.conn.PacketConn.(*UDPPacketConn)
+	conn, ok := e.conn.PacketConn.(*UDPPacketConn)
 	if !ok || !conn.ignoreErrors {
 		return
 	}
 	if isAnswer := c.o.isAnswer.Load(); isAnswer != nil && conn.isAnswer != c.o.isAnswer {
 		conn.isAnswer.Store(isAnswer)
 	}
-	w.filtered.Store(conn.isAnswer == c.o.isAnswer)
+	e.filtered.Store(conn.isAnswer == c.o.isAnswer)
 }
 
-// receive reads the answers of w until its connection fails or is closed.
-func (c *manyConn) receive(w *way, conn *wayConn) error {
+// receive reads the answers of e until its connection fails or is closed.
+func (c *manyConn) receive(e *entry, conn *wayConn) error {
 	size := maxAnswerSize // of our transports
-	if w.resolver.Open != nil {
+	if e.resolver.Open != nil {
 		size = math.MaxUint16
 	}
 	buf := make([]byte, size)
@@ -1734,7 +1809,7 @@ func (c *manyConn) receive(w *way, conn *wayConn) error {
 			continue
 		}
 		p := bytes.Clone(buf[:n])
-		c.received(w, p, true)
+		c.received(e, p, true)
 		select {
 		case c.answers <- p:
 		case <-c.ctx.Done():
@@ -1750,9 +1825,9 @@ func (c *manyConn) Close() error {
 	c.timer.Stop()
 	c.memory.conns = slices.DeleteFunc(c.memory.conns, func(other *manyConn) bool { return other == c })
 	var conns []*wayConn
-	for _, w := range c.ways {
-		if w.conn != nil {
-			conns = append(conns, w.conn)
+	for _, e := range c.entries {
+		if e.conn != nil {
+			conns = append(conns, e.conn)
 		}
 	}
 	c.mu.Unlock()
@@ -1767,11 +1842,11 @@ func (c *manyConn) retire() {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.retired = true
-	for _, w := range c.ways {
-		if w.conn == nil {
+	for _, e := range c.entries {
+		if e.conn == nil {
 			continue
 		}
-		if conn, ok := w.conn.PacketConn.(interface{ retire() }); ok {
+		if conn, ok := e.conn.PacketConn.(interface{ retire() }); ok {
 			conn.retire()
 		}
 	}
@@ -1781,11 +1856,11 @@ func (c *manyConn) retire() {
 func (c *manyConn) udpConns() (conns []*UDPPacketConn) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	for _, w := range c.ways {
-		if w.conn == nil {
+	for _, e := range c.entries {
+		if e.conn == nil {
 			continue
 		}
-		if conn, ok := w.conn.PacketConn.(*UDPPacketConn); ok {
+		if conn, ok := e.conn.PacketConn.(*UDPPacketConn); ok {
 			conns = append(conns, conn)
 		}
 	}
@@ -1796,8 +1871,8 @@ func (c *manyConn) udpConns() (conns []*UDPPacketConn) {
 func (c *manyConn) pause() (left time.Duration, asked bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	for _, w := range c.ways {
-		l, a := w.pauseLeft()
+	for _, e := range c.entries {
+		l, a := e.pauseLeft()
 		if !a || l <= 0 {
 			return 0, false
 		}
@@ -1814,9 +1889,9 @@ func (c *manyConn) useFor(limiter *RateLimiter) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.limiter = limiter
-	for _, w := range c.ways { // the others get it when they open
-		if w.conn != nil {
-			c.share(w)
+	for _, e := range c.entries { // the others get it when they open
+		if e.conn != nil {
+			c.share(e)
 		}
 	}
 }

@@ -269,34 +269,60 @@ func TestResolverRPSRest(t *testing.T) {
 func TestResolverRPSMemory(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		m := new(resolverMemory)
-		one := func(i int) (Resolver, *judgement) {
+		one := func(i int) (Resolver, *judgement, *resolverRecord) {
 			r := Resolver{ResolverType: ResolverTypeUDP, ResolverAddr: fmt.Sprintf("192.0.2.%d:53", i), RPS: 100}
 			m.set([]Resolver{r})
-			j := m.judgement(r, "t.example")
-			j.limit(r.RPS)
-			return r, j
+			record := m.record(r)
+			record.limit(r.RPS)
+			return r, m.judgement(r, "t.example"), record
 		}
 		for i := range 100 {
 			one(i)
 		}
-		if n := len(m.judgements); n != 1 {
-			t.Errorf("%d judgements stay, although no query has passed", n)
+		if n, k := len(m.judgements), len(m.records); n != 1 || k != 1 {
+			t.Errorf("%d judgements and %d records stay, although no query has passed", n, k)
 		}
 		for i := range 100 {
-			_, j := one(i)
-			j.limiter.reserve()
+			_, j, record := one(i)
+			record.limiter.reserve()
 			j.limited, j.maxRate = backOff{time.Now().Add(-time.Hour), time.Minute}, 70 // over
 			time.Sleep(100 * time.Millisecond)
 		}
-		if n := len(m.judgements); n < 10 || n > 11 {
-			t.Errorf("%d judgements stay, expected those of the last second", n)
+		if n, k := len(m.judgements), len(m.records); n != 1 || k < 10 || k > 11 {
+			t.Errorf("%d judgements and %d records stay, expected one, and those of the last second", n, k)
 		}
-		last, old := one(100)
+		last, oldJudgement, old := one(100)
 		old.limiter.reserve()
-		old.limited, old.maxRate = backOff{time.Now().Add(-time.Hour), time.Minute}, 70
+		old.failed = true
+		oldJudgement.limited, oldJudgement.maxRate = backOff{time.Now().Add(-time.Hour), time.Minute}, 70
 		m.set([]Resolver{{ResolverType: ResolverTypeUDP, ResolverAddr: addrA}})
-		if j := m.judgement(last, "t.example"); j == old || j.limiter != old.limiter || j.rps != 100 || j.maxRate != 0 {
-			t.Errorf("only the limit has to stay: %+v", j)
+		if j := m.judgement(last, "t.example"); j == oldJudgement || j.maxRate != 0 {
+			t.Errorf("a slow-down that is over stays: %+v", j)
+		}
+		if record := m.record(last); record == old || record.limiter != old.limiter || record.rps != 100 || record.failed {
+			t.Errorf("only the limit has to stay: %+v", record)
+		}
+	})
+}
+
+// The limit is for the resolver, whatever the domain is. So it goes on when the tunnel connects again with another one.
+func TestResolverRPSOtherDomain(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		a := &lineResolver{rtt: 20 * time.Millisecond}
+		l := &lineTunnel{memory: new(resolverMemory), log: new(lines), answers: make(map[string]int)}
+		limited := a.udp(addrA)
+		limited.RPS = 50
+		l.openWith(t, limited)
+		l.run(3*time.Second, 0)
+		limiter, judgement := l.ways[0].limiter, l.ways[0].judgement
+		l.openAgain(t, "t.example.net")
+		defer l.Close()
+		if w := l.ways[0]; w.limiter != limiter || w.judgement == judgement {
+			t.Error("the limit has to go on, but not what is known about the resolver with the last domain")
+		}
+		l.run(3*time.Second, 0)
+		if n := a.mostInASecond(); n > 50 {
+			t.Errorf("it got %d queries in a second", n)
 		}
 	})
 }

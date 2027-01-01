@@ -1994,7 +1994,7 @@ func TestManyResolversFilling(t *testing.T) {
 func TestResolverSizes(t *testing.T) {
 	for size, expected := range map[int]bool{1000: false, 1079: false, 1100: false, 1101: true, 4000: true} {
 		c := &manyConn{o: connectOptions{forgedStats: &ForgedStats{log: new(lines)}}}
-		w := &way{judgement: newJudgement(), name: "udp 192.0.2.1:53"}
+		w := &way{judgement: newJudgement(), entry: &entry{name: "udp 192.0.2.1:53"}}
 		w.rtt, w.largest = 50*time.Millisecond, 1000
 		for range manyTooLarge {
 			c.compareSize(&ask{dnsQuery: &dnsQuery{size: size}, w: w})
