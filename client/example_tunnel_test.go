@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/net2share/vaydns/client"
+	"github.com/net2share/vaydns/dns"
 	"github.com/net2share/vaydns/turbotunnel"
 	"golang.org/x/net/proxy"
 )
@@ -360,6 +361,7 @@ func ExampleTunnel_settings() {
 	var r client.Resolver
 	var ts client.TunnelServer
 	var t client.Tunnel
+	var domains []dns.Name
 
 	// Resolver options
 	r.Fingerprints = "Firefox"            // TLS fingerprints for DoT and DoH, see "TLS fingerprint"
@@ -374,6 +376,8 @@ func ExampleTunnel_settings() {
 	r.UDPAcceptErrors = true              // accept the first response, also an error or an empty one (disables forged filtering)
 
 	// Tunnel server options
+	ts.Addr, ts.Domains = nil, domains // several domains of the same server instead of one, see "Several domains"
+
 	ts.DnsttCompat = true   // deprecated: original dnstt wire format; the record type is then always txt
 	ts.ClientIDSize = 3     // deprecated, but works as before in v0.4: must be the same as on the server; leave it 0 (the default) unless the server uses another size than 4, or 2 as before v0.3.0: the client finds out which of these two it is, and prefers 2 if a query has almost no room for data
 	ts.MaxQnameLen = 80     // QNAME length constraint, for resolvers that need shorter names than the default; v0.5 has MaxNameLength instead

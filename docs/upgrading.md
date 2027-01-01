@@ -11,7 +11,7 @@ Replace the program files and start them again. No setting has to change, and v0
 - **Uploads on very slow paths** get through, for example with `-max-qname-len 61`, or where many packets are lost. Older servers can end the session in the middle of such an upload, although its data still arrives.
 - **Downloads go on after an outage** of up to 2 minutes, also with few queries per second, if the website or program at the other end waits as well. In our lab, with 4 or 5 queries per second and outages of 75 to 110 seconds, they went on at most 4 seconds after the outage had ended. With older servers, some stood still for up to 18 seconds, and others broke off.
 
-**New on the client: several domains for one tunnel,** with a server of v0.4.0 or later. Give `-domain` once for each, see [Several domains](resolvers.md#several-domains). If your command has `-domain` more than once already, check that all of these domains lead to the same server: older clients used only the last one.
+**New on the client: several domains for one tunnel,** with a server of v0.4.0 or later. Give `-domain` once for each, see [Several domains](resolvers.md#several-domains). If your command has `-domain` more than once already, check that all of these domains lead to the same server, and that none is below another: older clients used only the last one.
 
 ## Updating to v0.4.1
 
@@ -99,7 +99,7 @@ These still work in v0.4, but v0.5 does not have them any more. **Take the flags
 | `-queue-size`, `-queue-overflow` | Leave them out on both sides. In v0.4, they work as before, and half of `-queue-size` is also the window of KCP. In v0.5, the sizes are fixed. |
 | `-max-qname-len` on the client | Keep it until you move. v0.5 has `-max-name-length` instead, which counts the characters of a name. So for the same length, the new number is one less: `60` instead of `61`, and `79` instead of `80`. v0.4 does not know the new flag. |
 | `-session-check-interval` on the client | Leave it out. `-help` has not shown it since v0.2.7. |
-| an empty `-udp=`, `-tcp=`, `-dot=` or `-doh=` on the client, which takes back the same flag before it | Take out the empty flag, and the same flag wherever it stands before it. Other flags stay. In v0.5, an empty one is an error. |
+| an empty `-domain=`, `-udp=`, `-tcp=`, `-dot=` or `-doh=` on the client, which takes back the same flag before it | Take out the empty flag, and the same flag wherever it stands before it. Other flags stay. In v0.5, an empty one is an error. |
 | `-upstream unix:8000` for port 8000 of a host with the name `unix` | Use the IP address of the host, or another name for it. In v0.5, `unix:` always means a [Unix socket](proxies.md#unix-socket-as-the-upstream). |
 | `query_bytes` and `answer_bytes` in the output of [`-check`](server-flags.md#checking-the-settings) | In v0.5, `query_data_bytes` and `answer_data_bytes`, which count only the data, without the header of KCP |
 | `queue_size`, `queue_overflow`, `kcp_window_size`, `min_queue_size` and `max_kcp_window_size` in the same output | Nothing. They go away with the flags. |

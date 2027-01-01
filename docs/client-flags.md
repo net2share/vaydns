@@ -33,7 +33,7 @@ using up to 4 connections to the resolver at 1.1.1.1:53, because it answers only
 
 | Flag                | Description                                                     |
 | ------------------- | --------------------------------------------------------------- |
-| `-domain NAME`      | Tunnel domain. Since v0.4.2, it can be given several times, see [Several domains](resolvers.md#several-domains). Use domains of the same, short length, above all with a small `-max-qname-len`. |
+| `-domain NAME`      | Tunnel domain. Since v0.4.2, it can be given several times, once for each domain and not as a list with commas, see [Several domains](resolvers.md#several-domains). Use domains of the same, short length, above all with a small `-max-qname-len`. |
 | `-listen ADDR`      | Local TCP listen address. With `127.0.0.1:7000`, only programs on this computer can use the tunnel. With `:7000` or `0.0.0.0:7000`, every computer that can reach this one can use it too |
 | `-pubkey-file PATH` | Server public key file                                          |
 | `-pubkey HEX`       | Server public key as hex string (alternative to `-pubkey-file`) |

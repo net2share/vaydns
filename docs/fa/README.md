@@ -1,4 +1,4 @@
-<!-- translated from: f27407ed9f3a -->
+<!-- translated from: cf37c21508a4 -->
 # VayDNS
 
 [English](../../README.md)
@@ -85,7 +85,7 @@
 | [داکر](https://net2share.com/fa/vaydns/docker/) | ایمیج کانتینر |
 | [پروکسی‌ها](https://net2share.com/fa/vaydns/proxies/) | استفاده از HTTP و SOCKS و SSH و Tor پشت تونل، و سوکت‌های یونیکس |
 | [فلگ‌های سرور](https://net2share.com/fa/vaydns/server-flags/) و [فلگ‌های کلاینت](https://net2share.com/fa/vaydns/client-flags/) | همهٔ تنظیمات، و کارهایی که کلاینت خودش انجام می‌دهد |
-| [ریزالورها](https://net2share.com/fa/vaydns/resolvers/) | محدودیت‌های ریزالورهای عمومی، نام‌های کوتاه، انواع رکورد |
+| [ریزالورها](https://net2share.com/fa/vaydns/resolvers/) | محدودیت‌های ریزالورهای عمومی، چند دامنه با هم، نام‌های کوتاه، انواع رکورد |
 | [بهینه‌سازی](https://net2share.com/fa/vaydns/tuning/) | سایت‌های کند، اندازه‌های پیلود، سوکت‌های UDP |
 | [رفع مشکل](https://net2share.com/fa/vaydns/troubleshooting/) | وقتی چیزی کار نمی‌کند، چه چیزهایی را امتحان کنید |
 | [آپدیت](https://net2share.com/fa/vaydns/upgrading/) | نسخه‌های v0.3 و v0.4 و v0.5، شناسه‌های کلاینت، سازگاری با dnstt |

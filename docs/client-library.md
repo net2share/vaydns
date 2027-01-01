@@ -19,6 +19,7 @@ Keep the version of `github.com/xtaci/kcp-go/v5` that our `go.mod` has. `go get 
 | to know whether a resolver, a key or a domain works | [`Connect`](#connect-try-a-resolver) |
 | to show the state of the tunnel, or to change the resolver after failures | [`OnState`](#states) |
 | to show how each of several resolvers is doing, or to replace one that fails | [`ResolverStatus` and `OnResolverState`](#how-each-one-is-doing) |
+| to use several domains of one server together, or to change them | [`TunnelServer.Domains` and `SetDomains`](#several-domains) |
 | connections that go on when the network changes, or after a sleep | [`Reset`](#a-changed-network) |
 | to protect or open the sockets yourself, as in a VPN app | [`DialerControl`, `DialContext` or `Open`](#vpn-apps-and-other-cores) |
 | an app for Android or iOS | [a small wrapper](#phone-apps-with-gomobile) |
@@ -100,7 +101,7 @@ func dialAgain(ctx context.Context, tunnel *client.Tunnel) (net.Conn, error) {
 }
 ```
 
-Always close the connection. `Close` can take up to 30 seconds when nothing gets through and data is still waiting, also that of other connections. Unlike one over TCP, it has no `CloseWrite`, so one direction cannot be closed alone. Its addresses are only names: `RemoteAddr()` is the tunnel domain with port 0, and `LocalAddr()` the session and the number of the stream, as in the log.
+Always close the connection. `Close` can take up to 30 seconds when nothing gets through and data is still waiting, also that of other connections. Unlike one over TCP, it has no `CloseWrite`, so one direction cannot be closed alone. Its addresses are only names: `RemoteAddr()` is the tunnel domain, or the first one of several, with port 0, and `LocalAddr()` the session and the number of the stream, as in the log.
 
 **When a session is lost**, the connections that were opened before fail, and `Dial` makes a new one. With the default settings, the tunnel notices it after this time:
 
@@ -407,6 +408,8 @@ r.RPS = 700                           // most queries per second to this resolve
 r.UDPAcceptErrors = true              // accept the first response, also an error or an empty one (disables forged filtering)
 
 // Tunnel server options
+ts.Addr, ts.Domains = nil, domains // several domains of the same server instead of one, see "Several domains"
+
 ts.DnsttCompat = true   // deprecated: original dnstt wire format; the record type is then always txt
 ts.ClientIDSize = 3     // deprecated, but works as before in v0.4: must be the same as on the server; leave it 0 (the default) unless the server uses another size than 4, or 2 as before v0.3.0: the client finds out which of these two it is, and prefers 2 if a query has almost no room for data
 ts.MaxQnameLen = 80     // QNAME length constraint, for resolvers that need shorter names than the default; v0.5 has MaxNameLength instead
@@ -583,8 +586,8 @@ for range time.Tick(10 * time.Second) {
 - **`Since`, `LastAnswer` and `SilentSince` can be zero.** Check that with `IsZero` before you calculate with them or pass them on, for example to an app in another language.
 - The calls of `OnResolverState` are like those of [`OnState`](#states) and in one order with them, never two at once. So the function may take long, and it may use the tunnel.
 - A resolver that works must look different for 5 seconds before that is a new state, because a short silence is normal. After three changes within 10 minutes, it is a minute, so one that goes back and forth does not call you all the time. All other changes count at once, such as the first answer, the end of a rest, or that the domain leads to [another server](#several-domains).
-- If more than 100 calls wait for your function, older ones about the same resolver are left out.
-- After `Reset`, and with another domain, each one begins with `ResolverConnecting` again. A new session with the same domain goes on with the last states, and does not report them again.
+- If more than 100 calls wait for your function, older ones about the same resolver and domain are left out.
+- After `Reset`, each one begins with `ResolverConnecting` again, and so does an entry for a new domain. A new session with the same domain goes on with the last states, and does not report them again.
 - After `SetResolvers` has taken one out, a change that was waiting for your function can still come. After `Close`, none does, except for one that is just about to begin.
 - One with `Open` begins anew with each `SetResolvers`, as [above](#changing-the-list).
 - **Several with `Open` look the same,** because they have no type and no address, and functions cannot be compared. Only `ResolverStatus` can tell them apart, by the order: its entries come in that of the list. `OnResolverState` cannot, so call `ResolverStatus` there. The app above does not work with several of them.
@@ -610,7 +613,7 @@ tunnel := &client.Tunnel{TunnelServer: server, Resolvers: resolvers}
 
 All domains have to lead to the same server, and there to the same tunnel: behind a DNS router, each tunnel is a server of its own. The tunnel finds out if one does not, and goes on with the others. For that domain, `ResolverStatus` then says `ResolverUnusable` and `ErrNoServer`, with the text "the domain leads to another server".
 
-Set either `Addr` or `Domains`. `ResolverStatus` then has an entry for each pair of a resolver and a domain, also if the tunnel has only the field `Resolver`. The tunnel uses all domains at the same time.
+Set either `Addr` or `Domains`. `ResolverStatus` then has an entry for each pair of a resolver and a domain, also if the tunnel has only the field `Resolver`. The tunnel uses all domains at the same time. `TunnelServer.RPS` and `Resolver.RPS` count for all of them together. So do the numbers in a `ConnectError`; `ResolverStatus` says which domain fails.
 
 `SetDomains` changes the list while the tunnel is in use, as `SetResolvers` does for the resolvers. It takes the whole new list:
 
@@ -733,7 +736,7 @@ resolver := client.Resolver{
 - `WriteTo` gets a DNS query. It should send it to a resolver and return without waiting for the answer. `ReadFrom` returns the next answer, in any order. Neither address means anything, so ignore the one of `WriteTo`. The tunnel does not use deadlines. This also means that a plain socket is not enough: wrap one from `net.ListenPacket` so that `WriteTo` sends to your resolver, and one from `net.DialUDP` so that it calls `Write`.
 - Lost messages are sent again. Pass on all answers: the tunnel ignores those with an error, and those that are not from its server, and waits for the right one.
 - `Open` is called for every attempt to connect, after `Reset`, and again and again while the server is silent. With several resolvers, it is also called each time this one gets a rest because it does not answer. Calls can overlap, for example if one takes long while the server is silent, or if two entries of `Resolvers` have the same function. Return a new connection each time, because the tunnel closes the old one: after `Reset` at least 3 seconds later, because answers may still arrive with it. `Close` must end a `ReadFrom` that waits.
-- After an error of `ReadFrom` or `WriteTo`, it depends on the field. With `Resolver`, the session normally ends, and the tunnel opens a new one, as after any other loss. With `Resolvers`, also with a single entry, the tunnel calls `Open` of this entry again, and the session goes on. An error that can pass only costs the message: a timeout, or a `syscall.Errno` such as `ENETUNREACH`. A core that has other errors for this should not return them.
+- After an error of `ReadFrom` or `WriteTo`, it depends on the field. With `Resolver`, the session normally ends, and the tunnel opens a new one, as after any other loss. With `Resolvers`, also with a single entry, or with `TunnelServer.Domains`, the tunnel calls `Open` again, and the session goes on. An error that can pass only costs the message: a timeout, or a `syscall.Errno` such as `ENETUNREACH`. A core that has other errors for this should not return them.
 - `ctx` ends when the tunnel has closed the connection, or when the tunnel is closed. `Open` must return then: a call of `Serve` or `ListenAndServe` that ends waits for it. Unlike that of `DialContext`, it does not end when `Open` returns, so you can keep it to open a replacement later.
 
 ### PacketConn: our transports in yours
@@ -758,7 +761,7 @@ A limit of queries (`RPS`) has no effect on what `PacketConn` returns. Set it be
 
 `PacketConn` opens only the connection to the resolver and does not ask the tunnel server. To find out whether a tunnel works, use [`Tunnel.Connect`](#connect-try-a-resolver).
 
-Give `PacketConn` the context of `Open`, as here, also when you replace a connection later. The context carries `PacketQueueSize` and `QueueOverflowMode` of the tunnel, its domain and record type for the filter against forged answers, and what also counts after a reconnect: the time that a DoH resolver has told the client to wait, how much a TCP or DoT resolver allows on each connection, and the TLS fingerprint that has worked.
+Give `PacketConn` the context of `Open`, as here, also when you replace a connection later. The context carries `PacketQueueSize` and `QueueOverflowMode` of the tunnel, its domains and record type for the filter against forged answers, and what also counts after a reconnect: the time that a DoH resolver has told the client to wait, how much a TCP or DoT resolver allows on each connection, and the TLS fingerprint that has worked.
 
 It returns an error for a TCP or DoT resolver that cannot be reached, so try again later. UDP, except with `UDPSharedSocket`, and DoH open their connections only when there is something to send. The connection recovers from failures by itself, so a resolver that is gone just does not answer. Only with `UDPSharedSocket` and without `DialContext`, `ReadFrom` and `WriteTo` can return an error of the network. With UDP, it ignores answers that cannot be from the tunnel server, unless `UDPSharedSocket` or `UDPAcceptErrors` is set, so ordinary DNS queries may get no answer. Use a connection for one tunnel at a time: two would take the answers of each other. Close it when you no longer need it.
 

@@ -31,7 +31,7 @@ import (
 // to the resolver did not open.
 type ConnectError struct {
 	// Answers is the number of DNS answers in the form of the tunnel server. If there are
-	// some, the resolver works, and Addr and RecordType are right.
+	// some, the resolver works, and Addr or Domains and RecordType are right.
 	Answers int
 
 	// Acknowledged is whether the server has confirmed the first message of the handshake,
@@ -39,12 +39,12 @@ type ConnectError struct {
 	// server, unless many packets are lost. If it is false in spite of Answers,
 	// ClientIDSize or DnsttCompat do not fit the server, or packets are lost, or the server
 	// is v0.5 or later, which needs a newer client. The default of ClientIDSize fits servers
-	// with 4 and with 2 bytes, unless Addr is too long for 4.
+	// with 4 and with 2 bytes, unless the longest domain is too long for 4.
 	Acknowledged bool
 
 	// The number of DNS answers with an error. SERVFAIL often means that the resolver gets
 	// no answer from the tunnel server. NXDOMAIN is also the answer of the server to a
-	// wrong RecordType or Addr. REFUSED means that the resolver does not work for this
+	// wrong RecordType, Addr or Domains. REFUSED means that the resolver does not work for this
 	// client, or not for this domain.
 	SERVFAIL, NXDOMAIN, REFUSED int
 

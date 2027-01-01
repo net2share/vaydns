@@ -293,7 +293,7 @@ type TunnelServer struct {
 	DnsttCompat bool
 
 	// ClientIDSize is the ClientID size in bytes (default: 0 or less = 4, or 2 if the
-	// server does not understand 4 or Addr is too long for it, see DefaultClientIDSize).
+	// server does not understand 4 or the longest domain is too long for it, see DefaultClientIDSize).
 	// The sessions of Connect, Dial, Serve and ListenAndServe also prefer 2 if a query has room
 	// for less than 6 bytes of data with 4, as with a MaxQnameLen of 61.
 	// Ignored when DnsttCompat is true.
@@ -316,9 +316,9 @@ type TunnelServer struct {
 	// unlimited).
 	MaxNumLabels int
 
-	// RPS limits outgoing DNS queries per second, for all resolvers of the tunnel together (default:
-	// 0 or less = unlimited). The queries go out evenly. A fraction is left out, and the most is
-	// 100,000.
+	// RPS limits outgoing DNS queries per second, for all resolvers and domains of the tunnel together
+	// (default: 0 or less = unlimited). The queries go out evenly. A fraction is left out, and the
+	// most is 100,000.
 	RPS float64
 
 	// RecordType selects the DNS record type for downstream data.
@@ -508,7 +508,7 @@ type Tunnel struct {
 	// The calls are like those of OnState, and in one order with them: there is never more than one at a time.
 	// So the function may use the tunnel, for example SetResolvers. A change that is waiting for the function
 	// still comes after SetResolvers has taken the resolver out. If more than 100 calls wait, older ones about the
-	// same resolver are left out. After Close, at most one call can come that was just about to begin.
+	// same resolver and domain are left out. After Close, at most one call can come that was just about to begin.
 	//
 	// Resolvers with Open have no type and no address. If there are several, only the order in ResolverStatus tells
 	// them apart. The Initiate* steps do not call this function.
@@ -516,7 +516,7 @@ type Tunnel struct {
 
 	// Logger is for the messages of Connect, Dial and Serve; nil means slog.Default(). To
 	// turn them off, use slog.New(slog.DiscardHandler). Each has the attribute "tunnel" with
-	// the tunnel domain. The levels are: Info when a session begins, Warn when the tunnel
+	// the tunnel domain, or the first of Domains. The levels are: Info when a session begins, Warn when the tunnel
 	// does not work at the moment or a setting is bad, and Debug for single connections and
 	// for errors that Connect or Dial return. No message contains a key, a password, or more
 	// than the host of the URL of a DoH resolver, but addresses of resolvers can be in them.
