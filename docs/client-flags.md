@@ -41,13 +41,13 @@ using up to 4 connections to the resolver at 1.1.1.1:53, because it answers only
 | `-idle-timeout D`           | Session idle timeout, the same as on the server                                             | `10s`   |
 | `-keepalive D`              | Keepalive ping interval, the same as on the server. Must be less than `-idle-timeout`. `0` means the default. | `2s`    |
 | `-max-streams N`            | Max connections at the same time. More have to wait. `0` means no limit in the client; servers since v0.4.0 allow 2048.                        | `0`     |
-| `-open-stream-timeout D`    | How long a new connection may take to get through once there is a session, at most `30s`. On a slow path, that can take a few seconds. The time that it waits for a session, or because of `-max-streams`, does not count. | `30s`   |
+| `-open-stream-timeout D`    | How long a new connection may take to get through once there is a session, at most `30s`. On a slow path, that can take a few seconds. The time that it waits for a session, for the end of an outage, or because of `-max-streams`, does not count. | `30s`   |
 | `-reconnect-min D`          | Initial backoff delay for session reconnect                                                  | `1s`    |
 | `-reconnect-max D`          | Max backoff delay (must be >= reconnect-min); while a local connection waits, it is at most `5s`, but not below reconnect-min | `30s`   |
 
 > **Same values on both sides:** Set `-idle-timeout` and `-keepalive` to the same values on client and server. Otherwise, one side can end a session that the other one still uses. Keep `-keepalive` well below `-idle-timeout`; by default, it is a fifth.
 >
-> **How they relate:** `-keepalive` is how often both sides send a ping to show that the session is alive. `-idle-timeout` is for how long no data (pings included) may arrive before the session counts as dead. The client reconnects after 1.5 times this, or up to twice this if the server does not answer anything at all, because the network may be back soon. The server ends the session after twice this. If programs behind the server have stopped taking their data, it waits for at least 5 minutes.
+> **How they relate:** `-keepalive` is how often both sides send a ping to show that the session is alive. `-idle-timeout` is for how long no data (pings included) may arrive before the session counts as dead. The client reconnects after 1.5 times this if the server answers, but has no data for the session. If it does not answer anything at all, the network or the resolver has probably failed. Then both sides wait for 12 times this, at most 2 minutes, but at least twice this. The server does so only for a session with an open connection, or with one that has closed less than a minute before, and ends all others after twice this. If programs behind the server have stopped taking their data, it waits for at least 5 minutes.
 >
 > **Less traffic:** `-keepalive 5s` on both sides halves the traffic of an idle tunnel, from about 70 to 30 MB a day over UDP. In return, messages that the server sends by itself arrive later.
 
@@ -58,7 +58,7 @@ There is nothing to set for this. The times are those with the default `-idle-ti
 | What happens | What the client does |
 | ------------ | -------------------- |
 | One of [several resolvers](resolvers.md#several-resolvers) fails | It uses the others. |
-| The network or the only resolver fails for up to about 17 seconds | It keeps the session, and open connections go on. |
+| The network or the only resolver fails for up to 2 minutes | It keeps the session, and open connections stand still and then go on. But the website or program at the other end can be less patient: some close a connection after 5 to 60 seconds without data, above all during uploads. Then that transfer breaks, but the session stays, and new connections mostly open within seconds after the outage. From 20 seconds on, it connects to the resolver again and again. New connections wait until it is over. In the [library](client-library.md), only those of `Serve` do: `Dial` returns after 30 seconds, because a program may have another way. |
 | The outage is longer | It tries again until it has a new session. Open connections end with an error, so a program does not take a part of a file for all of it. |
 | The server was started again | It connects again after 3 to 5 seconds. Open connections end. |
 | A connection to the resolver is dead, hangs while it is opened, or allows only a few queries | It opens another one, or [uses several](#transport). |
@@ -67,7 +67,7 @@ There is nothing to set for this. The times are those with the default `-idle-ti
 | The server uses client IDs of 2 bytes, as before v0.3.0 | It uses them too, see [Client IDs](upgrading.md#client-ids). |
 | A query has almost no room for data, as with `-max-qname-len 61` | Since v0.4.1, it uses client IDs of 2 bytes, see [Queries with little room](upgrading.md#queries-with-little-room). |
 
-Except for the first and the last line, this is so since v0.3.0. With an older server, the client notices a restart only after 15 seconds, and fewer connections survive an outage.
+Except for the first and the last line, this is so since v0.3.0. With an older server, the client notices a restart only after 15 seconds, and fewer connections survive an outage. If the client or the server is older than v0.4.1, open connections survive only about 17 seconds.
 
 ## UDP
 

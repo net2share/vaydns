@@ -104,12 +104,12 @@ Always close the connection. `Close` can take up to 30 seconds when nothing gets
 
 | What has happened | Time |
 |---|---|
-| No data comes from the server any more. | 15 seconds (1.5 times `IdleTimeout`) |
-| The server does not answer anything at all, for example because the network is gone. | up to 20 seconds, and up to 3 more if answers come again at the end of that. So open connections survive a short outage. |
+| The server answers, but has no data for the session any more. | 15 seconds (1.5 times `IdleTimeout`) |
+| The server does not answer anything at all, for example because the network or the resolver has failed. | 2 minutes (12 times `IdleTimeout`, but at most 2 minutes, and at least twice `IdleTimeout`), and up to 3 seconds more if answers come again at the end of that. So open connections survive an outage: they stand still, and go on when answers come again, unless the program at the other end has closed them meanwhile. |
 | The server was started again. | 3 to 5 seconds, or 15 with servers up to v0.2.9 |
 | One packet never gets through although others do, for example because of a filter. | about 10 to 25 seconds, or later on a path that is slow or loses a lot. With the new keys of a new session, the same data has other bytes. |
 
-If your program learns that the network has changed, [`Reset`](#a-changed-network) saves that time and the connections. If the server has been silent for 2.5 times `KeepAlive` (5 seconds), `Dial` and `Connect` wait for a sign of life, or for a new session, before they return.
+If your program learns that the network has changed, [`Reset`](#a-changed-network) saves that time and the connections. If the server has been silent for 2.5 times `KeepAlive` (5 seconds), `Dial` and `Connect` wait for a sign of life, or for a new session, before they return. For a sign of life, they wait at most `OpenStreamTimeout` (30 s), and then return an error that matches `os.ErrDeadlineExceeded`. With `Serve`, the connection of a program waits until the outage is over. `Dial` does not wait for so long, because your program may have another way and can choose it after the error.
 
 ## Serve: a local port
 
@@ -139,7 +139,7 @@ if err != nil && ctx.Err() == nil {
 
 `Serve` accepts connections from any `net.Listener`, also from a Unix socket or one of your own, and forwards each to the program behind the server. It connects at once, and reconnects by itself until `ctx` is done, the listener is closed or the tunnel is closed. Then it closes the listener and all its connections, and returns the reason. After `Close`, that always matches `net.ErrClosed`.
 
-- Connections that arrive during an outage wait for the next session. Those that programs give up in the meantime are dropped.
+- Connections that arrive during an outage wait until it is over. Those that programs give up in the meantime are dropped.
 - The pause between two attempts grows from `ReconnectMinDelay` (1 s) to `ReconnectMaxDelay` (30 s). While a connection waits, it is at most 5 seconds. A new call of `Serve` does not take over a long pause: it connects at once, or, if the last attempt has just failed, `ReconnectMinDelay` after that began.
 - With `MaxStreams`, more connections wait until one of the others ends. The log says so.
 - When the session is lost during a transfer, or the tunnel is closed, the program gets what has arrived and then an error, `connection reset by peer`. So it does not take a part of a download for all of it. This is only so over TCP: a Unix socket just ends.
@@ -240,7 +240,25 @@ The texts can contain the tunnel domain and the address of the resolver, but onl
 
 ## States
 
-`OnState` learns when a session begins, when it is lost, and of every attempt that has failed. This tunnel asks the app for other resolvers after three failures. With a resolver that does not answer, each takes as long as `HandshakeTimeout` (15 s), so a shorter one makes the change faster:
+`OnState` learns when a session begins, when it is lost, when the server is silent, and of every attempt that has failed.
+
+**`StateDisconnected` does not always mean the end of the session.** With a `*client.SilentError` in the error, the server has not answered anything for 20 seconds (twice `IdleTimeout`), but the session still waits, and open connections may go on. So do not close them. Without this error, there is no session, and all open connections are gone. It is new in v0.4.1: before, a session was lost after about 20 seconds of silence, and `StateDisconnected` always meant that.
+
+```go
+func waits(err error) (until time.Time, ok bool) {
+	var silent *client.SilentError
+	if !errors.As(err, &silent) {
+		return time.Time{}, false // the session is gone
+	}
+	return silent.Until, true
+}
+```
+
+`Since` is when the last answer came, and `Until` when the session ends if none comes, 2 minutes later with the default settings. `Err` has a `*client.ConnectError` with what the resolver says, as after a failed attempt. `OnState` gets this error again after each further `HandshakeTimeout`.
+
+The next call without a `*client.SilentError` says how it has ended: `StateConnected` when the server answers again and the same session goes on, or `StateDisconnected` with the reason when the session is lost.
+
+This tunnel asks the app for other resolvers after three failures. With a resolver that does not answer, each takes as long as `HandshakeTimeout` (15 s), so a shorter one makes the change faster:
 
 ```go
 failures := 0
@@ -259,10 +277,11 @@ defer tunnel.Close()
 fmt.Println(tunnel.ListenAndServe("127.0.0.1:7000"))
 ```
 
-- `err` is nil when there is a session, and only then. Later versions may have more states, so count the errors, as here, and not everything that is not `StateConnected`.
+- `err` is nil when there is a session that works, and only then. Later versions may have more states, so count the errors, as here, and not everything that is not `StateConnected`.
+- A silence counts as a failure here, too. If the function then gives other resolvers, the session goes on over them, and so do open connections, unless the other end has closed them. With `Open`, the tunnel calls it again and again in a silence, at least every 10 seconds.
 - A program that calls `Connect` in a loop does not need `OnState` for that: it can count the errors of `Connect` instead.
 - The calls come one after another and in the right order, from a goroutine of their own. So the function may take long, and it may use the tunnel, also `Close`.
-- `Dial` and `Connect` connect only when they are called. So after `disconnected`, nothing happens until the next call. Only after [`Reset`](#a-changed-network), the tunnel connects once by itself. `Serve` and `ListenAndServe` always try again.
+- `Dial` and `Connect` connect only when they are called. So after `disconnected` without a `*client.SilentError`, nothing happens until the next call. Only after [`Reset`](#a-changed-network), the tunnel connects once by itself. `Serve` and `ListenAndServe` always try again.
 - When the last `Serve` returns, the session ends, and `OnState` gets the reason. After the end of a context, that is its cause.
 - `Close` is not reported. One call can still be running when it returns, and then no more follow.
 
@@ -405,7 +424,7 @@ The defaults are constants, such as `client.DefaultUDPWorkers`, `client.DefaultM
 
 Servers since v0.4.0 answer every record type, so a program can try another one without a change on the server. Older servers, and those with a `-record-type` of their own, answer only one, and `RecordType` must be the same. The types `a` and `aaaa` need v0.3.0 or later on both sides, and `private`, `https`, `ptr` and the numbers v0.4.0 or later. A number, such as `"65400"`, is another type for private use, in case a network blocks `private`, which is 65399. For the size of the client ID, see [Client IDs](upgrading.md#client-ids).
 
-`IdleTimeout` and `KeepAlive` have to fit the server, which by default has 10 s and 2 s. A server ends a session when it has heard nothing for its own idle timeout (since v0.3.0, for twice as long). So on a server of v0.2.9 with default settings, a client with a `KeepAlive` of 10 s can lose its session when it is idle, and with more than 10 s it does lose it, and does not notice at first. For longer times, change both sides.
+`IdleTimeout` and `KeepAlive` have to fit the server, which by default has 10 s and 2 s. A server ends a session when it has heard nothing for its own idle timeout (since v0.3.0, for twice as long, and since v0.4.1, for up to 2 minutes with an open connection). So on a server of v0.2.9 with default settings, a client with a `KeepAlive` of 10 s can lose its session when it is idle, and with more than 10 s it does lose it, and does not notice at first. For longer times, change both sides.
 
 For `DialerControl` and `DialContext`, and for `client.Resolver{Open: ...}`, which replaces all of these options of a `Resolver`, see [VPN apps and other cores](#vpn-apps-and-other-cores).
 
@@ -441,7 +460,7 @@ tunnel := &client.Tunnel{
 
 The tunnel uses all of them together, for one session. It connects if any one of them works, and when one fails, the streams stay open. [Resolvers](resolvers.md#several-resolvers) says how the queries are divided, and what happens with a bad one. All other settings of a `Resolver` are its own, for example `DialerControl`. What the tunnel has learned about a resolver stays when it connects again, and is forgotten after `Reset`, except for a lower rate after a long silence.
 
-`TunnelServer.RPS` is the limit of queries for all of them together, and `Resolver.RPS` that of a single resolver, also of the field `Resolver`. Set it for a resolver that goes silent after too many queries: the others then get the rest. It is not for a provider: with 700 each for `8.8.8.8:53` and `8.8.4.4:53`, Google gets up to 1,400. If a resolver is in the list twice, the first number counts. A new `RPS` in `SetResolvers` counts at once, and the resolver goes on as it is. One with `Open` begins anew then. Its limit begins anew with each session, too, and after `Reset`. With `-rps-per-resolver`, `vaydns-client` sets the same number for all of them. After a long silence that looks like a limit of the resolver, the tunnel also slows down a single one by itself, for some time. When one is at its limit, its queries go to the others. When all are, the queries wait.
+`TunnelServer.RPS` is the limit of queries for all of them together, and `Resolver.RPS` that of a single resolver, also of the field `Resolver`. Set it for a resolver that goes silent after too many queries: the others then get the rest. It is not for a provider: with 700 each for `8.8.8.8:53` and `8.8.4.4:53`, Google gets up to 1,400. If a resolver is in the list twice, the first number counts. A new `RPS` in `SetResolvers` counts at once, and the resolver goes on as it is. One with `Open` begins anew then. Its limit begins anew with each session, too, after `Reset`, and each time that the tunnel connects to it again because the server is silent. With `-rps-per-resolver`, `vaydns-client` sets the same number for all of them. After a long silence that looks like a limit of the resolver, the tunnel also slows down a single one by itself, for some time. When one is at its limit, its queries go to the others. When all are, the queries wait.
 
 **`ResolverTypeUDP` and `ResolverTypeTCP` show the tunnel domain to everybody on the way,** also if other resolvers in the list are encrypted. To hide it, list only DoH and DoT. The same resolver by two ways, such as UDP and DoH, counts as two, and each is judged by itself.
 
@@ -477,7 +496,7 @@ if err := tunnel.SetResolvers(list); err != nil {
 | One that was in the last list, with the same settings | It goes on as it is. The tunnel cannot compare functions: to change `DialContext`, for example, take the resolver out with one call and put it in again with the next. |
 | One that was in the last list, with the same `ResolverType` and `ResolverAddr`, but other settings than `RPS` | It is opened again, and the tunnel begins anew to find out how good it is. |
 | One with `Open` | It is always opened again, and the tunnel remembers nothing about it. |
-| None of the last ones is in the list | Everything waits until one of the new ones answers. If none does, the session ends after 15 to 20 seconds, as in any outage. |
+| None of the last ones is in the list | Everything waits until one of the new ones answers. If none does, the session ends after 2 minutes, as in any outage. |
 | There is no session | The pause before the next attempt is at most `ReconnectMinDelay` long now. |
 | An empty list | An error, and nothing changes. To stop, use `Close`. |
 
@@ -648,7 +667,7 @@ resolver := client.Resolver{
 
 - `WriteTo` gets a DNS query. It should send it to a resolver and return without waiting for the answer. `ReadFrom` returns the next answer, in any order. Neither address means anything, so ignore the one of `WriteTo`. The tunnel does not use deadlines. This also means that a plain socket is not enough: wrap one from `net.ListenPacket` so that `WriteTo` sends to your resolver, and one from `net.DialUDP` so that it calls `Write`.
 - Lost messages are sent again. Pass on all answers: the tunnel ignores those with an error, and those that are not from its server, and waits for the right one.
-- `Open` is called for every attempt to connect, and after `Reset`. With several resolvers, it is also called each time this one gets a rest because it does not answer. Return a new connection each time, because the tunnel closes the old one: after `Reset` at least 3 seconds later, because answers may still arrive with it. `Close` must end a `ReadFrom` that waits.
+- `Open` is called for every attempt to connect, after `Reset`, and again and again while the server is silent. With several resolvers, it is also called each time this one gets a rest because it does not answer. Return a new connection each time, because the tunnel closes the old one: after `Reset` at least 3 seconds later, because answers may still arrive with it. `Close` must end a `ReadFrom` that waits.
 - An error of `ReadFrom` or `WriteTo` ends the session, and the tunnel then opens a new one, as after any other loss. An error that can pass only costs the message: a timeout, or a `syscall.Errno` such as `ENETUNREACH`. A core that has other errors for this should not return them.
 - `ctx` ends when the tunnel has closed the connection, or when the tunnel is closed. `Open` must return then: a call of `Serve` or `ListenAndServe` that ends waits for it. Unlike that of `DialContext`, it does not end when `Open` returns, so you can keep it to open a replacement later.
 

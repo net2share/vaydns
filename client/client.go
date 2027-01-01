@@ -139,18 +139,19 @@ type Resolver struct {
 	//
 	// ctx ends when the tunnel has closed the connection, or when the tunnel is closed,
 	// not when Open returns. Closing the connection must end a ReadFrom that waits. When
-	// the tunnel reconnects, it calls Open again. Reset does that as well, while the last
-	// connection stays open for a few more seconds. With several resolvers, it is also
-	// called each time this one gets a rest because it does not answer. An error of
-	// ReadFrom or WriteTo ends the session, except for a timeout or a syscall.Errno such as
-	// ENETUNREACH: these can pass.
+	// the tunnel reconnects, it calls Open again, and while the server is silent, again and
+	// again. Reset does that as well, while the last connection stays open for a few more
+	// seconds. With several resolvers, it is also called each time this one gets a rest
+	// because it does not answer. An error of ReadFrom or WriteTo ends the session, except
+	// for a timeout or a syscall.Errno such as ENETUNREACH: these can pass.
 	Open func(ctx context.Context) (net.PacketConn, error)
 
 	// RPS is how many queries per second this resolver gets at most; 0 or less means no limit of its own. The limit of
 	// TunnelServer.RPS is for all together, and counts as well. With several resolvers, the others get what this
 	// one may not get any more. A new number in SetResolvers does not open the resolver again, except for one with
-	// Open. The limit of such a one begins anew with each session, SetResolvers and Reset. RPS has no effect on what
-	// PacketConn returns: set it where Open is.
+	// Open. The limit of such a one begins anew with each session, SetResolvers and Reset, and each time that the tunnel
+	// connects to it again because the server is silent. RPS has no effect on what PacketConn returns: set it where
+	// Open is.
 	RPS float64
 
 	// UDP transport settings (only apply to ResolverTypeUDP).
@@ -444,6 +445,13 @@ type Tunnel struct {
 	// or Dial return. A tunnel that connects again is disconnected in between. The Initiate*
 	// steps do not call it.
 	//
+	// StateDisconnected means that there is no session, and that all streams of the last one are gone,
+	// unless err has a *SilentError. Then the server has not answered anything for twice IdleTimeout,
+	// but the session still waits, and open streams may go on. There is another such error after each
+	// further HandshakeTimeout. The next state without it says how that has ended: StateConnected if the
+	// same session goes on, or StateDisconnected with the reason if it is lost. Meanwhile, the tunnel
+	// connects to the resolver again and again, which calls Resolver.Open and DialContext.
+	//
 	// err is nil only with StateConnected. Later versions may have more states, so a program
 	// that counts failures should look at err.
 	//
@@ -487,6 +495,12 @@ type Tunnel struct {
 
 	// Session configuration. Zero values use defaults. The Initiate* steps do not use
 	// MaxStreams and the three fields after it.
+	//
+	// A session ends after 1.5 times IdleTimeout without data from the server. If the server does
+	// not answer anything at all, the network or the resolver has probably failed, and open streams
+	// may go on later. So the session waits for 12 times IdleTimeout, at most 2 minutes, but at
+	// least twice IdleTimeout. OnState learns of the silence after twice IdleTimeout. The Initiate*
+	// steps always wait for twice IdleTimeout.
 	IdleTimeout          time.Duration                 // default: 10s (2m with DnsttCompat)
 	KeepAlive            time.Duration                 // default: 2s (10s with DnsttCompat); at most IdleTimeout
 	OpenStreamTimeout    time.Duration                 // default and at most: 30s
@@ -612,6 +626,25 @@ func (t *Tunnel) effectiveKeepAlive() time.Duration {
 func (t *Tunnel) maxSilence() time.Duration {
 	const longest = 365 * 24 * time.Hour // so that nothing that liveness computes overflows
 	return min(t.effectiveIdleTimeout(), longest) * 3 / 2
+}
+
+// quietBeforeOutage returns for how long the server may be quiet before that counts as an outage. Usually, it answers something every
+// KeepAlive. With a short IdleTimeout, this has to be shorter than usual, or the session would end before anybody knows of the outage.
+func (t *Tunnel) quietBeforeOutage() time.Duration {
+	keepAlive := min(t.effectiveKeepAlive(), 365*24*time.Hour)
+	return min(keepAlive+outageAfter, max(2*keepAlive, t.maxSilence()/2))
+}
+
+// silentTime returns after how long without any answer of the server a program learns that the tunnel does not work, and the
+// client connects to the resolver again. See resetting.checkSilence.
+func (t *Tunnel) silentTime() time.Duration { return t.maxSilence() / 3 * 4 }
+
+// patience returns for how long a session goes on while the server does not answer anything, because the network or the
+// resolver has failed. The server keeps a session with open streams for as long. A short IdleTimeout makes
+// this shorter, too.
+func (t *Tunnel) patience() time.Duration {
+	silent := t.silentTime()
+	return max(silent, min(6*silent, maxPatience))
 }
 
 // effectiveReconnectMaxDelay returns ReconnectMaxDelay or its default, but at least
@@ -1064,7 +1097,7 @@ func (t *Tunnel) openKCP(tr *transport, mtu int) (*kcp.UDPSession, *liveness, er
 	live := newLiveness()
 	live.line = line.New(mtu - kcp.IKCP_OVERHEAD)
 	live.acks.mtu = mtu
-	live.log, live.quiet = t.logger(), min(t.effectiveKeepAlive(), 365*24*time.Hour)+outageAfter
+	live.log, live.quiet = t.logger(), t.quietBeforeOutage()
 	live.datagrams.Store(overUDP(tr.resolverConn))
 	live.stuck.queries, live.stuck.last = &tr.dnsPacketConn.queries, &cmp.Or(t.original, t).lastStuck
 	conn, err := kcp.NewConn2(tr.remoteAddr, nil, 0, 0, livePacketConn{tr.dnsPacketConn, live})

@@ -476,9 +476,9 @@ func TestRecentPaths(t *testing.T) {
 		}
 		paths := newClientPaths(nil)
 		for start := time.Now(); time.Since(start) < tcpWorksTime+time.Minute; time.Sleep(50 * time.Millisecond) {
-			paths.query(id, 100)
+			paths.query(id, 100, time.Now())
 		}
-		paths.query(other, 50) // also removes those that have left
+		paths.query(other, 50, time.Now()) // also removes those that have left
 		if n := paths.longestName(other); n != 50 {
 			t.Errorf("the longest name of another client has %d bytes", n)
 		}

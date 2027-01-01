@@ -278,7 +278,14 @@ or 554 if clients set a larger
 .It Fl idle-timeout Ar DURATION
 Session idle timeout.
 A session ends after twice this time without any packet from the client,
-or after ten times this time if packets arrive but complete no data.
+or after ten times this time if packets arrive but complete no data,
+and not before 2 minutes with the default settings.
+One with an open connection,
+or with one that has closed less than a minute before,
+waits for a packet for 12 times this time,
+at most 2 minutes, but at least twice this time,
+because the network or a resolver may have failed, see
+.Fl max-silent-memory .
 While its streams do not take their data,
 it ends after 5 minutes without any packet,
 or after twice this time if that is longer.
@@ -386,6 +393,31 @@ With
 the type is always
 .Cm txt .
 Default: all types.
+.
+.It Fl max-silent-memory Ar N | Cm auto | Cm none
+How much memory, in MB, sessions can hold together
+that wait for a silent client, for example in an outage.
+It is a rough sum.
+Above it, the one that has been silent the longest ends.
+With
+.Cm auto ,
+sessions wait as long as enough memory is left on the computer,
+and below the limits of a container or service,
+and hold at most half of all memory, or 1 GB if that is more.
+With a number, they also end earlier when little is left.
+On other systems than Linux, the server cannot see how much is left,
+and
+.Cm auto
+means 256 MB.
+The same holds on Linux in a container that hides
+.Pa /proc/meminfo
+and has no limit of its own.
+With
+.Cm none ,
+no session waits, and all end after twice
+.Fl idle-timeout .
+Default:
+.Cm auto .
 .
 .It Fl queue-size Ar N
 Packet queue size for the transport and DNS layers, at least 32.
@@ -497,6 +529,16 @@ Up to v0.4.0, a wrong setting was 1 as well, and a wrong flag 2.
 .Sh ENVIRONMENT
 .
 .Bl -tag -width NOTIFY_SOCKET
+.It Ev GOMEMLIMIT
+The memory limit of Go, such as
+.Li 500MiB .
+Without it, on Linux,
+.Nm
+sets the limit by itself, by how much memory is left.
+With it,
+.Nm
+does not change it, and ends sessions with silent clients when it comes near it.
+.
 .It Ev NOTIFY_SOCKET
 Set by
 .Xr systemd 1

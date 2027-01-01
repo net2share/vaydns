@@ -3,11 +3,15 @@ package main
 import (
 	"bytes"
 	"encoding/binary"
+	"errors"
 	"io"
+	"maps"
 	"math"
 	"net"
+	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	log "github.com/sirupsen/logrus"
@@ -331,18 +335,18 @@ func TestSilentSessionDoesNotTakeOver(t *testing.T) {
 
 // Nothing is left of sessions that ended.
 func TestEndedSessionsAreForgotten(t *testing.T) {
-	srv := newTestServer(t, 2*time.Second)
+	srv := newTestServer(t, 500*time.Millisecond)
 	sess := mustConnect(t, newClientConn(t, srv, "ab"))
 	mustEcho(t, sess)
 	count := func() int {
 		srv.sessions.mu.Lock()
 		defer srv.sessions.mu.Unlock()
-		return len(srv.sessions.pending) + len(srv.sessions.accepted) + len(srv.sessions.established) + len(srv.sessions.handovers) + len(srv.sessions.timers)
+		return len(srv.sessions.pending) + len(srv.sessions.accepted) + len(srv.sessions.established) + len(srv.sessions.handovers) + len(srv.sessions.timers) + len(srv.sessions.silent)
 	}
 	if n := count(); n != 2 { // the session and its timer
 		t.Fatalf("%d sessions, want 1 with a timer", n)
 	}
-	// The client is gone without a word: the server notices when it is idle.
+	// The client is gone without a word: the server notices after 6 seconds, because a stream is open.
 	sess.Close()
 	for range 150 {
 		if count() == 0 {
@@ -532,7 +536,7 @@ func TestSilence(t *testing.T) {
 	}
 	start = time.Now()
 	client.Write([]byte("x")) // now the time that packets count starts again
-	if late := mustEnd(t, conn, start, maxStall*maxSilence, seen); late > maxSilence/2 {
+	if late := mustEnd(t, conn, start, table.stallTime(), seen); late > maxSilence/2 {
 		t.Errorf("packets keep a session %v longer", late)
 	}
 	table.remove(conn)
@@ -541,6 +545,289 @@ func TestSilence(t *testing.T) {
 		t.Error("a timer is left")
 	}
 }
+
+// openStreams stands for an smux session with so many streams.
+type openStreams int
+
+func (openStreams) Close() error      { return nil }
+func (n openStreams) NumStreams() int { return int(n) }
+func (openStreams) Unread() int       { return 0 }
+
+// A session with an open stream waits for its client longer than others, for up to 2 minutes, but only if no packet arrives. If too many
+// do that, the most silent one ends. The time of a silence does not count for data that arrives in parts.
+func TestPatienceForStreams(t *testing.T) {
+	var conns [4]*kcp.UDPSession // KCP has goroutines outside of the bubble
+	for conv := range conns {
+		conns[conv] = newTestSession(t, sessionAddr{turbotunnel.ClientID(binary.BigEndian.AppendUint32(nil, uint32(conv))), uint32(conv)})
+	}
+	synctest.Test(t, func(t *testing.T) {
+		table := newSessionTable(10 * time.Second)
+		table.maxSilentMemory = 5 * (sessionMemory + streamMemory) / 2 // for two sessions
+		downloads := make(map[turbotunnel.ClientID]bool)               // so many packets wait for them that one is as much as two others
+		table.queued = func(id turbotunnel.ClientID) int {
+			if downloads[id] {
+				return (sessionMemory + streamMemory) / packetMemory
+			}
+			return 0
+		}
+		start, ended := time.Now(), make(map[uint32]time.Duration)
+		var mu sync.Mutex
+		add := func(conv uint32, streams int) sessionAddr {
+			conn := conns[conv]
+			table.add(conn)
+			if err := table.accept(conn); err != nil {
+				t.Fatal(err)
+			}
+			table.serve(conn, closing{openStreams(streams), func() {
+				mu.Lock()
+				defer mu.Unlock()
+				ended[conv] = time.Since(start).Round(time.Second)
+				table.remove(conn)
+			}})
+			table.establish(conn)
+			table.wait(conn, true)
+			return conn.RemoteAddr().(sessionAddr)
+		}
+		expect := func(what string, expected map[uint32]time.Duration) {
+			t.Helper()
+			synctest.Wait()
+			mu.Lock()
+			defer mu.Unlock()
+			if !maps.Equal(ended, expected) {
+				t.Errorf("%s: sessions have ended after %v, expected %v", what, ended, expected)
+			}
+			table.mu.Lock()
+			defer table.mu.Unlock()
+			if len(table.silent)+len(table.timers) != 0 {
+				t.Errorf("%s: %d silent sessions and %d timers are left", what, len(table.silent), len(table.timers))
+			}
+			if table.silentMemory != 0 {
+				t.Errorf("%s: %d bytes are left", what, table.silentMemory)
+			}
+			clear(ended)
+			start = time.Now()
+		}
+		const second = time.Second
+		add(1, 1)
+		add(2, 0)
+		time.Sleep(3 * time.Minute)
+		expect("one of them has a stream", map[uint32]time.Duration{1: 120 * second, 2: 20 * second})
+
+		for conv, pause := range map[uint32]time.Duration{1: recentUse - second, 2: recentUse + second} { // since the last stream
+			addr := add(conv, 0)
+			table.streamClosed(conns[conv])
+			for range pause / second {
+				time.Sleep(second)
+				table.wait(conns[conv], true) // data, like a keepalive
+				table.seen(addr)
+			}
+			time.Sleep(3 * time.Minute)
+			expect("the last stream has closed "+pause.String()+" before", map[uint32]time.Duration{conv: pause + map[uint32]time.Duration{1: 120 * second, 2: 20 * second}[conv]})
+		}
+
+		for conv := range uint32(4) {
+			add(conv, 1)
+			time.Sleep(second)
+		}
+		time.Sleep(3 * time.Minute)
+		expect("too many", map[uint32]time.Duration{0: 22 * second, 1: 23 * second, 2: 122 * second, 3: 123 * second})
+
+		for conv := range uint32(3) { // the last one takes the place of both others
+			if conv == 2 {
+				downloads[conns[conv].RemoteAddr().(sessionAddr).clientID] = true
+			}
+			add(conv, 1)
+			time.Sleep(second)
+		}
+		time.Sleep(3 * time.Minute)
+		expect("a download", map[uint32]time.Duration{0: 22 * second, 1: 22 * second, 2: 122 * second})
+
+		table.maxSilentMemory = 0
+		add(1, 1)
+		time.Sleep(3 * time.Minute)
+		expect("without memory", map[uint32]time.Duration{1: 20 * second})
+		table.maxSilentMemory = 1 << 20
+
+		addr := add(1, 1)
+		for range 3 { // it comes back each time
+			time.Sleep(100 * second)
+			table.seen(addr)
+			table.mu.Lock()
+			if len(table.silent) != 0 {
+				t.Error("a client that is back counts as silent")
+			}
+			table.mu.Unlock()
+		}
+		time.Sleep(3 * time.Minute)
+		expect("packets after silences", map[uint32]time.Duration{1: 420 * second})
+
+		addr = add(1, 1)
+		for range 300 { // packets, but no data gets complete
+			time.Sleep(second)
+			table.seen(addr)
+		}
+		expect("only packets", map[uint32]time.Duration{1: 2 * time.Minute})
+
+		addr = add(1, 1)
+		time.Sleep(90 * second) // they do not count
+		for range 300 {
+			table.seen(addr)
+			time.Sleep(second)
+		}
+		expect("only packets after a silence", map[uint32]time.Duration{1: 210 * second})
+
+		// Behind a slow resolver, the client's data may not get complete between several outages. Only the time between them counts.
+		addr = add(1, 1)
+		for range 5 {
+			time.Sleep(30 * second)
+			for range 8 {
+				table.seen(addr)
+				time.Sleep(second)
+			}
+		}
+		time.Sleep(3 * time.Minute)
+		expect("several outages, and then one without an end", map[uint32]time.Duration{1: (5*38 - 1 + 120) * second})
+	})
+}
+
+// A silent session counts once, also if smux begins to wait for its data again meanwhile.
+func TestSilentCountsOnce(t *testing.T) {
+	conn := newTestSession(t, sessionAddr{"ab", 1})
+	synctest.Test(t, func(t *testing.T) {
+		table := newSessionTable(10 * time.Second)
+		table.add(conn)
+		if err := table.accept(conn); err != nil {
+			t.Fatal(err)
+		}
+		table.serve(conn, openStreams(1))
+		table.establish(conn)
+		expect := func(what string, sessions int) {
+			t.Helper()
+			table.mu.Lock()
+			defer table.mu.Unlock()
+			if len(table.silent) != sessions || table.silentMemory != int64(sessions*(sessionMemory+streamMemory)) {
+				t.Errorf("%s: %d silent sessions with %d bytes, expected %d", what, len(table.silent), table.silentMemory, sessions)
+			}
+		}
+		for range 2 {
+			table.wait(conn, true)
+			expect("smux waits for data", 0)
+			time.Sleep(21 * time.Second)
+			expect("silent", 1)
+		}
+		table.remove(conn)
+		expect("ended", 0)
+	})
+}
+
+// After 20 seconds of silence, the client connects to its resolver again, and the timer of the server runs out. If a packet comes just before
+// the server looks, the session goes on.
+func TestBackWhenTimeIsOver(t *testing.T) {
+	addr := sessionAddr{"ab", 1}
+	conn := newTestSession(t, addr)
+	for name, isBack := range map[string]func(*sessionTable){
+		"packet":             func(table *sessionTable) { table.seen(addr) },
+		"data":               func(table *sessionTable) { table.wait(conn, false) },
+		"smux waits":         func(table *sessionTable) { table.wait(conn, true) },
+		"data, and no more":  func(table *sessionTable) { table.wait(conn, false); table.wait(conn, true) },
+		"packets, many more": func(table *sessionTable) { table.seen(addr); table.seen(addr) },
+	} {
+		synctest.Test(t, func(t *testing.T) {
+			table := newSessionTable(10 * time.Second)
+			table.add(conn)
+			if err := table.accept(conn); err != nil {
+				t.Fatal(err)
+			}
+			table.serve(conn, openStreams(0)) // without a stream, no session waits for longer
+			table.establish(conn)
+			table.wait(conn, true)
+			table.seen(addr)
+			timer := table.timers[conn]
+			timer.Stop()
+			timer.Timer = time.AfterFunc(20*time.Second, func() {}) // it runs out, but timeOver comes later
+			time.Sleep(20 * time.Second)
+			isBack(table)
+			table.timeOver(conn)
+			if table.open[addr] == nil {
+				t.Errorf("%s: the session has ended", name)
+			}
+			table.wait(conn, true)
+			time.Sleep(21 * time.Second)
+			table.timeOver(conn)
+			if table.open[addr] != nil {
+				t.Errorf("%s: the session goes on without its client", name)
+			}
+		})
+	}
+}
+
+// On a very slow computer, the timer can run out twice before the server looks for the first time. Each time, the client was there.
+func TestBackTwice(t *testing.T) {
+	addr := sessionAddr{"ab", 1}
+	conn := newTestSession(t, addr)
+	synctest.Test(t, func(t *testing.T) {
+		table := newSessionTable(10 * time.Second)
+		table.add(conn)
+		if err := table.accept(conn); err != nil {
+			t.Fatal(err)
+		}
+		table.serve(conn, openStreams(1))
+		table.establish(conn)
+		table.wait(conn, true)
+		for range 2 {
+			timer := table.timers[conn]
+			timer.Stop()
+			timer.Timer = time.AfterFunc(20*time.Second, func() {}) // as above
+			time.Sleep(20 * time.Second)
+			table.seen(addr)
+		}
+		for range 2 {
+			table.timeOver(conn)
+		}
+		if table.open[addr] == nil {
+			t.Error("the session has ended")
+		}
+		table.remove(conn)
+	})
+}
+
+// What waits for a client goes with its last session, but not while it has another one.
+func TestQueueOfLastSession(t *testing.T) {
+	table, dropped := newSessionTable(time.Minute), 0
+	table.dropQueued = func(id turbotunnel.ClientID) {
+		if id != "ab" {
+			t.Errorf("drops what waits for %v", id)
+		}
+		dropped++
+	}
+	add := func(conv uint32) *kcp.UDPSession {
+		conn := newTestSession(t, sessionAddr{"ab", conv})
+		table.add(conn)
+		return conn
+	}
+	first, second, third := add(1), add(2), add(3)
+	if err := errors.Join(table.accept(first), table.accept(second)); err != nil {
+		t.Fatal(err)
+	}
+	table.establish(second) // it replaces the first one, and the third one is in its handshake
+	for i, conn := range []*kcp.UDPSession{first, third, second} {
+		if dropped > 0 {
+			t.Errorf("dropped with %d sessions left", 3-i)
+		}
+		table.remove(conn)
+	}
+	if dropped != 1 {
+		t.Errorf("dropped %d times", dropped)
+	}
+}
+
+// closing calls the function at the end of the smux session.
+type closing struct {
+	openStreams
+	call func()
+}
+
+func (c closing) Close() error { c.call(); return nil }
 
 func newTestSession(t *testing.T, addr net.Addr) *kcp.UDPSession {
 	t.Helper()

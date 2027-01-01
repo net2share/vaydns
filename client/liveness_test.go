@@ -8,6 +8,7 @@ import (
 	"math"
 	"net"
 	"slices"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
@@ -273,6 +274,15 @@ func TestOutage(t *testing.T) {
 		{"the server was started again", []time.Duration{13 * time.Second}, ack(5*time.Second, 0), 0, 16 * time.Second},
 		{"it has the session", []time.Duration{13 * time.Second}, ack(5*time.Second, 5), 0, 28 * time.Second},
 		{"the same with old data", []time.Duration{13 * time.Second}, slices.Concat(ack(5*time.Second, 5), oldData), 0, 28 * time.Second},
+		// With patience, the session waits much longer, but only as long as there are no answers at all.
+		{"patient: it answers all the time", nil, nil, 0, maxSilence},
+		{"patient: it does not answer any more", []time.Duration{time.Hour}, nil, 0, 2 * time.Minute},
+		{"patient: short outage", []time.Duration{5 * time.Second}, nil, 0, maxSilence},
+		{"patient: nothing for the session", []time.Duration{100 * time.Second}, nil, 0, 103 * time.Second},
+		{"patient: the same when it is almost too late", []time.Duration{119 * time.Second}, nil, 0, 122 * time.Second},
+		{"patient: one answer, then a pause", []time.Duration{40 * time.Second, 80 * time.Second}, nil, 0, 83 * time.Second},
+		{"patient: it has the session", []time.Duration{100 * time.Second}, ack(5*time.Second, 5), 0, 115 * time.Second},
+		{"patient: it does not have it any more", []time.Duration{100 * time.Second}, ack(5*time.Second, 0), 0, 103 * time.Second},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
@@ -281,6 +291,9 @@ func TestOutage(t *testing.T) {
 				start, conn := time.Now(), livePacketConn{queue, newLiveness()}
 				conn.conv.Store(conv)
 				conn.quiet = 5 * time.Second
+				if strings.HasPrefix(test.name, "patient") {
+					conn.patience = 2 * time.Minute
+				}
 				conn.wait.Store(conn.now())
 				conn.data.Store(conn.now())
 				conn.answered()
@@ -320,6 +333,65 @@ func TestOutage(t *testing.T) {
 			})
 		})
 	}
+}
+
+// With the default settings, a session waits for 2 minutes. A short IdleTimeout makes that shorter, and a long one longer.
+func TestPatience(t *testing.T) {
+	for idle, expected := range map[time.Duration]time.Duration{
+		0:                2 * time.Minute,
+		time.Second:      12 * time.Second,
+		5 * time.Second:  time.Minute,
+		20 * time.Second: 2 * time.Minute,
+		time.Minute:      2 * time.Minute,
+		2 * time.Minute:  4 * time.Minute,
+		math.MaxInt64:    2 * 365 * 24 * time.Hour,
+	} {
+		if got := (&Tunnel{IdleTimeout: idle}).patience(); got != expected {
+			t.Errorf("IdleTimeout %v: %v, expected %v", idle, got, expected)
+		}
+	}
+}
+
+// Also with short times, an outage begins before the session ends for lack of data.
+func TestQuietBeforeOutage(t *testing.T) {
+	for _, test := range []struct{ idle, keepAlive, expected time.Duration }{
+		{0, 0, 5 * time.Second},
+		{10 * time.Second, 10 * time.Second, 13 * time.Second}, // or each pause between two answers would be one
+		{time.Second, 200 * time.Millisecond, 750 * time.Millisecond},
+		{3 * time.Second, 2 * time.Second, 4 * time.Second},
+	} {
+		tunnel := &Tunnel{IdleTimeout: test.idle, KeepAlive: test.keepAlive}
+		if got := tunnel.quietBeforeOutage(); got != test.expected {
+			t.Errorf("%v, %v: %v, expected %v", test.idle, test.keepAlive, got, test.expected)
+		}
+	}
+}
+
+// An outage does not count for the time that the rest of a message may take. The outage here is longer than that.
+func TestPartsAfterOutage(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const maxSilence = 15 * time.Second
+		l := newLiveness()
+		l.quiet, l.patience = 5*time.Second, 2*time.Minute
+		l.wait.Store(l.now())
+		l.answered()
+		time.Sleep(maxStall*maxSilence + 10*time.Second)
+		if left, reason := l.left(maxSilence, 0); left <= 0 {
+			t.Fatalf("the session ends in the outage: %s", reason)
+		}
+		l.answered()
+		l.outage.Load().over -= int64(resumeTime + 1)
+		p := kcpPacket(7, 0) // data
+		l.survived(p)
+		for second := range 60 { // the rest comes slowly
+			l.data.Store(l.now())
+			l.answered()
+			if left, reason := l.left(maxSilence, 0); left <= 0 {
+				t.Fatalf("the session ends %d s after the outage: %s", second, reason)
+			}
+			time.Sleep(time.Second)
+		}
+	})
 }
 
 // The server usually sends something every KeepAlive, so an outage is longer than that.
@@ -849,5 +921,58 @@ func TestLateTimeOnlyOverUDP(t *testing.T) {
 		if skipped := live.skipLateTime(append(ack, make([]byte, 100)...), len(ack), now) != len(ack); skipped != test.udp {
 			t.Errorf("%T: skipped %v", test.conn, skipped)
 		}
+	}
+}
+
+// A session waits for each outage, but not again and again if nothing new gets through in between.
+func TestSilenceAfterSilence(t *testing.T) {
+	for _, test := range []struct {
+		name string
+		// how far both sides get between two outages
+		sent, got uint32
+		delay     time.Duration // for how long the packets of the server have waited there
+		ends      time.Duration
+	}{
+		{"both get further", 1, 1, 0, 0},
+		{"nothing gets through", 0, 0, 0, 114 * time.Second}, // 20 s after the last answer before the third one
+		{"only our data gets through", 1, 0, 0, 114 * time.Second},
+		{"only the data of the server gets through", 0, 1, 0, 114 * time.Second},
+		{"the same, a little late", 0, 1, outagePause - 1, 114 * time.Second},
+		{"a download from a long queue", 0, 1, outagePause, 0},
+		{"both get further twice, and then nothing gets through", 1, 1, 0, 159 * time.Second},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				l := newLiveness()
+				l.quiet, l.patience = 5*time.Second, 2*time.Minute
+				l.stuck.delay.Duration = test.delay
+				start := time.Now()
+				l.wait.Store(l.now())
+				var ends time.Duration
+				for i := range 10 {
+					// 5 s in which the server answers, and 40 s in which it does not
+					for range 5 {
+						l.answered()
+						l.outage.Store(nil) // as survived
+						l.data.Store(l.now())
+						l.wait.Store(l.now())
+						time.Sleep(time.Second)
+					}
+					if i < 2 || test.ends != 159*time.Second {
+						l.stuck.number += test.sent
+						l.stuck.next += test.got
+					}
+					for range 40 {
+						if left, _ := l.left(15*time.Second, 0); left <= 0 && ends == 0 {
+							ends = time.Since(start)
+						}
+						time.Sleep(time.Second)
+					}
+				}
+				if (ends - test.ends).Abs() > time.Second {
+					t.Errorf("the session ends after %v, expected %v", ends, test.ends)
+				}
+			})
+		})
 	}
 }

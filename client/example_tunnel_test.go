@@ -404,3 +404,11 @@ func ExampleTunnel_settings() {
 
 	t.Resolver, t.TunnelServer = r, ts
 }
+
+func waits(err error) (until time.Time, ok bool) {
+	var silent *client.SilentError
+	if !errors.As(err, &silent) {
+		return time.Time{}, false // the session is gone
+	}
+	return silent.Until, true
+}

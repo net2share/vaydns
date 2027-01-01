@@ -43,14 +43,14 @@ func TestOpenStreamTimeout(t *testing.T) {
 		s := &session{Session: sess, conn: number, live: newLiveness()}
 
 		start := time.Now()
-		_, _, err = l.open(t.Context(), s, logrusLogger, false)
+		_, _, err = l.open(t.Context(), s, logrusLogger)
 		if d := time.Since(start); d != 3*time.Second || !errors.Is(err, os.ErrDeadlineExceeded) {
 			t.Errorf("after %v: %v", d, err)
 		}
 		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
 		defer cancel()
 		start = time.Now()
-		_, _, err = l.open(ctx, s, logrusLogger, false)
+		_, _, err = l.open(ctx, s, logrusLogger)
 		if d := time.Since(start); d != time.Second || !errors.Is(err, context.DeadlineExceeded) {
 			t.Errorf("with a context for 1 s, after %v: %v", d, err)
 		}

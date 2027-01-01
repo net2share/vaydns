@@ -586,6 +586,98 @@ func TestForgotten(t *testing.T) {
 	}
 }
 
+// After a pause of the whole computer, what has arrived meanwhile is read first. An answer after a silence does not say yet that the
+// server still has the session.
+func TestCheckSilence(t *testing.T) {
+	s, _ := echoSession(t)
+	synctest.Test(t, func(t *testing.T) {
+		var got []error
+		tunnel := withSettings(&Tunnel{OnState: func(_ State, err error) { got = append(got, err) }})
+		tunnel.applyDefaults()
+		l := newLink(tunnel)
+		defer l.cancel(nil)
+		live := newLiveness()
+		live.quiet = time.Second
+		s.live = live
+		r := &resetting{link: l, s: s, lookAt: time.Now()}
+		check := func(what string, next time.Duration, states int) {
+			t.Helper()
+			d := r.checkSilence()
+			synctest.Wait()
+			if d != next || len(got) != states {
+				t.Errorf("%s: looks again after %v, expected %v; states: %v, expected %d", what, d, next, got, states)
+			}
+		}
+		live.answered()
+		time.Sleep(time.Hour)
+		check("after a pause", resumeTime, 0)
+		r.lookAt, r.reported = time.Now(), time.Now() // it was silent
+		live.answered()
+		check("after the first answer", silencePace, 0)
+		live.outage.Store(nil) // as survived does it
+		check("the session goes on", tunnel.silentTime(), 1)
+		live.patience = time.Minute
+		live.returns.times = maxReturns
+		live.wait.Store(live.now())
+		time.Sleep(tunnel.silentTime())
+		r.lookAt = time.Now()
+		check("the session does not wait any more", silencePace, 1)
+		live.wait.Store(0)
+		if d := live.waitsFor(); d != time.Minute {
+			t.Errorf("while no program takes its data, the session waits for %v", d)
+		}
+		if len(got) == 1 && got[0] != nil {
+			t.Errorf("the state has the error %v", got[0])
+		}
+	})
+}
+
+// New connections wait while the server does not answer, and then until it has shown that it still has the session.
+func TestIsSilent(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		tunnel := withSettings(&Tunnel{OpenStreamTimeout: 25 * time.Second})
+		tunnel.applyDefaults()
+		live := newLiveness()
+		live.quiet = tunnel.quietBeforeOutage()
+		l, s := &link{settings: tunnel}, &session{live: live}
+		check := func(what string, expected bool) {
+			t.Helper()
+			if got := l.isSilent(s); got != expected {
+				t.Errorf("%s: silent is %v", what, got)
+			}
+		}
+		live.answered()
+		time.Sleep(19 * time.Second)
+		check("after 19 seconds", false)
+		time.Sleep(time.Second)
+		check("after 20 seconds", true)
+		live.answered()
+		check("after the first answer", true)
+		live.outage.Store(nil) // as survived does it
+		check("the session goes on", false)
+	})
+}
+
+// A packet from before an outage does not say that the server still has the session. So Dial goes on waiting.
+func TestLifeAfterOutage(t *testing.T) {
+	s, _ := echoSession(t)
+	l := &link{settings: &Tunnel{OpenStreamTimeout: time.Minute}}
+	s.live.outage.Store(new(outage))
+	heard, done := s.live.nextPacket(), make(chan error, 1)
+	go func() { done <- l.waitForLife(t.Context(), s, heard) }()
+	s.live.received()
+	select {
+	case err := <-done:
+		t.Fatalf("it does not wait any more: %v", err)
+	case <-time.After(100 * time.Millisecond):
+	}
+	s.live.outage.Store(nil) // as survived does it
+	s.live.received()
+	if err := <-done; err != nil {
+		t.Error(err)
+	}
+}
+
 // After the end of a session, the new connection is used again if the server has said over it
 // that it has lost the session.
 func TestStateAfterReset(t *testing.T) {
@@ -598,6 +690,9 @@ func TestStateAfterReset(t *testing.T) {
 		reason          error
 		expected        afterReset
 	}{
+		{"silence, lost", 3 * time.Second, 2 * time.Second, true, 1, errLost, answersAgain},
+		{"silence, lost, no answer over the new connection", 3 * time.Second, 2 * time.Second, true, 0, errLost, noReset},
+		{"silence until the end", time.Minute, time.Minute, true, 0, errors.New("silent"), noReset},
 		{"never called", 0, 0, false, 9, errLost, noReset},
 		{"long ago", time.Minute, time.Minute, false, 9, errLost, noReset},
 		{"lost", 3 * time.Second, 2 * time.Second, true, 1, errLost, serverAnswers},
@@ -610,6 +705,7 @@ func TestStateAfterReset(t *testing.T) {
 		tr := &dnsTransport{}
 		tr.answers.Store(test.answers)
 		r := &resetting{link: &link{tr: transport{dnsPacketConn: &DNSPacketConn{current: tr}}}}
+		r.bySilence = strings.HasPrefix(test.name, "silence")
 		if test.began > 0 {
 			r.began, r.replaced = now.Add(-test.began), now.Add(-test.replaced)
 		}

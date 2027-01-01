@@ -45,10 +45,13 @@ type checkedSettings struct {
 	MTU            int    `json:"mtu"`
 	IdleTimeout    string `json:"idle_timeout"`
 	SessionTimeout string `json:"session_timeout"` // after which a session ends without a packet
+	OutageTimeout  string `json:"outage_timeout"`  // the same for one that is in use
 	Keepalive      string `json:"keepalive"`
 	QueueSize      int    `json:"queue_size"`
 	KCPWindowSize  int    `json:"kcp_window_size"`
 	QueueOverflow  string `json:"queue_overflow"`
+	SilentMemory   string `json:"max_silent_memory"`
+	SilentBytes    int64  `json:"max_silent_memory_bytes"` // what this means here
 	LogLevel       string `json:"log_level"`
 
 	// AnswerBytes is how much data fits into an answer for a client with the default settings, for each record type that it can use. The

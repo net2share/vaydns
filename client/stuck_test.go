@@ -67,20 +67,25 @@ func TestRefusedSegment(t *testing.T) {
 		attempts int           // in a second
 		lost     int           // so many of 10 other queries in a second
 		timeout  time.Duration // of KCP
-		outage   time.Duration // nothing arrives until then
+		begins   time.Duration // an outage, in which nothing arrives
+		outage   time.Duration // its end
 		arrives  time.Duration // the segment, or 0
 		is       time.Duration
 	}{
-		{"it never gets through", 2, 0, 0, 0, 0, 9 * time.Second}, // it is a second between two packets
-		{"with fewer attempts", 1, 0, 0, 0, 0, 9 * time.Second},
-		{"half of the others get lost", 1, 5, 0, 0, 0, 19 * time.Second},
-		{"half of them, and many attempts", 5, 5, 0, 0, 0, 19 * time.Second},
-		{"most of the others get lost", 1, 9, 0, 0, 0, 0},
-		{"slow path", 1, 0, 6 * time.Second, 0, 0, 14 * time.Second}, // the last 6 attempts do not count
-		{"no attempts", 0, 0, 0, 0, 0, 0},
-		{"after an outage", 2, 0, 0, 12 * time.Second, 0, 22 * time.Second},
-		{"it arrives after an outage", 2, 0, 0, 18 * time.Second, 19 * time.Second, 0},
-		{"it arrives", 2, 0, 0, 0, 7 * time.Second, 0},
+		{"most of the others get lost, and an outage with answers that have nothing for the session", 1, 9, 0, 6 * time.Second, 26 * time.Second, 0, 0},
+		{"it never gets through", 2, 0, 0, 0, 0, 0, 9 * time.Second}, // it is a second between two packets
+		{"with fewer attempts", 1, 0, 0, 0, 0, 0, 9 * time.Second},
+		{"half of the others get lost", 1, 5, 0, 0, 0, 0, 19 * time.Second},
+		{"half of them, and many attempts", 5, 5, 0, 0, 0, 0, 19 * time.Second},
+		{"most of the others get lost", 1, 9, 0, 0, 0, 0, 0},
+		{"slow path", 1, 0, 6 * time.Second, 0, 0, 0, 14 * time.Second}, // the last 6 attempts do not count
+		{"no attempts", 0, 0, 0, 0, 0, 0, 0},
+		{"after an outage", 2, 0, 0, 0, 12 * time.Second, 0, 21 * time.Second},
+		{"after an outage with one answer in it", 2, 0, 0, 0, 40 * time.Second, 0, 49 * time.Second},
+		{"it arrives after an outage", 2, 0, 0, 0, 18 * time.Second, 19 * time.Second, 0},
+		{"an outage in the middle", 2, 0, 0, 6 * time.Second, 26 * time.Second, 0, 30 * time.Second}, // without the pause of 21 s, as the first one
+		{"it arrives after one in the middle", 2, 0, 0, 6 * time.Second, 26 * time.Second, 27 * time.Second, 0},
+		{"it arrives", 2, 0, 0, 0, 0, 7 * time.Second, 0},
 	} {
 		s := newStuckTest()
 		for second := range 60 {
@@ -94,7 +99,10 @@ func TestRefusedSegment(t *testing.T) {
 			}
 			for i := range 10 {
 				s.put(kcp.IKCP_CMD_ACK, 0, 7)
-				if i >= test.lost && at >= test.outage {
+				if test.lost == 9 && at >= test.begins && at < test.outage {
+					s.queries.answered.Add(1)
+				}
+				if i >= test.lost && (at >= test.outage || at < test.begins) || i == 9 && at == 20*time.Second && test.outage > at {
 					s.get(kcp.IKCP_CMD_ACK, 9, next, test.timeout)
 				}
 			}
@@ -112,16 +120,18 @@ func TestMissingSegment(t *testing.T) {
 	for _, test := range []struct {
 		name    string
 		timeout time.Duration
-		pause   time.Duration // one without any packet, at the start
+		begins  time.Duration // a pause without any packet
+		pause   time.Duration // its end
 		late    time.Duration // another segment arrives so late, or 0
 		arrives time.Duration // the segment, or 0
 		is      time.Duration
 	}{
-		{"it never arrives", second / 5, 0, 0, 0, 21 * second}, // it is a second between two packets
-		{"slow path", second, 0, 0, 0, 40 * second},
-		{"others are late, too", second / 5, 0, 5 * second, 0, 25 * second},
-		{"outage", second / 5, 15 * second, 0, 0, 35 * second},
-		{"it arrives", second / 5, 0, 0, 19 * second, 0},
+		{"it never arrives", second / 5, 0, 0, 0, 0, 21 * second}, // it is a second between two packets
+		{"slow path", second, 0, 0, 0, 0, 40 * second},
+		{"others are late, too", second / 5, 0, 0, 5 * second, 0, 25 * second},
+		{"outage", second / 5, 0, 15 * second, 0, 0, 36 * second},
+		{"outage in the middle", second / 5, 10 * second, 40 * second, 0, 0, 52 * second},
+		{"it arrives", second / 5, 0, 0, 0, 19 * second, 0},
 	} {
 		s := newStuckTest()
 		for i := range 60 {
@@ -131,7 +141,7 @@ func TestMissingSegment(t *testing.T) {
 			switch {
 			case i == 0:
 				s.get(kcp.IKCP_CMD_PUSH, 9, 5, test.timeout) // 7 and 8 are missing
-			case at < test.pause:
+			case at >= test.begins && at < test.pause:
 			case at == test.late:
 				s.get(kcp.IKCP_CMD_PUSH, 8, 5, test.timeout)
 			case at == test.arrives:

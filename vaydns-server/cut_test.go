@@ -98,7 +98,7 @@ func TestCutDownload(t *testing.T) {
 			read(part, size)
 			time.Sleep(500 * time.Millisecond) // the other two arrive as well
 			p.silent.Store(true)
-			waitFor(t, "the end of the session", func() bool { return s.count(client.StateDisconnected) > 0 })
+			waitFor(t, "the end of the session", func() bool { return s.failures() > 0 })
 			if n, err := io.Copy(io.Discard, part); n != 0 || !isCut(err) {
 				t.Errorf("a cut download ends with %v", err)
 			}

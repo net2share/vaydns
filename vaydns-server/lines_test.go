@@ -543,6 +543,12 @@ func TestClockOfFullLine(t *testing.T) {
 	addr := sessionAddr{"client", 7}
 	c, _ := sessionsOf(t, addr)
 	l, queue := c.sessions.line(addr), c.OutgoingQueue(addr.clientID)
+	c.sessions.skipOutage = func(_ turbotunnel.ClientID, p []byte, _ time.Time) []byte {
+		if written := binary.LittleEndian.Uint32(p[8:]); written != 100_000 {
+			t.Errorf("skipOutage gets the time %d, but KCP wrote 100000", written)
+		}
+		return append(p, kcpSegment(7, kcp.IKCP_CMD_ACK, 0, 0, 0)...)
+	}
 	l.Taken(1000)
 	for number := range uint32(2) {
 		segment := kcpSegment(7, kcp.IKCP_CMD_PUSH, number, 0, 100)
@@ -558,7 +564,7 @@ func TestClockOfFullLine(t *testing.T) {
 		copy(answer[8:12], p[8:12])
 		c.QueueIncoming(answer, addr)
 		buf := make([]byte, 100)
-		if n, _, err := c.ReadFrom(buf); err != nil || n != len(answer) {
+		if n, _, err := c.ReadFrom(buf); err != nil || n != len(answer)+kcp.IKCP_OVERHEAD {
 			t.Fatal(n, err)
 		}
 		if written := binary.LittleEndian.Uint32(buf[8:]); written != 100_000 {

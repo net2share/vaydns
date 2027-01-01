@@ -388,7 +388,6 @@ func TestTCPLostPlace(t *testing.T) {
 // Whatever keeps the client from getting answers, it says so, goes on trying, and works
 // when the resolver does.
 func TestTCPResolverRecovers(t *testing.T) {
-	serverAddr, pubkey := newEchoServer(t)
 	for _, test := range []struct {
 		name     string
 		fault    func(*tcpResolver)
@@ -412,6 +411,7 @@ func TestTCPResolverRecovers(t *testing.T) {
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			hook := recordLog(t, log.InfoLevel)
+			serverAddr, pubkey := newEchoServer(t) // its sessions end with it, and recordLog waits for that
 			resolver := &tcpResolver{resolverServer: &resolverServer{serverAddr: serverAddr}}
 			resolver.start(t)
 			test.fault(resolver)

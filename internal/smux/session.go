@@ -316,6 +316,11 @@ func (s *Session) CloseChan() <-chan struct{} {
 	return s.die
 }
 
+// Unread returns how many bytes wait in all streams together until somebody reads them. VayDNS: new.
+func (s *Session) Unread() int {
+	return s.config.MaxReceiveBuffer - int(atomic.LoadInt32(&s.bucket))
+}
+
 // notifyBucket notifies recvLoop that bucket is available
 func (s *Session) notifyBucket() {
 	select {

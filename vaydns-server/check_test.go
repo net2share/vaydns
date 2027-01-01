@@ -97,10 +97,13 @@ func TestCheckOutput(t *testing.T) {
   "mtu": 1232,
   "idle_timeout": "10s",
   "session_timeout": "20s",
+  "outage_timeout": "2m0s",
   "keepalive": "2s",
   "queue_size": 512,
   "kcp_window_size": 256,
   "queue_overflow": "drop",
+  "max_silent_memory": "256",
+  "max_silent_memory_bytes": 268435456,
   "log_level": "info",
   "answer_bytes": {
     "a": 173,
@@ -156,7 +159,7 @@ func TestCheckOutput(t *testing.T) {
   "warnings": []
 }
 `
-	out, errs, code := runCheck(t, "-check", "-udp", ":53", "-domain", "longer.example.com", "-domain", "a.example.com", "-domain", "t.example.com")
+	out, errs, code := runCheck(t, "-check", "-max-silent-memory", "256", "-udp", ":53", "-domain", "longer.example.com", "-domain", "a.example.com", "-domain", "t.example.com")
 	out = regexp.MustCompile(`"version": "[^"]+"`).ReplaceAllString(out, `"version": "VERSION"`)
 	out = strings.Replace(out, runtime.Version(), "GO", 1)
 	out = strings.Replace(out, runtime.GOOS+"/"+runtime.GOARCH, "PLATFORM", 1)
@@ -180,7 +183,7 @@ func TestCheckExample(t *testing.T) {
 	if err := errors.Join(json.Unmarshal([]byte(example), &expected), json.Unmarshal([]byte(out), &got)); err != nil {
 		t.Fatal(err, errs)
 	}
-	for _, name := range []string{"version", "go_version", "platform", "key_source", "privkey_file"} {
+	for _, name := range []string{"version", "go_version", "platform", "key_source", "privkey_file", "max_silent_memory_bytes"} {
 		expected[name] = got[name]
 	}
 	if !reflect.DeepEqual(got, expected) {
@@ -203,8 +206,10 @@ func TestCheckValues(t *testing.T) {
 	}{
 		{nil, map[string]any{"udp": "127.0.0.1:0", "tcp": "127.0.0.1:0"}, nil},
 		{[]string{"-tcp", "none", "-fallback", "127.0.0.1:8888", "-keepalive", "0", "-idle-timeout", "2m"},
-			map[string]any{"tcp": "none", "fallback": "127.0.0.1:8888", "keepalive": "2s", "idle_timeout": "2m0s", "session_timeout": "4m0s"}, nil},
+			map[string]any{"tcp": "none", "fallback": "127.0.0.1:8888", "keepalive": "2s", "idle_timeout": "2m0s", "session_timeout": "4m0s", "outage_timeout": "4m0s"}, nil},
 		{[]string{"-mtu", "5000", "-queue-size", "100"}, map[string]any{"mtu": 4096, "answer_bytes.txt": 3785, "queue_size": 100, "kcp_window_size": 50}, []string{"-mtu 5000 is more than"}},
+		{[]string{"-max-silent-memory", "1000"}, map[string]any{"max_silent_memory": "1000", "max_silent_memory_bytes": float64(1000 << 20), "session_timeout": "20s", "outage_timeout": "2m0s"}, nil},
+		{[]string{"-max-silent-memory", "none"}, map[string]any{"max_silent_memory": "none", "max_silent_memory_bytes": 0, "session_timeout": "20s", "outage_timeout": "20s"}, nil},
 		{[]string{"-queue-size", "200000"}, map[string]any{"queue_size": 200000, "kcp_window_size": 65535}, []string{"a KCP window of 100000 packets is more than KCP can use"}},
 		{[]string{"-mtu", "600"}, map[string]any{"mtu": 600, "answer_bytes.a": nil, "limits.min_mtu_by_type.a": 730}, []string{"there is more room"}},
 		{[]string{"-mtu", "512"}, map[string]any{"answer_bytes.txt": 362, "shortest_domain.answer_bytes.txt": 362}, nil}, // for clients with the default -max-qname-len
@@ -379,6 +384,7 @@ func TestWrongSettings(t *testing.T) {
 		{"-keepalive", "x"}, {"-keepalive", "1h"}, {"-keepalive", "-1s"},
 		{"-mtu", "x"}, {"-mtu", "376"}, {"-mtu", "-1"}, {"-record-type", "a", "-mtu", "729"},
 		{"-queue-size", "x"}, {"-queue-size", "31"},
+		{"-max-silent-memory", "x"}, {"-max-silent-memory", "-1"}, {"-max-silent-memory", "0"}, {"-max-silent-memory", ""},
 		{"-kcp-window-size", "x"}, {"-kcp-window-size", "-1"}, {"-kcp-window-size", "513"},
 		{"-queue-overflow", "x"},
 		{"-clientid-size", "x"}, {"-clientid-size", "0"},

@@ -41,7 +41,9 @@ The DNS messages may be carried over
 DNS over HTTPS,
 DNS over TLS,
 or plaintext DNS over UDP or TCP.
-The client keeps a session in outages of up to about 15 seconds.
+The client keeps a session in outages of up to 2 minutes,
+and open connections go on after them,
+unless the program at the other end has closed them meanwhile.
 When a session is lost, it reconnects by itself,
 with a pause that doubles after each failure.
 It also begins a new session when one packet never gets through
@@ -216,8 +218,10 @@ every computer that can reach this one can use it too.
 Session idle timeout.
 If no data is received from the server for 1.5 times this period,
 the session is considered dead and the client reconnects.
-If the server does not answer anything at all, that takes up to twice this period,
-because the network may be back soon.
+If the server does not answer anything at all,
+the network or the resolver has probably failed.
+Then the client waits for 12 times this period,
+at most 2 minutes, but at least twice this period.
 Should be the same as on the server.
 Default:
 .Cm 10s

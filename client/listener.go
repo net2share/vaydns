@@ -35,11 +35,10 @@ const (
 
 // forwarder is one call of Serve or ListenAndServe.
 type forwarder struct {
-	link    *link
-	ln      net.Listener
-	close   func() // closes ln, see closeOnce
-	log     logger
-	careful bool // for link.open
+	link  *link
+	ln    net.Listener
+	close func() // closes ln, see closeOnce
+	log   logger
 
 	open       atomic.Int32  // connections that have been accepted
 	acceptLog  rarely        // about errors of ln
@@ -200,7 +199,8 @@ func checkFreeFiles(n int) error {
 }
 
 // handle forwards a connection through a stream and closes it. If there is no session, or
-// if it ends before the stream is open, it waits for the next one.
+// if it ends before the stream is open, it waits for the next one. In an outage, it waits for the
+// end of that.
 func (f *forwarder) handle(ctx context.Context, local net.Conn, waited bool) {
 	guard := cut.NewGuard(local)
 	// The local program may have stopped reading, which would block the copy.
@@ -214,6 +214,12 @@ func (f *forwarder) handle(ctx context.Context, local net.Conn, waited bool) {
 	var early *earlyReader
 	for {
 		s, ready := f.link.current()
+		var ended <-chan struct{}
+		if s != nil {
+			if next := s.live.nextPacket(); f.link.isSilent(s) {
+				s, ready, ended = nil, next, s.CloseChan()
+			}
+		}
 		if early == nil && (s == nil || waited) {
 			early = newEarlyReader(local)
 			from = early
@@ -225,7 +231,7 @@ func (f *forwarder) handle(ctx context.Context, local net.Conn, waited bool) {
 				early.wait(d)
 			}
 		}
-		if s == nil && !f.wait(ctx, early, ready) && ctx.Err() != nil {
+		if s == nil && !f.wait(ctx, early, ready, ended) && ctx.Err() != nil {
 			return
 		}
 		if early != nil {
@@ -238,12 +244,12 @@ func (f *forwarder) handle(ctx context.Context, local net.Conn, waited bool) {
 			continue
 		}
 		leaveRoom()
-		stream, release, err := f.link.open(ctx, s, f.log, f.careful)
+		stream, release, err := f.link.open(ctx, s, f.log)
 		if err != nil {
 			if ctx.Err() != nil {
 				return
 			}
-			if s.IsClosed() {
+			if s.IsClosed() || f.link.isSilent(s) {
 				continue
 			}
 			f.log.Warnf("cannot forward a connection: %v", err)
@@ -268,8 +274,8 @@ func (l *link) current() (*session, <-chan struct{}) {
 	return l.live()
 }
 
-// wait waits until ready is closed. It returns false if there is no reason to wait any more.
-func (f *forwarder) wait(ctx context.Context, early *earlyReader, ready <-chan struct{}) bool {
+// wait waits until ready or sessionEnded is closed. It returns false if there is no reason to wait any more.
+func (f *forwarder) wait(ctx context.Context, early *earlyReader, ready, sessionEnded <-chan struct{}) bool {
 	f.link.addWaiting(1)
 	counted := true
 	defer func() {
@@ -280,6 +286,8 @@ func (f *forwarder) wait(ctx context.Context, early *earlyReader, ready <-chan s
 	for ended := early.ended; ; {
 		select {
 		case <-ready:
+			return true
+		case <-sessionEnded:
 			return true
 		case <-ended:
 			open, useful := early.state()

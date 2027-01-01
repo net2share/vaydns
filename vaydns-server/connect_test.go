@@ -34,10 +34,11 @@ type path struct {
 	server   *resolverServer // for the resolver, or nil for UDP
 	pubkey   string
 	queries  atomic.Int64
-	silent   atomic.Bool  // the server gets no queries
-	delay    atomic.Int64 // of the queries
-	cut      func()       // the resolver cannot be reached any more
-	restore  func()       // the end of cut
+	silent   atomic.Bool            // the server gets no queries
+	other    atomic.Pointer[string] // the address of a server that gets them instead, or nil
+	delay    atomic.Int64           // of the queries
+	cut      func()                 // the resolver cannot be reached any more
+	restore  func()                 // the end of cut
 }
 
 // newPath returns a path over a resolver of the kind UDP, TCP, DoT or DoH.
@@ -111,7 +112,11 @@ func (p *path) relay(conn net.PacketConn, serverAddr string) {
 			if p.silent.Load() {
 				return
 			}
-			server, err := net.Dial("udp", serverAddr)
+			to := serverAddr
+			if other := p.other.Load(); other != nil {
+				to = *other
+			}
+			server, err := net.Dial("udp", to)
 			if err != nil {
 				return
 			}
@@ -282,6 +287,21 @@ func (s *states) all() []state {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return slices.Clone(s.got)
+}
+
+// withoutSilence returns all but the errors that say that the session still waits.
+func (s *states) withoutSilence() []state {
+	return slices.DeleteFunc(s.all(), func(s state) bool { return errors.As(s.err, new(*client.SilentError)) })
+}
+
+// failures returns how often the session was lost, or an attempt has failed.
+func (s *states) failures() (n int) {
+	for _, got := range s.withoutSilence() {
+		if got.state == client.StateDisconnected {
+			n++
+		}
+	}
+	return n
 }
 
 // count returns how often the state was reported.
@@ -835,20 +855,23 @@ func TestOutageDialServe(t *testing.T) {
 					defer conn.Close()
 					echoWorks(t, conn)
 					outage.begin(p)
-					waitFor(t, "the end of the session", func() bool { return s.count(client.StateDisconnected) > 0 })
+					waitFor(t, "the end of the session", func() bool { return s.failures() > 0 }) // after 12 seconds
 					if err := echo(conn); err == nil {
 						t.Error("the stream of the lost session still works")
 					}
 					if way == "Dial" { // it does nothing by itself
 						time.Sleep(50 * time.Millisecond)
-						if got := s.all(); len(got) != 2 || got[1].err == nil {
+						if last := s.all()[len(s.all())-1]; last.err == nil || errors.As(last.err, new(*client.SilentError)) {
+							t.Errorf("after the end of the session: %v", last)
+						}
+						if got := s.withoutSilence(); len(got) != 2 || got[1].err == nil {
 							t.Errorf("states: %v", got)
 						}
 						if _, err := tunnel.Dial(t.Context()); err == nil {
 							t.Error("no error during the outage")
 						}
 					} else { // it tries again
-						waitFor(t, "another attempt", func() bool { return s.count(client.StateDisconnected) > 1 })
+						waitFor(t, "another attempt", func() bool { return s.failures() > 1 })
 					}
 					outage.end(p)
 					waitFor(t, "the end of the outage", func() bool {
@@ -924,16 +947,16 @@ func TestDialOnQuietSession(t *testing.T) {
 		t.Run("is lost", func(t *testing.T) {
 			tunnel := p.newTunnel(t)
 			quickOutages(tunnel)
-			tunnel.IdleTimeout = 2 * time.Second
+			tunnel.IdleTimeout = 500 * time.Millisecond // it is lost after 6 seconds
 			s := recordStates(tunnel)
 			echoWorks(t, mustDial(t, tunnel))
 			p.silent.Store(true)
 			time.Sleep(time.Second) // longer than Dial tolerates, but the session goes on
-			if n := s.count(client.StateDisconnected); n > 0 {
+			if s.failures() > 0 {
 				t.Skip("this machine is too slow")
 			}
 			go func() {
-				waitFor(t, "the end of the session", func() bool { return s.count(client.StateDisconnected) > 0 })
+				waitFor(t, "the end of the session", func() bool { return s.failures() > 0 })
 				p.silent.Store(false)
 			}()
 			echoWorks(t, mustDial(t, tunnel)) // one call, two sessions
@@ -1028,7 +1051,7 @@ func TestMaxStreamsOfLostSession(t *testing.T) {
 	echoWorks(t, mustDial(t, tunnel))
 	p.silent.Store(true)
 	go func() {
-		waitFor(t, "the end of the session", func() bool { return s.count(client.StateDisconnected) > 0 })
+		waitFor(t, "the end of the session", func() bool { return s.failures() > 0 })
 		p.silent.Store(false)
 	}()
 	echoWorks(t, mustDial(t, tunnel))
@@ -1413,7 +1436,7 @@ func TestLoggerOfLostSession(t *testing.T) {
 	s := recordStates(tunnel)
 	echoWorks(t, mustDial(t, tunnel))
 	p.silent.Store(true)
-	waitFor(t, "the end of the session", func() bool { return s.count(client.StateDisconnected) > 0 })
+	waitFor(t, "the end of the session", func() bool { return s.failures() > 0 })
 	mu.Lock()
 	defer mu.Unlock()
 	for _, text := range []string{"level=INFO", " ready", "level=WARN", "no data from the server", " closed"} {
@@ -1421,7 +1444,7 @@ func TestLoggerOfLostSession(t *testing.T) {
 			t.Errorf("no %q in the log:\n%s", text, log.String())
 		}
 	}
-	if err := s.all()[1].err; !strings.Contains(err.Error(), "no data from the server") {
+	if err := s.withoutSilence()[1].err; !strings.Contains(err.Error(), "no data from the server") {
 		t.Errorf("OnState got %v", err)
 	}
 }
@@ -1495,7 +1518,7 @@ func TestSettingsStay(t *testing.T) {
 	tunnel.Resolver, tunnel.TunnelServer = client.Resolver{}, client.TunnelServer{}
 	tunnel.KeepAlive, tunnel.OnState, tunnel.Logger = -1, nil, nil
 	p.silent.Store(true)
-	waitFor(t, "the end of the session", func() bool { return s.count(client.StateDisconnected) > 0 })
+	waitFor(t, "the end of the session", func() bool { return s.failures() > 0 })
 	p.silent.Store(false)
 	echoWorks(t, mustDial(t, tunnel))
 	waitFor(t, "the second session", func() bool { return s.count(client.StateConnected) == 2 })
@@ -2050,18 +2073,18 @@ func TestServeOnDeadSession(t *testing.T) {
 	p := newPath(t, "UDP", serverAddr, pubkey)
 	tunnel := p.newTunnel(t)
 	quickOutages(tunnel)
-	tunnel.IdleTimeout = 2 * time.Second
+	tunnel.IdleTimeout = 500 * time.Millisecond // it is lost after 6 seconds
 	s := recordStates(tunnel)
 	ln := newMemoryListener()
 	go tunnel.Serve(t.Context(), ln)
 	echoWorks(t, ln.dial(t))
 	p.silent.Store(true)
 	time.Sleep(time.Second)
-	if s.count(client.StateDisconnected) > 0 {
+	if s.failures() > 0 {
 		t.Skip("this machine is too slow")
 	}
 	conn := ln.dial(t)
-	waitFor(t, "the end of the session", func() bool { return s.count(client.StateDisconnected) > 0 })
+	waitFor(t, "the end of the session", func() bool { return s.failures() > 0 })
 	p.silent.Store(false)
 	echoWorks(t, conn)
 }
