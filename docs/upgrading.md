@@ -2,6 +2,15 @@
 
 **If DNSTM runs your server,** do not replace `vaydns-server` yourself. `sudo dnstm update --force` installs the version that this DNSTM release was made for, which can be older than the newest one. The advice for clients below is for you as well.
 
+## Updating to v0.4.2
+
+Replace the program files and start them again. No setting has to change, and v0.4.2 works with older versions in both directions. If you come from a version before v0.4.1, read the next sections as well.
+
+**Update the servers first.** Two things get better with the new server alone, for clients of v0.4.1:
+
+- **Uploads on very slow paths** get through, for example with `-max-qname-len 61`, or where many packets are lost. Older servers can end the session in the middle of such an upload, although its data still arrives.
+- **Downloads go on after an outage** of up to 2 minutes, also with few queries per second, if the website or program at the other end waits as well. In our lab, with 4 or 5 queries per second and outages of 75 to 110 seconds, they went on at most 4 seconds after the outage had ended. With older servers, some stood still for up to 18 seconds, and others broke off.
+
 ## Updating to v0.4.1
 
 Replace the program files and start them again. No setting has to change, and v0.4.1 works with older versions in both directions. If you come from a version before v0.4.0, read the next sections as well.
@@ -92,6 +101,7 @@ These still work in v0.4, but v0.5 does not have them any more. **Take the flags
 | `-upstream unix:8000` for port 8000 of a host with the name `unix` | Use the IP address of the host, or another name for it. In v0.5, `unix:` always means a [Unix socket](proxies.md#unix-socket-as-the-upstream). |
 | `query_bytes` and `answer_bytes` in the output of [`-check`](server-flags.md#checking-the-settings) | In v0.5, `query_data_bytes` and `answer_data_bytes`, which count only the data, without the header of KCP |
 | `queue_size`, `queue_overflow`, `kcp_window_size`, `min_queue_size` and `max_kcp_window_size` in the same output | Nothing. They go away with the flags. |
+| `pubkey` in the log of the server, with the whole key | In v0.5, the log shows only its first 8 characters. The whole key is in the file for the public key from `-gen-key`, and [`-check`](server-flags.md#checking-the-settings) shows it as `public_key`. |
 | `effective MTU` in the log | In v0.5, it counts only the data, without the header of KCP |
 | old functions and fields of the client library | [New ones](client-library.md#from-the-old-functions-to-the-new-ones), and [what else changes](client-library.md#what-else-changes-in-v05) |
 
