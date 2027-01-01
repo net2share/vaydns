@@ -10,7 +10,7 @@ This is [smux](https://github.com/xtaci/smux) v1.5.50 without its tests, with a 
 
 The price: beside many small connections at a time, such as those of a port scanner, uploads get less than with turns: 85 instead of 98 % of the path at 5 connections, 50 instead of 91 % at 30, 30 instead of 76 % at 100. Beside 30 HTTP requests at a time, it is 37 instead of 86 %. The server uses the same rule for downloads. The fix for https://github.com/xtaci/smux/issues/131, which v1.5.64 has, is not needed with it.
 
-Also in `shaper.go`: a `Write` that has reached its deadline leaves its place to the next one of its stream, so that a program with short deadlines sends something too. v1.5.64 does not have this. And `sendLoop` lets new frames into the queue when it is not full any more, not only when it is empty.
+Also in `shaper.go`: a `Write` that has reached its deadline leaves its place to the next one of its stream, unless another frame of the stream already waits behind it, so that a program with short deadlines sends something too. v1.5.64 does not have this. And `sendLoop` lets new frames into the queue when it is not full any more, not only when it is empty.
 
 `session.go`, `sendLoop`: if the connection below has `WaitForRoom`, it is called before the choice of each frame. KCP takes a whole window of packets, and with few queries per second, they wait for seconds in front of the wire, where no order helps. So the client and the server let frames wait here instead, see `internal/line`.
 

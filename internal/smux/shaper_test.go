@@ -480,3 +480,31 @@ func TestFullFramesThatGoFirst(t *testing.T) {
 		}
 	}
 }
+
+// A frame never takes the place of a cancelled one if there is another frame of its stream behind that.
+func TestOrderAfterCancel(t *testing.T) {
+	frame := func(cmd byte, size int) *writeRequest {
+		f := newFrame(2, cmd, 3)
+		f.data = make([]byte, size)
+		return &writeRequest{class: CLSDATA, frame: f, size: int64(size + frameCost)}
+	}
+	sq := NewShaperQueue()
+	cancelled, waits, last := frame(cmdPSH, 1000), frame(cmdPSH, 100), frame(cmdPSH, 10)
+	sq.Push(cancelled)
+	sq.Push(waits)
+	cancelled.cancel()
+	sq.Push(last)
+	var order []*writeRequest
+	for {
+		req, ok := sq.Pop()
+		if !ok {
+			break
+		}
+		if !req.cancelled() {
+			order = append(order, req)
+		}
+	}
+	if !slices.Equal(order, []*writeRequest{waits, last}) {
+		t.Errorf("%d frames, or in another order than they came", len(order))
+	}
+}
