@@ -8,6 +8,7 @@ import (
 	"maps"
 	"net"
 	"slices"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -152,6 +153,65 @@ func TestQueueStaysInOutage(t *testing.T) {
 	}
 	if n := len(c.OutgoingQueue(addr.clientID)); n != 3 {
 		t.Errorf("%d packets wait after the outage, expected 3", n)
+	}
+}
+
+// The queue of a silent client can be thrown away while its session goes on. Then KCP's next copies of what was in it have to wait again, also
+// if a lost packet still waits before the queue, and another session of the client has used the new one first. As long as the queue is there,
+// the copies are not needed.
+func TestQueueIsThrownAway(t *testing.T) {
+	for _, test := range []struct {
+		name    string
+		timeout time.Duration
+		throw   func(c sessionPacketConn)
+	}{
+		{"KCP makes a long pause", 200 * time.Millisecond, func(sessionPacketConn) { time.Sleep(500 * time.Millisecond) }},
+		{"too many clients", time.Minute, func(c sessionPacketConn) {
+			for i := range 4096 { // as many as there is room for
+				c.OutgoingQueue(turbotunnel.ClientID(strconv.Itoa(i)))
+			}
+		}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			addr, other := sessionAddr{"client", 7}, sessionAddr{"client", 8}
+			c, _ := sessionsOf(t, addr, other)
+			c.QueuePacketConn = turbotunnel.NewQueuePacketConn(turbotunnel.DummyAddr{}, test.timeout, 0, "")
+			defer c.Close()
+			write := func() {
+				for sn := range uint32(8) {
+					c.WriteTo(kcpSegment(7, kcp.IKCP_CMD_PUSH, sn, 0, 100), addr)
+				}
+			}
+			expect := func(when string, waiting, before int) {
+				t.Helper()
+				if n, lost := len(c.OutgoingQueue(addr.clientID)), len(c.sessions.lostOnes(addr.clientID)); n != waiting || lost != before {
+					t.Errorf("%s: %d packets wait and %d before them, expected %d and %d", when, n, lost, waiting, before)
+				}
+			}
+			write()
+			queue, l := c.OutgoingQueue(addr.clientID), c.sessions.line(addr)
+			first, second := <-queue, <-queue
+			for _, p := range [][]byte{first, second} { // both leave, and get lost
+				c.sessions.leaves(p, addr.clientID, &net.UDPAddr{IP: net.IPv4(192, 0, 2, 1)})
+				if !l.ToFront(p) {
+					t.Fatal("it does not count as lost")
+				}
+			}
+			c.Stash(first, addr.clientID) // it has found no room in an answer
+			l.lost <- second
+			write()
+			expect("before", 6, 1)
+			time.Sleep(300 * time.Millisecond) // longer than KCP's timeout, or the copy of the first one is held back later
+			test.throw(c)
+			c.WriteTo(kcpSegment(8, kcp.IKCP_CMD_PUSH, 0, 0, 100), other)
+			if queue == c.OutgoingQueue(addr.clientID) {
+				t.Fatal("the queue is still there")
+			}
+			for range 2 { // the second copies are not needed any more
+				write()
+				expect("after", 1+6, 2)
+			}
+		})
 	}
 }
 

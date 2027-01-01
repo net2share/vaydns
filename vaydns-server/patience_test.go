@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"maps"
 	"net"
 	"os"
 	"os/exec"
@@ -533,6 +534,76 @@ func TestServerQueuesInOutage(t *testing.T) {
 				t.Errorf("%d packets wait for the client", n)
 			}
 		})
+	}
+}
+
+// Many other clients can push out the queues of silent ones. Then what KCP repeats in the outage waits for them again, and a download goes on
+// as soon as its client is back.
+func TestPushedOutInOutage(t *testing.T) {
+	t.Parallel()
+	upstream, upstreamAddr := listenUpstream(t)
+	go func() {
+		for {
+			c, err := upstream.Accept()
+			if err != nil {
+				return
+			}
+			go func() {
+				defer c.Close()
+				c.Read(make([]byte, 1)) // or Windows throws the data away when this closes
+				c.Write(make([]byte, 20_000_000))
+				<-t.Context().Done()
+			}()
+		}
+	}()
+	privkey, pubkey := newKey(t)
+	dnsConn, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	table := make(chan *sessionTable, 1)
+	goRun(t, dnsConn, func() {
+		run(privkey, oneDomain(mustParseNames(t, "t.example.com")[0]), upstreamAddr, dnsConn, nil, nil, 3*time.Second, 600*time.Millisecond, 512, 256, "", turbotunnel.WireConfig{}, func(s *sessionTable) { table <- s })
+	})
+	sessions := <-table
+	p := newPath(t, "UDP", dnsConn.LocalAddr().String(), pubkey)
+	conns := make([]net.Conn, 8) // not each of them has a packet before its queue
+	for i := range conns {
+		conns[i] = mustDial(t, p.newTunnel(t))
+		conns[i].Write([]byte("x"))
+		if _, err := io.ReadFull(conns[i], make([]byte, 50_000)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	p.silent.Store(true)
+	time.Sleep(time.Second) // until what was on its way counts as lost
+	sessions.mu.Lock()
+	ids := slices.Collect(maps.Keys(sessions.established))
+	sessions.mu.Unlock()
+	for i := range 3 * 4096 { // KCP uses some of the queues meanwhile
+		sessions.queued(turbotunnel.ClientID(strconv.Itoa(i)))
+	}
+	empty := 0
+	for start := time.Now(); time.Since(start) < 15*time.Second; time.Sleep(50 * time.Millisecond) { // the sessions wait for 36
+		empty = 0
+		for _, id := range ids {
+			if sessions.queued(id) == 0 {
+				empty++
+			}
+		}
+		if empty == 0 {
+			break
+		}
+	}
+	if len(ids) != len(conns) || empty > 0 {
+		t.Fatalf("of %d sessions, %d are left, and nothing waits for %d clients", len(conns), len(ids), empty)
+	}
+	p.silent.Store(false)
+	for _, conn := range conns {
+		conn.SetDeadline(time.Now().Add(20 * time.Second))
+		if _, err := io.ReadFull(conn, make([]byte, 1_000_000)); err != nil {
+			t.Error(err)
+		}
 	}
 }
 

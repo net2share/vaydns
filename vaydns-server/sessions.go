@@ -223,8 +223,14 @@ func (c sessionPacketConn) write(p []byte, addr sessionAddr, l *sessionLine, hel
 			copy(l.una[:], una)
 		}
 	}
-	// This also keeps the queue, as long as KCP sends something: the client can be away for minutes.
+	// This also keeps the queue, as long as KCP sends something: the client can be away for minutes. But on a slow path, KCP can make a longer
+	// pause, or there are too many clients. Then this is a new queue, with a new stash. Only the stash is remembered: an old queue would
+	// stay in memory.
 	queue := c.OutgoingQueue(addr.clientID)
+	if stash := c.Unstash(addr.clientID); stash != l.stash {
+		l.stash = stash
+		l.QueueIsGone(len(l.lost))
+	}
 	if acks := leadingAcks(p); acks > 0 && len(queue) > 0 {
 		// They do not wait behind a download: the client repeats what it has lost only when it hears of later data.
 		select {
@@ -365,9 +371,10 @@ type sessionLine struct {
 	conn *kcp.UDPSession
 	lost chan []byte // what goes before the queue, the same for all sessions of a client
 
-	writing sync.Mutex // from the look for room in the queue until the packet is there
-	window  [2]byte    // in the newest packet of KCP: how much room it has for data of the client
-	una     [4]byte    // and which data it has
+	writing sync.Mutex    // from the look for room in the queue until the packet is there
+	stash   <-chan []byte // the one that belongs to the queue of the last packet
+	window  [2]byte       // in the newest packet of KCP: how much room it has for data of the client
+	una     [4]byte       // and which data it has
 
 	mu    sync.Mutex
 	held  []heldPacket

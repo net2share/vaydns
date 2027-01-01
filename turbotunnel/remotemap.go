@@ -46,12 +46,12 @@ type RemoteMap struct {
 // If the timeout is 0, peers never expire. Past maxRemotes peers, the oldest
 // is removed before its timeout.
 //
-// The timeout does not have to be kept in sync with smux's idle timeout. If a
-// peer is removed from the map while the smux session is still live, the worst
-// that can happen is a loss of whatever packets were in the send queue at the
-// time. If smux later decides to send more packets to the same peer, we'll
-// instantiate a new send queue, and if the peer is ever seen again with a
-// matching address, we'll deliver them.
+// Nobody is told when a peer is removed, and all packets in its send queue and
+// its stash are lost. So whoever remembers what waits there has to compare the
+// channels, as the server does for each session: the next use makes new ones.
+// This happens also while a session goes on, because the timeout can be shorter
+// than its life. KCP sends the lost packets again, but on a slow path, that can
+// take half a minute.
 func NewRemoteMap(timeout time.Duration, queueSize int) *RemoteMap {
 	if queueSize <= 0 {
 		queueSize = QueueSize
