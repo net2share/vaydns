@@ -267,11 +267,21 @@ func newTunnelInMemory(t *testing.T) (*Tunnel, *kcp.Listener, []byte) {
 	addr := turbotunnel.DummyAddr{}
 	client := turbotunnel.NewQueuePacketConn(addr, 0, 0, "")
 	server := turbotunnel.NewQueuePacketConn(addr, 0, 0, "")
-	dnsConn := &DNSPacketConn{QueuePacketConn: client}
+	dnsConn := &DNSPacketConn{QueuePacketConn: client, acksWait: make(chan struct{}, 1)}
 	for from, to := range map[*turbotunnel.QueuePacketConn]*turbotunnel.QueuePacketConn{client: server, server: client} {
+		var acksWait chan struct{}
+		if from == client {
+			acksWait = dnsConn.acksWait
+		}
 		go func() {
 			for {
 				select {
+				case <-acksWait:
+					if live := dnsConn.live.Load(); live != nil {
+						for p := live.acks.join(nil); p != nil; p = live.acks.join(nil) {
+							to.QueueIncoming(p, addr)
+						}
+					}
 				case p := <-from.OutgoingQueue(addr):
 					if from == client {
 						dnsConn.leaves(p, 0) // as sendLoop does

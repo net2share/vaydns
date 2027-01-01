@@ -23,6 +23,10 @@ The same data always gives the same letters or bytes, and some networks silently
 - **Answers:** With the types `cname`, `ns`, `mx`, `srv` and `ptr`, the server puts an empty packet (`[0][0]`, because the length has 2 bytes there) before every second repetition. With `a` and `aaaa`, since v0.4.1, empty packets cut the data into records at other places: one with `a`, and 1 to 7 in turns with `aaaa`. They are in every second repetition, and later in three of four. Such an answer can have one record more. If `-mtu` or the resolver leaves no room for that, the data looks the same. With `txt`, it puts the borders between the strings of the record at other places. For more borders, every second repetition can take all of `-mtu`, and later three of four. With `null`, `caa`, `private`, `https` and the numbers from `65280` to `65534`, repeated data always looks the same.
 - **What is lost again and again:** Since v0.4.1, a KCP packet of the server that has left four times without a confirmation goes alone in its answer. So whatever drops it takes no other packets along.
 
+## Times in data packets
+
+Since v0.4.1, the time (`ts`) in the KCP header of a data packet from the server can be much earlier than when the packet was made. During a download, only as much waits at the server as leaves in about half a second, and at least 16 packets, but the time shows the wait that a full queue would cause. A client sends it back unchanged in the acknowledgement, as KCP does, and the server calculates with the real time. Clients from v0.3.0 on also see from it how long packets wait at the server.
+
 ## Lost sessions
 
 Since v0.3.0, a server tells a client when it does not have its session, for example because the server was started again or has ended the session. This is the same in both modes:

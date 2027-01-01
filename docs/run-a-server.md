@@ -91,7 +91,7 @@ Where these pages name a flag of the server, such as `-mtu` or `-kcp-window-size
    sudo dnstm config export -o c.json
    ```
 
-2. Change or add the values in the part `vaydns` of your tunnel, for example `"mtu": 512` or `"kcp_window_size": 128`. The names are in the [configuration](https://github.com/net2share/dnstm/blob/main/docs/CONFIGURATION.md#vaydns) of DNSTM.
+2. Change, add or remove values in the part `vaydns` of your tunnel, for example `"mtu": 512`. The names are in the [configuration](https://github.com/net2share/dnstm/blob/main/docs/CONFIGURATION.md#vaydns) of DNSTM.
 3. Load it. This restarts the tunnels.
 
    ```sh

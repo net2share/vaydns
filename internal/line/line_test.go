@@ -2,6 +2,7 @@ package line
 
 import (
 	"encoding/binary"
+	"math"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -10,6 +11,8 @@ import (
 )
 
 const (
+	usualWindow = 256 // of KCP
+
 	full    = 50                     // bytes in a full segment
 	timeout = 300 * time.Millisecond // of KCP
 )
@@ -184,7 +187,7 @@ func TestOvertaken(t *testing.T) {
 func TestOvertakenOnLongPath(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		const long = 4 * time.Second
-		l := &testLine{ForServer(), t, nil}
+		l := &testLine{ForServer(usualWindow), t, nil}
 		for number := range uint32(100) {
 			l.send(number, 1)
 			time.Sleep(50 * time.Millisecond)
@@ -336,6 +339,374 @@ func TestWait(t *testing.T) {
 	})
 }
 
+// At the server, a few packets may wait, and more if more have left lately. The segments have different sizes, and some get lost in the line.
+// That must not use up the room for ever.
+func TestRoomAtServer(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		l := &testLine{ForServer(usualWindow), t, nil}
+		number := uint32(0)
+		// add gives KCP data for so many segments, and it passes them on.
+		add := func(count int) {
+			for range count {
+				l.Taken(full)
+				l.queue = append(l.queue, data(number))
+				l.Check(data(number), time.Now(), timeout, false)
+				number++
+			}
+		}
+		expect := func(when string, room int) {
+			t.Helper()
+			if l.isFull() {
+				t.Errorf("%s: no room", when)
+			}
+			if add(room - 1); l.isFull() {
+				t.Errorf("%s: room for less than %d packets", when, room)
+			}
+			if add(1); !l.isFull() {
+				t.Errorf("%s: room for more than %d packets", when, room)
+			}
+		}
+		add(1000)
+		if l.isFull() {
+			t.Error("Wait waits although the size of a segment is not known")
+		}
+		l.leave(1000)
+		time.Sleep(time.Minute)
+		l.SetSegment(full)
+		expect("at the start", maxWaiting)
+		l.leave(maxWaiting)
+		time.Sleep(time.Minute)
+		expect("after a pause", maxWaiting)
+
+		// 200 per second leave, and new ones come at once. As much as leaves within lately may wait.
+		for range 400 {
+			time.Sleep(5 * time.Millisecond)
+			l.leave(1)
+			add(1)
+		}
+		if n := len(l.lastTimes); n > int(lately/oneMoment)+1 {
+			t.Errorf("%d moments are kept", n)
+		}
+		expect("many messages", 100-maxWaiting)
+		l.leave(len(l.queue) / 2)
+		for _, p := range l.queue { // the others are lost there, and KCP passes them on again
+			l.Check(p, time.Now(), timeout, true)
+		}
+		if n := l.taken - l.departed; n != int64(len(l.queue)*full) {
+			t.Errorf("%d bytes wait after a loss in the line, expected %d packets", n, len(l.queue))
+		}
+		l.leave(len(l.queue))
+		before := l.departed
+		if l.Leaves(data(number-5), time.Now()); l.departed != before {
+			t.Error("a copy that leaves again changes what has left")
+		}
+		time.Sleep(time.Minute)
+		expect("after an outage", maxWaiting)
+
+		// After a bunch, twice as much as that may wait, also when a few more have left since then.
+		l.leave(maxWaiting)
+		time.Sleep(time.Minute)
+		add(200)
+		l.leave(60)
+		time.Sleep(20 * time.Millisecond)
+		if l.leave(20); !l.isFull() {
+			t.Error("room for more than twice a bunch")
+		}
+		if l.leave(1); l.isFull() {
+			t.Error("no room for twice a bunch")
+		}
+		l.leave(119 - maxWaiting)
+
+		// A smaller packet takes less room.
+		l.leave(maxWaiting)
+		time.Sleep(time.Minute)
+		small := data(number)[:kcp.IKCP_OVERHEAD+10]
+		binary.LittleEndian.PutUint32(small[20:], 10)
+		l.Taken(10)
+		l.Check(small, time.Now(), timeout, false)
+		if add(maxWaiting - 1); l.isFull() {
+			t.Error("a small packet counts as a full one")
+		}
+	})
+}
+
+// The clients see the wait of a full line although only a few packets wait, and KCP and we measure the real times.
+func TestStamp(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		start, number := time.Now(), uint32(0)
+		l := &testLine{ForServer(usualWindow), t, nil}
+		l.SetSegment(full)
+		clock := func() uint32 { return uint32(time.Since(start).Milliseconds()) }
+		of := func(p []byte) uint32 { return binary.LittleEndian.Uint32(p[8:]) }
+		// pass is what KCP does with a segment, new or again. It returns by how much its time is earlier.
+		pass := func(n uint32) (p []byte, earlier time.Duration) {
+			p = data(n)
+			binary.LittleEndian.PutUint32(p[8:], clock())
+			l.Stamp(p, time.Now())
+			return p, time.Duration(clock()-of(p)) * time.Millisecond
+		}
+		// download is with so many packets per second, each confirmed after 100 ms. It returns the wait that the client sees in the last one.
+		download := func(perSecond, count int) (wait time.Duration) {
+			t.Helper()
+			l.Taken(full)
+			for i := range count {
+				if i < count-1 {
+					l.Taken(full) // the line is never empty
+				}
+				p, _ := pass(number)
+				written := clock()
+				l.Check(p, time.Now(), timeout, false)
+				time.Sleep(time.Second / time.Duration(perSecond))
+				l.Leaves(p, time.Now())
+				wait = time.Duration(clock()-of(p)) * time.Millisecond
+				a := ack(number+1, number)
+				copy(a[8:12], p[8:12])
+				if l.Received(a, time.Now()); of(a) != written {
+					t.Fatalf("KCP gets the time %d back for segment %d, but wrote %d", of(a), number, written)
+				}
+				number++
+			}
+			return wait
+		}
+		near := func(when string, wait, expected time.Duration) {
+			t.Helper()
+			if (wait - expected).Abs() > expected/20+time.Millisecond {
+				t.Errorf("%s: the client sees a wait of %v, expected %v", when, wait, expected)
+			}
+		}
+		near("10 per second, after 10 s", download(10, 100), 10*time.Second)
+		near("after 60 s, a full line", download(10, 500), usualWindow*3/2*time.Second/10)
+		if w := l.ways[0]; w.path > 10*time.Millisecond || !w.newest.Equal(time.Now()) {
+			t.Errorf("we measure %v for the path, last %v ago, but confirmations come at once", w.path, time.Since(w.newest))
+		}
+		time.Sleep(time.Minute)
+		near("a packet alone after a pause", download(10, 1), time.Second/10)
+		near("1,000 per second", download(1000, 5000), time.Second/1000)
+
+		// A copy has the same difference as the first one, and also a late second confirmation is turned back.
+		l.Taken(2 * full) // so that the line is not empty after the download
+		download(10, 2*keepEarlier*usualWindow*3/2)
+		p, first := pass(number)
+		l.Check(p, time.Now(), timeout, false)
+		time.Sleep(3 * time.Second)
+		l.Leaves(p, time.Now())
+		again, second := pass(number)
+		if first < 20*time.Second || first != second {
+			t.Errorf("%v earlier at first, %v in the copy", first, second)
+		}
+		written := clock()
+		for range 2 {
+			a := ack(number+1, number)
+			copy(a[8:12], again[8:12])
+			if l.Received(a, time.Now()); of(a) != written {
+				t.Errorf("KCP gets the time %d back for the copy, but wrote %d", of(a), written)
+			}
+		}
+		if len(l.confirmed) > usualWindow*3/2+1 || len(l.earlier) > keepEarlier*usualWindow*3/2+1 {
+			t.Errorf("%d confirmations and %d differences are kept", len(l.confirmed), len(l.earlier))
+		}
+
+		// With a larger window, the one usualWindow*3/2 before can still be on its way.
+		number++
+		begin := number
+		l.Taken(2 * usualWindow * 3 / 2 * full)
+		for range usualWindow*3/2 + 1 {
+			p, first = pass(number)
+			l.Check(p, time.Now(), timeout, false)
+			time.Sleep(20 * time.Millisecond)
+			l.Leaves(p, time.Now())
+			number++
+		}
+		if int32(l.first-begin) > 0 {
+			t.Fatal("something is confirmed")
+		}
+		near("nothing is confirmed", first, usualWindow*3/2*20*time.Millisecond-20*time.Millisecond)
+	})
+}
+
+// Whatever copy is confirmed, KCP gets the time back that it has written into that one, and the line finds out when it has left. That also
+// holds if the times of KCP begin again after 49 days, and if the line empties and fills between two copies.
+func TestStampOfCopies(t *testing.T) {
+	const copies = 6
+	for _, begin := range []uint32{0, math.MaxUint32 - 40_000, math.MaxUint32 - 28_000} {
+		for confirmed := range copies {
+			synctest.Test(t, func(t *testing.T) {
+				start, l := time.Now(), ForServer(usualWindow)
+				l.SetSegment(full)
+				clock := func() uint32 { return begin + uint32(time.Since(start).Milliseconds()) }
+				pass := func(number uint32) []byte {
+					p := data(number)
+					binary.LittleEndian.PutUint32(p[8:], clock())
+					l.Stamp(p, time.Now())
+					l.Check(p, time.Now(), timeout, false)
+					return p
+				}
+				confirm := func(p []byte, number uint32) (written uint32) {
+					a := ack(number, number)
+					copy(a[8:12], p[8:12])
+					l.Received(a, time.Now())
+					return binary.LittleEndian.Uint32(a[8:])
+				}
+				l.Taken(20 * full)
+				p := pass(0)
+				l.Leaves(p, time.Now())
+				confirm(p, 0)
+				l.Received(allBefore(1), time.Now())
+				time.Sleep(20 * time.Second)
+				var packets [copies][]byte
+				var written [copies]uint32
+				var left [copies]time.Time
+				for i := range copies {
+					packets[i], written[i] = pass(1), clock()
+					if earlier := written[i] - binary.LittleEndian.Uint32(packets[i][8:]); earlier != 20_000 {
+						t.Errorf("copy %d: the time is %d ms earlier, expected 20000", i, earlier)
+					}
+					time.Sleep(time.Duration(i) * time.Second) // it waits
+					l.Leaves(packets[i], time.Now())
+					left[i] = time.Now()
+					if i%2 == 0 { // everything leaves, and later there is more
+						for number := l.left; number < 20*uint32(i+1); number++ {
+							l.Leaves(pass(number), time.Now())
+						}
+						l.Taken(20 * full)
+					}
+					time.Sleep(time.Second)
+				}
+				if got := confirm(packets[confirmed], 1); got != written[confirmed] {
+					t.Errorf("from %d on, copy %d: KCP gets the time %d back, but wrote %d", begin, confirmed, got, written[confirmed])
+				}
+				isKnown := confirmed < 3 || confirmed == copies-1 // see copied
+				if found := l.ways[0].newest.Equal(left[confirmed]); found != isKnown {
+					t.Errorf("from %d on, copy %d: found %v, expected %v", begin, confirmed, found, isKnown)
+				}
+			})
+		}
+	}
+}
+
+// All queries of a second can come in one moment, and on a computer with one processor, nothing gets new data into the line before all are
+// answered. Then the line grows until a bunch does not empty it any more. With the same number of queries one after the other, it does not.
+func TestRoomForBunches(t *testing.T) {
+	for _, test := range []struct {
+		name          string
+		bunch, fifth  int // queries in a bunch, and in each fifth one
+		every         time.Duration
+		first, steady int  // how many packets wait before the first bunch and in the end
+		slow          bool // new data comes only after 20 ms and one more query
+	}{
+		{"all of a second at once", 100, 100, time.Second, 16, 100, false},
+		{"on a slow computer", 100, 100, time.Second, 16, 100, true},
+		{"every 600 ms", 60, 60, 600 * time.Millisecond, 16, 60, false},
+		{"some are larger", 40, 200, time.Second, 16, 40, false},
+		{"some are larger, slow computer", 40, 200, time.Second, 16, 40, true},
+		{"small ones", 8, 8, time.Second, 16, 16, false},
+		{"10 per second", 1, 1, 100 * time.Millisecond, 16, 16, false},
+		{"20 per second", 1, 1, 50 * time.Millisecond, 16, 16, false},
+		{"100 per second", 1, 1, 10 * time.Millisecond, 16, 50, false},
+	} {
+		synctest.Test(t, func(t *testing.T) {
+			l, start, number := ForServer(usualWindow), time.Now(), uint32(0)
+			l.SetSegment(full)
+			var queue [][]byte
+			fill := func() { // what smux does when it runs
+				for !l.isFull() {
+					l.Taken(full)
+					p := data(number)
+					binary.LittleEndian.PutUint32(p[8:], uint32(time.Since(start).Milliseconds()))
+					l.Stamp(p, time.Now())
+					l.Check(p, time.Now(), timeout, false)
+					queue = append(queue, p)
+					number++
+				}
+			}
+			fill()
+			if len(queue) != test.first {
+				t.Errorf("%s: %d packets wait at the start, expected %d", test.name, len(queue), test.first)
+			}
+			var last, empty int
+			wait := time.Hour // the shortest one of the last 6 seconds
+			for i := 0; time.Since(start) < 30*time.Second; i++ {
+				time.Sleep(test.every)
+				bunch := test.bunch
+				if i%5 == 4 {
+					bunch = test.fifth
+				}
+				for left := range bunch {
+					if test.slow && left == bunch-1 {
+						time.Sleep(20 * time.Millisecond)
+					}
+					if len(queue) == 0 {
+						empty++
+						continue
+					}
+					p := queue[0]
+					queue = queue[1:]
+					l.Leaves(p, time.Now())
+					a := ack(binary.LittleEndian.Uint32(p[12:])+1, binary.LittleEndian.Uint32(p[12:]))
+					l.Received(a, time.Now())
+					if w := time.Duration(uint32(time.Since(start).Milliseconds())-binary.LittleEndian.Uint32(p[8:])) * time.Millisecond; time.Since(start) > 24*time.Second {
+						wait = min(wait, w)
+					}
+				}
+				fill()
+				last = len(queue)
+			}
+			if last < test.steady || last > 2*max(test.steady, test.fifth) || test.bunch < 16 && last > test.steady+1 {
+				t.Errorf("%s: %d packets wait in the end, expected %d", test.name, last, test.steady)
+			}
+			if limit := 3 * test.bunch; empty > limit && test.bunch == test.fifth {
+				t.Errorf("%s: %d queries have got nothing, expected at most %d", test.name, empty, limit)
+			}
+			if expected := min(23*time.Second, usualWindow*3/2*test.every/time.Duration((4*test.bunch+test.fifth)/5)); wait < expected-expected/3-test.every {
+				t.Errorf("%s: the client sees a wait of %v, expected %v", test.name, wait, expected)
+			}
+		})
+	}
+}
+
+// Small messages empty the line each time. That is no bunch, also soon after a download, so nothing waits, and the clients must not see a wait.
+func TestStampOfMessages(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		l, start, number := ForServer(usualWindow), time.Now(), uint32(0)
+		l.SetSegment(full)
+		send := func() (earlier time.Duration) {
+			p := data(number)
+			clock := uint32(time.Since(start).Milliseconds()) + 1_000_000
+			binary.LittleEndian.PutUint32(p[8:], clock)
+			if l.isFull() { // smux asks before each frame
+				t.Fatal("no room")
+			}
+			l.Taken(full)
+			l.Stamp(p, time.Now())
+			l.Check(p, time.Now(), timeout, false)
+			l.Leaves(p, time.Now())
+			l.Received(ack(number+1, number), time.Now())
+			number++
+			return time.Duration(clock-binary.LittleEndian.Uint32(p[8:])) * time.Millisecond
+		}
+		for when, prepare := range []func(){func() {}, func() {
+			for !l.isFull() { // a download, and then nothing more
+				l.Taken(full)
+			}
+			for range maxWaiting {
+				l.Check(data(number), time.Now(), timeout, false)
+				l.Leaves(data(number), time.Now())
+				l.Received(ack(number+1, number), time.Now())
+				number++
+			}
+			time.Sleep(time.Second)
+		}} {
+			prepare()
+			for i := range 100 {
+				if earlier := send(); earlier != 0 {
+					t.Fatalf("part %d, message %d: the client sees a wait of %v", when, i, earlier)
+				}
+				time.Sleep(100 * time.Millisecond)
+			}
+		}
+	})
+}
+
 // What the other side says can be wrong. It must not make us forget what has not left, nor cost time.
 func TestWrongConfirmations(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
@@ -415,7 +786,7 @@ func TestNext(t *testing.T) {
 }
 
 func TestIsLostOften(t *testing.T) {
-	l := ForServer()
+	l := ForServer(usualWindow)
 	now := time.Unix(1e9, 0)
 	p := data(0)
 	l.Check(p, now, time.Second, true)
@@ -474,7 +845,7 @@ func TestForServer(t *testing.T) {
 		{"the first one very soon, the others late", ms, func(int) time.Duration { return 300 * ms }, 0},
 	} {
 		synctest.Test(t, func(t *testing.T) {
-			l := &testLine{ForServer(), t, nil}
+			l := &testLine{ForServer(usualWindow), t, nil}
 			const before, segments = 3 * recent, 100
 			for number := range uint32(before) {
 				l.send(number, 1)
@@ -559,7 +930,7 @@ func TestMeasureIdleSession(t *testing.T) {
 // If a resolver is late at random, later segments overtake others all the time. At the server, none is lost for that reason.
 func TestLateAtRandom(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		l := &testLine{ForServer(), t, nil}
+		l := &testLine{ForServer(usualWindow), t, nil}
 		for number := range uint32(20) {
 			l.send(number, 1)
 			time.Sleep(time.Duration(300+number%7*100) * time.Millisecond)
@@ -592,7 +963,7 @@ func TestLateAtRandom(t *testing.T) {
 // its timeout.
 func TestHeldCopyWhenLineIsEmpty(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		l := &testLine{ForServer(), t, nil}
+		l := &testLine{ForServer(usualWindow), t, nil}
 		for number := range uint32(20) {
 			l.send(number, 1)
 			time.Sleep(time.Duration(100+number%5*200) * time.Millisecond) // so the wait for a confirmation is long
@@ -616,7 +987,7 @@ func TestHeldCopyWhenLineIsEmpty(t *testing.T) {
 // If KCP has passed on a copy while the first one waited, that copy was dropped. Then we have to look ourselves whether the first one has
 // arrived, once each time that it leaves.
 func TestLook(t *testing.T) {
-	for _, new := range []func() *Line{ForServer, func() *Line { return New(full) }} {
+	for _, new := range []func() *Line{func() *Line { return ForServer(usualWindow) }, func() *Line { return New(full) }} {
 		synctest.Test(t, func(t *testing.T) {
 			l := &testLine{new(), t, nil}
 			look := func(number uint32, expectedWait time.Duration, expected bool, when string) {
@@ -646,7 +1017,7 @@ func TestLook(t *testing.T) {
 // The server measures the time of a copy, too, and with the right one: the confirmation has the time that was written into it. The client
 // measures only what has left once.
 func TestMeasureCopies(t *testing.T) {
-	for name, new := range map[string]func() *Line{"server": ForServer, "client": func() *Line { return New(full) }} {
+	for name, new := range map[string]func() *Line{"server": func() *Line { return ForServer(usualWindow) }, "client": func() *Line { return New(full) }} {
 		synctest.Test(t, func(t *testing.T) {
 			l := &testLine{new(), t, nil}
 			at := func(p []byte, written uint32) []byte { binary.LittleEndian.PutUint32(p[8:], written); return p }
@@ -674,7 +1045,7 @@ func TestMeasureCopies(t *testing.T) {
 // short before, and still it must be measured. Otherwise, all segments get many copies from then on.
 func TestMeasureSlowConfirmations(t *testing.T) {
 	const slow = 3 * time.Second
-	l := ForServer()
+	l := ForServer(usualWindow)
 	start := time.Unix(1e9, 0)
 	written := func(p []byte, at time.Duration) []byte {
 		binary.LittleEndian.PutUint32(p[8:], uint32(at.Milliseconds()))
@@ -725,7 +1096,7 @@ func TestMeasureSlowConfirmations(t *testing.T) {
 // The server measures the first three copies and the last one, each on its own way.
 func TestMeasureFirstAndLastCopies(t *testing.T) {
 	for confirmed := uint32(1); confirmed <= 8; confirmed++ {
-		l, start := ForServer(), time.Unix(1e9, 0)
+		l, start := ForServer(usualWindow), time.Unix(1e9, 0)
 		at := func(p []byte, written uint32) []byte { binary.LittleEndian.PutUint32(p[8:], written); return p }
 		for way := range 2 { // both take 100 ms at first
 			l.LeavesBy(at(data(uint32(way)), 1), start, way)
@@ -751,7 +1122,7 @@ func TestMeasureFirstAndLastCopies(t *testing.T) {
 // Packets without data do not count as waiting: when one leaves, nobody says it.
 func TestWithoutData(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		l := &testLine{ForServer(), t, nil}
+		l := &testLine{ForServer(usualWindow), t, nil}
 		l.send(0, 1)
 		for range 2 * fewWaiting {
 			l.pass(allBefore(0), 0, false, "a packet without data")
