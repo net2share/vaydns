@@ -1,5 +1,48 @@
 # Changelog
 
+## [0.4.1](https://github.com/net2share/vaydns/compare/v0.4.0...v0.4.1) (2027-01-01)
+
+
+### Features
+
+* an exit code of its own for wrong settings ([#265](https://github.com/net2share/vaydns/issues/265)) ([1d677fa](https://github.com/net2share/vaydns/commit/1d677fa8cbf910d7afe5979838aaf12636bac0ad))
+* **client:** a limit of queries for each resolver ([#302](https://github.com/net2share/vaydns/issues/302)) ([28c05ea](https://github.com/net2share/vaydns/commit/28c05eacc5f632b8226f505f9c7df7047cc3a7a0))
+* **client:** say how each of several resolvers is doing ([#294](https://github.com/net2share/vaydns/issues/294)) ([17016fa](https://github.com/net2share/vaydns/commit/17016fa188048735f98c8a3abf139d205baeaa83))
+* **client:** use several resolvers together ([#279](https://github.com/net2share/vaydns/issues/279)) ([db94786](https://github.com/net2share/vaydns/commit/db94786159a26a2d9238621153544be71b4aa4fb))
+* connections survive two minutes without a resolver ([#307](https://github.com/net2share/vaydns/issues/307)) ([5969a25](https://github.com/net2share/vaydns/commit/5969a25313813de018ae226cbed98f37b3a38256))
+* **server:** check the settings without a start ([#270](https://github.com/net2share/vaydns/issues/270)) ([4d27c12](https://github.com/net2share/vaydns/commit/4d27c1227590f564961dd1e476325bb67bf77df4))
+* **server:** tell systemd when the server is ready ([#267](https://github.com/net2share/vaydns/issues/267)) ([d78883f](https://github.com/net2share/vaydns/commit/d78883f665c5755b8b46eb990c6ba1a545751150))
+
+
+### Bug Fixes
+
+* **client:** a full uplink rarely looks like a filter now ([#291](https://github.com/net2share/vaydns/issues/291)) ([d132167](https://github.com/net2share/vaydns/commit/d1321677ec1938d94404c4ce651fbc2299324f8f))
+* **client:** a slower second resolver no longer slows down uploads over UDP ([#298](https://github.com/net2share/vaydns/issues/298)) ([2a8fbab](https://github.com/net2share/vaydns/commit/2a8fbabfe2a35f3f3670e5927e7e532dba6476b1))
+* **client:** a TCP or DoT resolver that was slow for a moment is used again soon ([#297](https://github.com/net2share/vaydns/issues/297)) ([2ff91a6](https://github.com/net2share/vaydns/commit/2ff91a6ff1d81da46b8fec99ce3a6eb52d4ff20e))
+* **client:** close the first DoH connection also when its request is cancelled ([#274](https://github.com/net2share/vaydns/issues/274)) ([4f88ecc](https://github.com/net2share/vaydns/commit/4f88ecc29acd31cee1b0e2c945b6cd88776e3eee))
+* **client:** errors of a lost session always match net.ErrClosed ([#305](https://github.com/net2share/vaydns/issues/305)) ([6cfd4e2](https://github.com/net2share/vaydns/commit/6cfd4e2661d557f14d1db57bebe1ebc9d6d937c9))
+* **client:** resolvers that lose queries in bursts rest for seconds, not for minutes ([#283](https://github.com/net2share/vaydns/issues/283)) ([836544c](https://github.com/net2share/vaydns/commit/836544c58c8d6cd13f7bbcb1a635e9c94199739b))
+* **client:** transfers survive short outages more often ([#263](https://github.com/net2share/vaydns/issues/263)) ([8e5a407](https://github.com/net2share/vaydns/commit/8e5a407358ad159714697b56c34ceb499c22fd96))
+* **server:** a download beside an upload is no longer slow ([#293](https://github.com/net2share/vaydns/issues/293)) ([32a38b7](https://github.com/net2share/vaydns/commit/32a38b7efe90f5daaa8ea4afcd7411b4ecf9d469))
+* **server:** a packet that a filter drops no longer takes other data with it ([#292](https://github.com/net2share/vaydns/issues/292)) ([b457f13](https://github.com/net2share/vaydns/commit/b457f136eb92adcbb1b6f2589c95624d6f1acb1a))
+* **server:** a session goes on when its resolver for large responses fails ([#288](https://github.com/net2share/vaydns/issues/288)) ([032e3b5](https://github.com/net2share/vaydns/commit/032e3b555e438a74d78d43b2851b2103c1484149))
+* **server:** end all sessions with the server ([#273](https://github.com/net2share/vaydns/issues/273)) ([d3916dd](https://github.com/net2share/vaydns/commit/d3916dd29bb2421c0f231a5583ed451137a91c1d))
+* **server:** fast downloads through large resolvers that need TCP ([#289](https://github.com/net2share/vaydns/issues/289)) ([4a4d7da](https://github.com/net2share/vaydns/commit/4a4d7dabcc62342674ded801e4fa04c6ab85ad31))
+* **server:** repeated data gets through a filter for bytes with the types a and aaaa as well ([#296](https://github.com/net2share/vaydns/issues/296)) ([4392660](https://github.com/net2share/vaydns/commit/439266063d861f2bc796e2d50e542fa405f31d6f))
+* **server:** tell the resolvers of a client apart ([#259](https://github.com/net2share/vaydns/issues/259)) ([bf13c0b](https://github.com/net2share/vaydns/commit/bf13c0b9d6a179757ee9ded3ce6157a667033943))
+* transfers with a very large window ([#268](https://github.com/net2share/vaydns/issues/268)) ([97a263c](https://github.com/net2share/vaydns/commit/97a263c74836e82a60f51d11e448820115097b1f))
+
+
+### Performance Improvements
+
+* **client:** new connections beside uploads open much faster ([#277](https://github.com/net2share/vaydns/issues/277)) ([a0ef8df](https://github.com/net2share/vaydns/commit/a0ef8dfd53cf13b6a475d05488af508edf23f2aa))
+* **client:** shorter client IDs where a query has almost no room for data ([#299](https://github.com/net2share/vaydns/issues/299)) ([8f07ed3](https://github.com/net2share/vaydns/commit/8f07ed3f68e36ebf5227d3bdb405b5b6fb739a22))
+* **client:** websites open much faster beside downloads and uploads ([#287](https://github.com/net2share/vaydns/issues/287)) ([b12b6e9](https://github.com/net2share/vaydns/commit/b12b6e91fcdf9aaf26f05fa4498526a44585f467))
+* **server:** a third less work for each query ([#261](https://github.com/net2share/vaydns/issues/261)) ([761532a](https://github.com/net2share/vaydns/commit/761532aadf28b724ea0be586bd64c12609025eee))
+* **server:** send data once instead of again and again ([#285](https://github.com/net2share/vaydns/issues/285)) ([04ff831](https://github.com/net2share/vaydns/commit/04ff8318f2d2c3a81c256cc966002ff1ed3f61d0))
+* **server:** shorter line of waiting queries ([#262](https://github.com/net2share/vaydns/issues/262)) ([92eadbb](https://github.com/net2share/vaydns/commit/92eadbbffee74ce29fc6fffa8dd9fead0a169590))
+* **server:** small requests no longer wait behind a whole download ([#295](https://github.com/net2share/vaydns/issues/295)) ([d377f40](https://github.com/net2share/vaydns/commit/d377f40afa27d01e5b610ab60d2ddb7726fc695d))
+
 ## [0.4.0](https://github.com/net2share/vaydns/compare/v0.3.0...v0.4.0) (2026-12-30)
 
 
