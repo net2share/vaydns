@@ -279,7 +279,9 @@ also after a pause, an outage or a new session.
 After an outage, it can be more for a moment over DoH, DoT and TCP.
 A fraction is left out, and the most is 100000.
 Useful for resolvers that block clients above a limit.
-It is for all resolvers together.
+It is for all resolvers together; see
+.Fl rps-per-resolver
+for each one by itself.
 In our tests, Google stopped answering for a domain for about 15 minutes
 after about a minute with around 1,000 queries per second,
 from all users of the domain together.
@@ -290,6 +292,23 @@ The limit is for each client,
 so several busy clients need a smaller number.
 Below 5, even small requests can take many seconds or fail.
 0 means unlimited.
+Default:
+.Cm 0 .
+.
+.It Fl rps-per-resolver Ar N
+The same limit as
+.Fl rps ,
+but for each resolver by itself.
+If both are given, both count.
+Use it if one of several resolvers needs a limit:
+the others then get the rest,
+but each of them at most the same number.
+Each resolver flag counts as one,
+also if two belong to the same provider,
+or lead to the same address in different ways.
+Below 5, even small requests can take many seconds or fail
+if no other resolver works.
+0 means no limit of its own.
 Default:
 .Cm 0 .
 .

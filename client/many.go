@@ -198,8 +198,8 @@ type way struct {
 	err       error // why it is not open, or nil
 	renew     bool  // whether startRest has closed its connection
 
-	conn     *wayConn // nil while it is not open
-	filtered bool     // whether conn passes on only answers of the server
+	conn     *wayConn    // nil while it is not open
+	filtered atomic.Bool // whether conn passes on only answers of the server
 
 	asks    map[uint16]*ask // by the ID of the query, those that can still have an answer
 	waiting []*ask          // not overdue yet, the oldest first
@@ -307,6 +307,16 @@ type judgement struct {
 	limited    backOff // when it gets at most maxRate, see safeRate
 	maxRate    float64
 	allowance  bucket // of queries, for maxRate
+
+	limiter *RateLimiter // for Resolver.RPS, or nil
+	rps     float64      // that it is for
+}
+
+// limit makes the resolver get at most rps queries per second.
+func (j *judgement) limit(rps float64) {
+	if rps != j.rps {
+		j.limiter, j.rps = NewRateLimiter(rps), rps
+	}
 }
 
 // resolverMemory is what the connections of a tunnel to its Resolvers share. There can be two of
@@ -367,9 +377,13 @@ func (m *resolverMemory) forget() {
 func (m *resolverMemory) forgetOne(key resolverKey) {
 	old := m.judgements[key]
 	delete(m.judgements, key)
-	if time.Since(old.limited.until) < old.limited.duration {
+	isLimited := time.Since(old.limited.until) < old.limited.duration
+	if isLimited || old.limiter.isInUse(time.Now()) {
 		j := newJudgement()
-		j.limited, j.maxRate = old.limited, old.maxRate
+		if isLimited {
+			j.limited, j.maxRate = old.limited, old.maxRate
+		}
+		j.limiter, j.rps = old.limiter, old.rps // the resolver still remembers the last second
 		m.judgements[key] = j
 	}
 }
@@ -404,6 +418,9 @@ func (m *resolverMemory) set(list []Resolver) (conns []*manyConn, wasSet bool) {
 func sameSettings(a, b Resolver) bool {
 	x, y := reflect.ValueOf(a), reflect.ValueOf(b)
 	for i := range x.NumField() {
+		if x.Type().Field(i).Name == "RPS" { // see judgement.limit
+			continue
+		}
 		switch f, g := x.Field(i), y.Field(i); f.Kind() {
 		case reflect.Func, reflect.Interface:
 			if f.IsNil() != g.IsNil() {
@@ -584,7 +601,7 @@ func (w *way) isSilent(now time.Time) bool {
 // was silent has a limit. If the others got one as well, to be safe, a tunnel would be much slower
 // whenever one of its resolvers fails.
 func (w *way) isAllowed(now time.Time) bool {
-	if now.Before(w.limited.until) && w.allowance.fill(now, w.maxRate, w.maxRate/4) < 1 {
+	if w.limiter.leftNow(now) > 0 || now.Before(w.limited.until) && w.allowance.fill(now, w.maxRate, w.maxRate/4) < 1 {
 		return false
 	}
 	if w.refused < fewRefused || w.refused < mostRefused && !w.many.isTransfer(now) || !w.many.othersWork(w, now) {
@@ -618,11 +635,11 @@ func (c *manyConn) othersWork(w *way, now time.Time) bool {
 // another one could have got it, and after an outage, all of them would go out at once. The workers of a
 // UDPPacketConn can be busy without an answer that is still to come: they wait some time for a lost
 // one, and pause after several. And they are free again while a late answer is still to come. If there is
-// another one about as good for a query of this kind, each gets less than it would get alone.
+// another one about as good for a query of this kind, and not at its limit, each gets less than it would get alone.
 func (c *manyConn) hasRoom(w *way, long int, now time.Time) bool {
 	share := 1.0
 	if slices.ContainsFunc(c.ways, func(other *way) bool {
-		return other != w && other.works(now) && other.refused < fewRefused && other.cost(long, now) < alike*w.cost(long, now)
+		return other != w && other.works(now) && other.limiter.leftNow(now) == 0 && other.refused < fewRefused && other.cost(long, now) < alike*w.cost(long, now)
 	}) {
 		share = 0.75
 	}
@@ -792,7 +809,7 @@ func (c *manyConn) writeQuery(p []byte, hasData bool) (int, error) {
 		}
 		w.skipped++
 		switch {
-		case !c.mayLook(w, q.long, now):
+		case !c.mayLook(w, q.long, now), w.limiter.leftNow(now) > 0:
 		case first == nil:
 			first = w // the query itself has its place in the limit already
 			c.ask(w, q, now)
@@ -820,6 +837,14 @@ func (c *manyConn) fills() bool {
 	return w != nil && w.filling.on && w.conn != nil && overUDP(w.conn.PacketConn)
 }
 
+// add puts a query into the queue for send. If that is full, it is lost, as with too many in the queue of a single resolver.
+func (c *wayConn) add(p []byte) {
+	select {
+	case c.queries <- p:
+	default:
+	}
+}
+
 // ask sends q to w, which must have a connection. The caller holds mu.
 func (c *manyConn) ask(w *way, q *dnsQuery, now time.Time) {
 	a := &ask{dnsQuery: q, w: w, number: c.number, sent: now}
@@ -841,10 +866,14 @@ func (c *manyConn) ask(w *way, q *dnsQuery, now time.Time) {
 	if conn, ok := w.conn.PacketConn.(*TLSPacketConn); ok { // also if a late answer has ended the rest
 		conn.wake()
 	}
-	select {
-	case w.conn.queries <- q.p:
-	default: // It is lost, as with too many in the queue of a single resolver.
+	// Mostly, isAllowed has looked at the limit. But some queries cannot go to another one, and have to wait here.
+	if wait := w.limiter.reserve(); wait > 0 {
+		a.sent = now.Add(wait)
+		conn := w.conn
+		time.AfterFunc(wait, func() { conn.add(q.p) })
+		return
 	}
+	w.conn.add(q.p)
 }
 
 // due returns when the answer is overdue.
@@ -859,6 +888,13 @@ func (c *manyConn) due(a *ask) time.Time {
 		}
 	}
 	return held.Add(a.w.patience())
+}
+
+func earlier(a, b time.Time) time.Time {
+	if b.Before(a) {
+		return b
+	}
+	return a
 }
 
 // setTimer makes check run when the next answer is overdue. The caller holds mu.
@@ -879,7 +915,7 @@ func (c *manyConn) setTimer(now time.Time) {
 		latest := now.Add(time.Second) // the pause of a DoH resolver may be over
 		for _, w := range c.ways {
 			if w.isOpen() && !w.isAllowed(now) {
-				latest = now // plus checkPause
+				latest = earlier(latest, now.Add(w.limiter.leftNow(now))) // at least checkPause
 			}
 		}
 		if next.IsZero() || latest.Before(next) {
@@ -1123,7 +1159,7 @@ func (c *manyConn) whenAllowed(now time.Time, f func(now time.Time)) {
 func (c *manyConn) received(w *way, p []byte, isGood bool) {
 	good, size := isGood && len(p) >= 12 && p[3]&0xf == dns.RcodeNoError && p[6]|p[7] != 0, 0
 	if good {
-		size, good = c.answerSize(p, w.filtered)
+		size, good = c.answerSize(p, w.filtered.Load())
 	}
 	if len(p) < 2 {
 		return
@@ -1434,6 +1470,7 @@ func (c *manyConn) update() {
 		if keep[j] {
 			continue // it is there twice
 		}
+		j.limit(r.RPS)
 		keep[j] = true
 		if !slices.ContainsFunc(c.ways, func(w *way) bool { return w.judgement == j }) {
 			added = append(added, &way{judgement: j, condition: c.memory.conditions[i], many: c, resolver: r, name: r.name(), asks: make(map[uint16]*ask)})
@@ -1447,9 +1484,18 @@ func (c *manyConn) update() {
 			again = append(again, a.dnsQuery)
 		}
 		c.spare += float64(len(w.waiting)) // all of them go to others at once
+		// First the context, so that run does not take the end of the connection for a failure.
 		w.cancel()
+		if w.conn != nil {
+			w.conn.leave()
+		}
 		return true
 	})
+	for _, w := range c.ways { // RPS may be another one now
+		if w.conn != nil {
+			c.share(w)
+		}
+	}
 	if !c.retired && c.ctx.Err() == nil {
 		for _, w := range added {
 			var ctx context.Context
@@ -1547,6 +1593,7 @@ type wayConn struct {
 	net.PacketConn
 	addr     net.Addr
 	queries  chan []byte // for send
+	stopping sync.Once
 	closing  sync.Once
 	closed   chan struct{}
 	closeErr error
@@ -1554,11 +1601,18 @@ type wayConn struct {
 }
 
 func (c *wayConn) Close() error {
-	c.closing.Do(func() {
-		close(c.closed)
-		c.closeErr = c.PacketConn.Close()
-	})
+	c.stop()
+	c.closing.Do(func() { c.closeErr = c.PacketConn.Close() })
 	return c.closeErr
+}
+
+// stop makes send stop at once.
+func (c *wayConn) stop() { c.stopping.Do(func() { close(c.closed) }) }
+
+// leave is for a resolver that is not in the list any more: the transport stops at once as well. Close has to follow, or is under way.
+func (c *wayConn) leave() {
+	c.stop()
+	stopSending(c.PacketConn)
 }
 
 // send writes the queries to a resolver. WriteTo may wait, for example with QueueOverflowBlock, and must
@@ -1575,6 +1629,11 @@ func (c *manyConn) send(conn *wayConn) {
 		case <-passed:
 			c.signal() // there may be room again
 		case p := <-conn.queries:
+			select {
+			case <-conn.closed:
+				return
+			default:
+			}
 			_, err := conn.WriteTo(p, conn.addr)
 			switch {
 			case err == nil:
@@ -1602,7 +1661,8 @@ func (c *manyConn) networkError(what string, err error) {
 func (c *manyConn) use(w *way, conn *wayConn, err error) (hasAnswered bool) {
 	c.mu.Lock()
 	hasAnswered = !w.failed
-	w.conn, w.err, w.filtered = conn, err, false
+	w.conn, w.err = conn, err
+	w.filtered.Store(false)
 	switch {
 	case conn != nil:
 		c.share(w)
@@ -1631,11 +1691,16 @@ func (c *manyConn) use(w *way, conn *wayConn, err error) (hasAnswered bool) {
 }
 
 // share gives the transport of w what it needs from the layer above: an HTTPPacketConn the rate limit for its
-// copies, and a UDPPacketConn the filter with which it waits for an answer of the server after a forged one.
-// One from NewUDPPacketConn does not know what these look like. The caller holds mu.
+// copies, a TLSPacketConn whether it may make any, and a UDPPacketConn the filter with which it waits for an
+// answer of the server after a forged one. One from NewUDPPacketConn does not know what these look like. The
+// caller holds mu.
 func (c *manyConn) share(w *way) {
 	if doh, ok := w.conn.PacketConn.(*HTTPPacketConn); ok {
 		doh.limiter.Store(c.limiter)
+		doh.ownLimit.Store(w.limiter)
+	}
+	if conn, ok := w.conn.PacketConn.(*TLSPacketConn); ok {
+		conn.limit.setNoRepeats(c.limiter != nil || w.limiter != nil)
 	}
 	conn, ok := w.conn.PacketConn.(*UDPPacketConn)
 	if !ok || !conn.ignoreErrors {
@@ -1644,7 +1709,7 @@ func (c *manyConn) share(w *way) {
 	if isAnswer := c.o.isAnswer.Load(); isAnswer != nil && conn.isAnswer != c.o.isAnswer {
 		conn.isAnswer.Store(isAnswer)
 	}
-	w.filtered = conn.isAnswer == c.o.isAnswer
+	w.filtered.Store(conn.isAnswer == c.o.isAnswer)
 }
 
 // receive reads the answers of w until its connection fails or is closed.

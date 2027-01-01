@@ -274,7 +274,13 @@ func (c *UDPPacketConn) listen() (net.PacketConn, error) {
 		c.closeLate()
 		conn, err = c.open(c.ctx)
 	}
-	if err != nil && c.ctx.Err() == nil {
+	if c.isClosed() { // in the meantime
+		if err == nil {
+			conn.Close()
+		}
+		return nil, net.ErrClosed
+	}
+	if err != nil {
 		c.warn(err)
 	}
 	return conn, err
@@ -337,6 +343,15 @@ func (c *UDPPacketConn) Close() error {
 	c.cancel()
 	c.closeLate()
 	return err
+}
+
+func (c *UDPPacketConn) isClosed() bool {
+	select {
+	case <-c.Closed():
+		return true
+	default:
+		return false
+	}
 }
 
 // recv reads the response to a query, sets answered and queues the response for

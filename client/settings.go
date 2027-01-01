@@ -289,8 +289,11 @@ func (t *Tunnel) resolvers() []Resolver {
 }
 
 func (r Resolver) warnings() (list []string) {
+	if r.RPS > 0 && r.RPS < 5 {
+		list = append(list, fmt.Sprintf("Resolver.RPS (%g) is very low: with no other resolver, even small requests can take many seconds or fail", r.RPS))
+	}
 	if r.ResolverType != ResolverTypeUDP {
-		return nil
+		return list
 	}
 	if n := r.UDPQueriesPerSocket; r.UDPSharedSocket && n != 0 && n != 1 && n != DefaultUDPQueriesPerSocket {
 		list = append(list, "UDPQueriesPerSocket has no effect with UDPSharedSocket")
@@ -316,12 +319,21 @@ func (t *Tunnel) logSettings(logf func(format string, args ...any)) {
 	if !ts.findsIDSize(ts.Addr) {
 		idSize = fmt.Sprint(ts.wireConfig(ts.Addr).ClientIDSize)
 	}
-	rps := ts.RPS
-	if !(rps > 0) { // also NaN
-		rps = 0
+	limit := func(rps float64) string {
+		if !(rps > 0) { // also NaN
+			rps = 0
+		}
+		return fmt.Sprintf("%g", rps)
 	}
-	line := fmt.Sprintf("settings: RecordType=%s DnsttCompat=%t ClientIDSize=%s MaxQnameLen=%d MaxNumLabels=%d RPS=%g",
-		recordType, ts.DnsttCompat, idSize, ts.effectiveMaxQnameLen(), max(ts.MaxNumLabels, 0), rps)
+	var limits []string // one for all resolvers, if it is the same
+	for _, r := range t.resolvers() {
+		limits = append(limits, limit(r.RPS))
+	}
+	if len(slices.Compact(slices.Clone(limits))) == 1 {
+		limits = limits[:1]
+	}
+	line := fmt.Sprintf("settings: RecordType=%s DnsttCompat=%t ClientIDSize=%s MaxQnameLen=%d MaxNumLabels=%d RPS=%s Resolver.RPS=%s",
+		recordType, ts.DnsttCompat, idSize, ts.effectiveMaxQnameLen(), max(ts.MaxNumLabels, 0), limit(ts.RPS), strings.Join(limits, ","))
 	line += fmt.Sprintf(" IdleTimeout=%v KeepAlive=%v OpenStreamTimeout=%v MaxStreams=%d ReconnectMinDelay=%v ReconnectMaxDelay=%v SessionCheckInterval=%v HandshakeTimeout=%v",
 		t.effectiveIdleTimeout(), t.effectiveKeepAlive(), t.OpenStreamTimeout, max(t.MaxStreams, 0), t.ReconnectMinDelay, t.effectiveReconnectMaxDelay(), t.SessionCheckInterval, t.HandshakeTimeout)
 	line += fmt.Sprintf(" PacketQueueSize=%d KCPWindowSize=%d QueueOverflowMode=%s",

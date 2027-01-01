@@ -102,10 +102,10 @@ func TestRateLimiterClosed(t *testing.T) {
 		c := &DNSPacketConn{
 			addr:            addr,
 			current:         new(dnsTransport),
-			rateLimiter:     NewRateLimiter(0.001),
 			QueuePacketConn: turbotunnel.NewQueuePacketConn(addr, 0, 8, ""),
 		}
-		c.rateLimiter.Wait() // the next query may pass in 1000 s
+		c.rateLimiter.Store(NewRateLimiter(0.001))
+		c.rateLimiter.Load().Wait() // the next query may pass in 1000 s
 		c.WriteTo([]byte{0}, addr)
 		done := make(chan struct{})
 		go func() { c.sendLoop(); close(done) }()

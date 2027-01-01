@@ -58,7 +58,7 @@ func (r Resolver) checkFields() error {
 	if r.Open != nil {
 		fields := reflect.ValueOf(r)
 		for i := range fields.NumField() {
-			if name := fields.Type().Field(i).Name; name != "Open" && !fields.Field(i).IsZero() {
+			if name := fields.Type().Field(i).Name; name != "Open" && name != "RPS" && !fields.Field(i).IsZero() {
 				return fmt.Errorf("%s has no effect with Open, which replaces the whole resolver; use client.Resolver{Open: ...}, not NewResolver", name)
 			}
 		}
@@ -223,10 +223,14 @@ type connectOptions struct {
 	fingerprints func(addr, spec string, log logger) (*fingerprintList, error)
 	tcpLimit     func(r Resolver) *tcpLimit
 	opened       *openedResolvers // by the Open that has this in its context
+	rps          float64          // the RPS beside that Open
 }
 
 // limitFor returns the tcpLimit for r, a new one outside of a tunnel.
 func (o connectOptions) limitFor(r Resolver) *tcpLimit {
+	if o.opened != nil {
+		r.RPS = o.rps
+	}
 	if o.tcpLimit == nil {
 		return r.newTCPLimit()
 	}

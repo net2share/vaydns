@@ -1051,8 +1051,9 @@ func TestLimitCopiesAfterReset(t *testing.T) {
 		l := newLine(t, &lineResolver{rtt: 50 * time.Millisecond})
 		defer l.Close()
 		limiter := NewRateLimiter(20)
-		c := &DNSPacketConn{rateLimiter: limiter, current: new(dnsTransport), replaced: make(chan struct{}), forgedStats: new(ForgedStats),
+		c := &DNSPacketConn{current: new(dnsTransport), replaced: make(chan struct{}), forgedStats: new(ForgedStats),
 			QueuePacketConn: turbotunnel.NewQueuePacketConn(turbotunnel.DummyAddr{}, 0, 0, "")}
+		c.rateLimiter.Store(limiter)
 		c.replace(l.manyConn, turbotunnel.DummyAddr{}, nil)
 		if l.limiter != limiter {
 			t.Error("the copies have no limit")

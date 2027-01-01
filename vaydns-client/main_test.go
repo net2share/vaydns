@@ -168,6 +168,7 @@ func TestStart(t *testing.T) {
 		{"-dnstt-compat -max-qname-len 0", "effective MTU 133"},
 		{"-dnstt-compat -record-type a", "ignoring -record-type a"},
 		{"-rps 4", "-rps (4) is very low"},
+		{"-rps-per-resolver 4", "-rps-per-resolver (4) is very low"},
 		{"-udp-accept-errors", "-udp-accept-errors turns the filter"},
 		{"-udp-shared-socket -udp-queries-per-socket 10", "-udp-queries-per-socket has no effect with -udp-shared-socket"},
 		{"-udp-shared-socket -udp-queries-per-socket -1", "-udp-queries-per-socket has no effect with -udp-shared-socket"},

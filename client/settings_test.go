@@ -43,6 +43,10 @@ func withSettings(tunnel *Tunnel) *Tunnel {
 // set sets the field of the tunnel, its Resolver or its TunnelServer with this name.
 func set(t *testing.T, tunnel *Tunnel, name string, value any) {
 	t.Helper()
+	if name == "Resolver.RPS" { // TunnelServer has one, too
+		tunnel.Resolver.RPS = value.(float64)
+		return
+	}
 	if name == "Addr" {
 		domain, err := dns.ParseName(value.(string))
 		if err != nil {
@@ -50,7 +54,7 @@ func set(t *testing.T, tunnel *Tunnel, name string, value any) {
 		}
 		value = domain
 	}
-	for _, s := range []any{&tunnel.Resolver, &tunnel.TunnelServer, tunnel} {
+	for _, s := range []any{&tunnel.TunnelServer, &tunnel.Resolver, tunnel} {
 		if field := reflect.ValueOf(s).Elem().FieldByName(name); field.IsValid() {
 			field.Set(reflect.ValueOf(value).Convert(field.Type()))
 			return
@@ -275,6 +279,7 @@ func TestSettingsNegative(t *testing.T) {
 		"MaxQnameLen":       func(t *Tunnel) { t.TunnelServer.MaxQnameLen = -1 },
 		"MaxNumLabels":      func(t *Tunnel) { t.TunnelServer.MaxNumLabels = -1 },
 		"RPS":               func(t *Tunnel) { t.TunnelServer.RPS = -1 },
+		"Resolver.RPS":      func(t *Tunnel) { t.Resolver.RPS = -1 },
 		"RPS NaN":           func(t *Tunnel) { t.TunnelServer.RPS = math.NaN() },
 		"MaxStreams":        func(t *Tunnel) { t.MaxStreams = -1 },
 		"PacketQueueSize":   func(t *Tunnel) { t.PacketQueueSize = -1 },
@@ -540,6 +545,7 @@ func TestSettingsWarnings(t *testing.T) {
 		{map[string]any{"DnsttCompat": true, "RecordType": "cname"}, []string{"ignoring RecordType cname"}},
 		{map[string]any{"DnsttCompat": true, "RecordType": "cnmae"}, []string{"ignoring RecordType cnmae"}},
 		{map[string]any{"RPS": 4.5}, []string{"RPS (4.5) is very low"}},
+		{map[string]any{"Resolver.RPS": 4.5}, []string{"Resolver.RPS (4.5) is very low"}},
 		{map[string]any{"KCPWindowSize": 512}, nil},
 		{map[string]any{"KCPWindowSize": 513, "QueueOverflowMode": "block"}, nil}, // the packets wait
 		{map[string]any{"KCPWindowSize": 513}, []string{"KCPWindowSize (513) is more than PacketQueueSize (512)"}},

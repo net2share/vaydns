@@ -110,6 +110,7 @@ Lower values make uploads slower, but work with more resolvers, see [Resolvers t
 | Flag               | Description                                                | Default         |
 | ------------------ | ---------------------------------------------------------- | --------------- |
 | `-rps N`           | Rate limit outgoing DNS queries per second (0 = unlimited), for all resolvers together, see [below](#limiting-the-queries) | `0`             |
+| `-rps-per-resolver N` | The same limit for each resolver by itself (0 = none of its own). With `-rps`, both count. | `0`             |
 | `-dnstt-compat`    | [Deprecated](upgrading.md#moving-to-v05). Use original dnstt wire format (8-byte ClientID, padding prefixes). Also changes some defaults, see [dnstt compatibility](upgrading.md#what--dnstt-compat-changes). | `false`         |
 | `-clientid-size N` | [Deprecated](upgrading.md#moving-to-v05), but works as before in v0.4. ClientID size in bytes. Normally, leave it out: `0` means 4, or 2 if the server does not understand 4, as before v0.3.0 (see [Client IDs](upgrading.md#client-ids)). No effect with `-dnstt-compat`. | `0`             |
 | `-record-type TYPE` | DNS record type for downstream data: `txt`, `null`, `cname`, `a`, `aaaa`, `mx`, `ns`, `srv`, `caa`, `private`, `https`, `ptr`, or a number from `65280` to `65534`. Servers since v0.4.0 answer all of them, unless they have a `-record-type` of their own. Older ones answer only one. See [Record types](resolvers.md#record-types). | `txt`           |
@@ -122,6 +123,8 @@ Lower values make uploads slower, but work with more resolvers, see [Resolvers t
 With `-rps N`, the queries go out evenly, with no more than about N in any second, also after a pause, an outage or a new session. After an outage, it can be more for a moment over DoH, DoT and TCP. A fraction is left out, and the most is 100000. Below 5, even small requests can take many seconds or fail.
 
 It is for resolvers that block clients above a limit, or stop answering for a domain, see [Limits of public resolvers](resolvers.md#limits-of-public-resolvers).
+
+`-rps` is for all resolvers together, and `-rps-per-resolver` for each one by itself, with the same number for all. Both count, so with a single resolver, the lower one does. Take `-rps-per-resolver` if one of several resolvers needs a limit: the others then get the rest, but each of them at most the same number. Each resolver flag counts as one, also if two belong to the same provider, or lead to the same address in different ways. Below 5, even small requests can take many seconds or fail if no other resolver works. The Go library can also set [a different number for each](client-library.md#several-resolvers), or a limit for only one of them. With several resolvers, the client also slows down one by itself, with or without a limit, if it was silent after too many queries, see [Several resolvers](resolvers.md#several-resolvers).
 
 ## TLS fingerprinting
 
