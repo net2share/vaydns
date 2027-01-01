@@ -882,13 +882,12 @@ func TestOutageDialServe(t *testing.T) {
 						defer conn.Close()
 						return echo(conn) == nil
 					})
+					// OnState runs beside Dial, so it can be a moment later.
+					waitFor(t, "the second session in OnState", func() bool { return s.count(client.StateConnected) >= 2 })
 					for i, got := range s.all() {
 						if (got.state == client.StateConnected) != (got.err == nil) {
 							t.Errorf("state %d: %v", i, got)
 						}
-					}
-					if n := s.count(client.StateConnected); n < 2 {
-						t.Errorf("%d sessions", n)
 					}
 				})
 			}
