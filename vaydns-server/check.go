@@ -203,7 +203,8 @@ func queryBytes(octets int, wireConfig turbotunnel.WireConfig) int {
 	return 0
 }
 
-// checkFormatter lets only errors into the log, and collects the warnings.
+// checkFormatter lets only errors into the log, and collects the warnings. It is only for one goroutine: logrus calls a
+// formatter without a lock.
 type checkFormatter struct {
 	log.Formatter
 	warnings []string
