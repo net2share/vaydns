@@ -389,6 +389,10 @@ func (r *resetting) use(o *opening) {
 	l.tr = tr
 	l.mu.Unlock()
 	r.s.live.datagrams.Store(overUDP(o.tr.resolverConn)) // Open may return another type each time
+	if leaves {
+		// The limit of the field Resolver goes with it.
+		tr.dnsPacketConn.rateLimiter.Store(l.settings.rateLimiter())
+	}
 	tr.dnsPacketConn.replace(o.tr.resolverConn, o.tr.remoteAddr, r.known)
 	old = transport{resolverConn: old.resolverConn, cancel: old.cancel}
 	if leaves { // no query that is still in its queue may be sent
