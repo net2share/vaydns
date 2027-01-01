@@ -283,6 +283,27 @@ func TestLostInQueue(t *testing.T) {
 	})
 }
 
+// What goes before the line stays when the queue is thrown away.
+func TestQueueIsGone(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		l := newTestLine(t)
+		l.send(0, 4)
+		l.ToFront(data(0))
+		l.ToFront(data(1))
+		l.Leaves(data(0), time.Now())
+		time.Sleep(time.Second)
+		l.queue = [][]byte{data(1)}
+		l.pass(data(4), 0, false, "a new segment")
+		l.pass(data(4), 0, true, "a copy of one in the queue")
+		l.queue = l.queue[:1]
+		l.QueueIsGone()
+		l.pass(data(0), 0, false, "a copy of one that has left")
+		l.pass(data(1), 0, true, "a copy of one before the line")
+		l.pass(data(4), 0, false, "a copy of one that was in the queue")
+		l.pass(data(4), 0, true, "its second copy")
+	})
+}
+
 // The first packets can leave while KCP still gets the data, so it has to be counted before. What is not taken does not count.
 func TestCountIsExact(t *testing.T) {
 	l := newTestLine(t)
