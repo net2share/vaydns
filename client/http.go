@@ -449,6 +449,7 @@ type HTTPPacketConn struct {
 	freed     chan struct{}
 	taken     chan struct{}               // for waitForRoom
 	limiter   atomic.Pointer[RateLimiter] // of the DNSPacketConn, for the copies of probe
+	ownLimit  atomic.Pointer[RateLimiter] // the same for Resolver.RPS, if there are several resolvers
 
 	// These are for attempts to replace conns that have died, see probe.
 	// connsLock protects them as well.
@@ -619,7 +620,7 @@ func (c *HTTPPacketConn) send(conn *dohConn, p []byte) (int, error) {
 	start := time.Now()
 	resp, err := conn.client.Do(req)
 	if err != nil {
-		if now := time.Now(); now.Sub(start) < quickAnswer {
+		if now := time.Now(); now.Sub(start) < quickAnswer && c.requests.Err() == nil { // else it was Close
 			// Some resolvers close the connection above a limit.
 			c.limit.answered(now, failure)
 		}
@@ -1040,6 +1041,7 @@ func (c *HTTPPacketConn) sendLoop() {
 			}
 			if attempt := c.probe(conn != nil); attempt != nil {
 				c.limiter.Load().wait(closed) // the copy is one query more
+				c.ownLimit.Load().wait(closed)
 				attempt.underWay++
 				c.running.Add(1)
 				go c.exchange(attempt, false, p)

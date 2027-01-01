@@ -113,6 +113,9 @@ var Settings = []Setting{
 	{fields{"RPS": -1.0}, args("-rps -1"), "", Everywhere},
 	{fields{"RPS": math.NaN()}, args("-rps NaN"), "", Everywhere},
 	{fields{"RPS": math.Inf(1)}, args("-rps Inf"), "", Everywhere},
+	{fields{"Resolver.RPS": -1.0}, args("-rps-per-resolver -1"), "", Everywhere},
+	{fields{"Resolver.RPS": math.NaN()}, args("-rps-per-resolver NaN"), "", Everywhere},
+	{fields{"Resolver.RPS": math.Inf(1)}, args("-rps-per-resolver Inf"), "", Everywhere},
 
 	{fields{"Addr": " t.example.com"}, []string{"-domain", " t.example.com"}, "the domain has a space at one end", Everywhere},
 	{fields{"Addr": "t.example.com\n"}, []string{"-domain", "t.example.com\n"}, "the domain has a space at one end", Everywhere},

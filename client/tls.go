@@ -1242,6 +1242,9 @@ func (c *TLSPacketConn) write(conn *tcpConn, recvDone <-chan struct{}) error {
 			return nil
 		case p = <-conn.queue:
 		}
+		if c.isClosed() {
+			return nil
+		}
 		select { // It may have ended in the meantime. Then p goes another way, see sendAgain.
 		case <-recvDone:
 			c.connMu.Lock()

@@ -104,6 +104,38 @@ func (q *queryRate) limiter(rps float64) *RateLimiter {
 	return q.current
 }
 
+// lowerLimit returns the lower one of two limits. As for NewRateLimiter, one that is not a positive number is none.
+func lowerLimit(a, b float64) float64 {
+	switch {
+	case !(a > 0): // also for NaN
+		return b
+	case !(b > 0):
+		return a
+	}
+	return min(a, b)
+}
+
+// leftNow is left without a query that passes. It is 0 for a nil receiver.
+func (rl *RateLimiter) leftNow(now time.Time) time.Duration {
+	if rl == nil {
+		return 0
+	}
+	rl.mu.Lock()
+	defer rl.mu.Unlock()
+	return max(rl.left(now), 0)
+}
+
+// isInUse returns whether a query has passed within the window, so that the limit still counts.
+func (rl *RateLimiter) isInUse(now time.Time) bool {
+	if rl == nil {
+		return false
+	}
+	rl.mu.Lock()
+	defer rl.mu.Unlock()
+	last := rl.sent[(rl.next+len(rl.sent)-1)%len(rl.sent)]
+	return now.Sub(last) < rl.window
+}
+
 // maxRPS limits the memory of a RateLimiter, which is 24 bytes for each query of a second.
 const maxRPS = 100_000
 
@@ -285,7 +317,7 @@ type DNSPacketConn struct {
 	// acksWait gets a value when there are acknowledgements in the ackList of live.
 	acksWait chan struct{}
 	// rateLimiter throttles outgoing DNS queries (nil = unlimited).
-	rateLimiter *RateLimiter
+	rateLimiter atomic.Pointer[RateLimiter]
 	// maxQnameLen is the maximum total QNAME length in wire format (0 = 253 per RFC).
 	maxQnameLen int
 	// maxNumLabels is the maximum number of data labels (0 = unlimited).
@@ -371,7 +403,6 @@ func newDNSPacketConn(transport net.PacketConn, addr net.Addr, domain dns.Name, 
 		drops:           overflowMode != turbotunnel.QueueOverflowBlock,
 		urgent:          make(chan []byte, 1),
 		acksWait:        make(chan struct{}, 1),
-		rateLimiter:     rateLimiter,
 		maxQnameLen:     maxQnameLen,
 		maxNumLabels:    maxNumLabels,
 		forgedStats:     forgedStats,
@@ -381,6 +412,7 @@ func newDNSPacketConn(transport net.PacketConn, addr net.Addr, domain dns.Name, 
 		replaced:        make(chan struct{}),
 		QueuePacketConn: turbotunnel.NewQueuePacketConn(clientID, 0, queueSize, overflowMode),
 	}
+	c.rateLimiter.Store(rateLimiter)
 	c.shareLimiter(transport)
 	go c.receive(c.current)
 	go c.sendLoop()
@@ -399,7 +431,7 @@ func (c *DNSPacketConn) receive(tr *dnsTransport) {
 // failed reports an error of tr, unless tr has been replaced or c is closed.
 func (c *DNSPacketConn) failed(tr *dnsTransport, what string, err error) {
 	c.currentLock.Lock()
-	report := tr == c.current
+	report := tr == c.current && !tr.left.Load()
 	select {
 	case <-c.QueuePacketConn.Closed():
 		report = false
@@ -439,16 +471,36 @@ func (c *DNSPacketConn) replace(transport net.PacketConn, addr net.Addr, known *
 func (c *DNSPacketConn) shareLimiter(transport net.PacketConn) {
 	switch transport := transport.(type) {
 	case *HTTPPacketConn:
-		transport.limiter.Store(c.rateLimiter)
+		transport.limiter.Store(c.rateLimiter.Load())
 	case *manyConn:
-		transport.useFor(c.rateLimiter)
+		transport.useFor(c.rateLimiter.Load())
 	}
 }
 
-// leave sends nothing more over the current transport. The next one replaces it soon.
+// leave sends nothing more over the current transport, and also stops what waits in it. The next one replaces it soon.
 func (c *DNSPacketConn) leave() {
 	tr, _ := c.currentTransport()
 	tr.left.Store(true)
+	if stopSending(tr.PacketConn) {
+		go tr.PacketConn.Close()
+	}
+}
+
+// stopSending makes a transport of ours send nothing more, also not what waits in it. It returns whether it is one with a queue. Requests to a
+// DoH resolver that are under way go on: many that are cut off at once look like an attack, and it may come back. Close can take long or call
+// the program, so it has to follow in another goroutine. One of ours in an Open only stops then.
+func stopSending(conn net.PacketConn) bool {
+	switch conn := conn.(type) {
+	case *UDPPacketConn:
+		conn.QueuePacketConn.Close()
+	case *TLSPacketConn:
+		conn.QueuePacketConn.Close()
+	case *HTTPPacketConn:
+		conn.QueuePacketConn.Close()
+	default:
+		return false
+	}
+	return true
 }
 
 // sendFirst sends p before the packets in the queue, however full that is, and does not
@@ -1019,7 +1071,7 @@ func (c *DNSPacketConn) fill(buf *bytes.Buffer, size int) {
 // does not return errors: if they last, send has them as well.
 func (c *DNSPacketConn) sendAs(id turbotunnel.ClientID, transport net.PacketConn, p []byte, addr net.Addr) {
 	closed := c.QueuePacketConn.Closed()
-	c.rateLimiter.wait(closed)
+	c.rateLimiter.Load().wait(closed)
 	select {
 	case <-closed:
 		return
@@ -1100,7 +1152,7 @@ func (c *DNSPacketConn) sendLoop() {
 	others := 0 // how many packets have left since the last one with only acknowledgements
 	for {
 		c.waitForRoom()
-		c.rateLimiter.ready(closed) // so that we choose what to send as late as possible
+		c.rateLimiter.Load().ready(closed) // so that we choose what to send as late as possible
 		var p []byte
 		pollTimerExpired := false
 		// The search comes first: with a low rate limit, KCP repeats packets
@@ -1212,7 +1264,7 @@ func (c *DNSPacketConn) sendLoop() {
 		// Unlike in the server, in the client we assume that because
 		// the data capacity of queries is so limited, it's not worth
 		// trying to send more than one packet per query.
-		c.rateLimiter.wait(closed)
+		c.rateLimiter.Load().wait(closed)
 		select {
 		case <-closed:
 			return

@@ -266,8 +266,15 @@ func TestSetResolversLeavesOld(t *testing.T) {
 			if err := tunnel.SetResolvers([]client.Resolver{refused}); err != nil {
 				t.Fatal(err)
 			}
-			time.Sleep(50 * time.Millisecond) // for what was sent before
+			// What was sent before can still arrive, on a slow computer also later. TestNothingAfterLeave in client is about that.
 			n := f.overUDP.Load()
+			for range 20 {
+				before := n
+				time.Sleep(500 * time.Millisecond)
+				if n = f.overUDP.Load(); n == before {
+					break
+				}
+			}
 			time.Sleep(4 * time.Second)
 			if n = f.overUDP.Load() - n; n > 0 {
 				t.Errorf("the old resolver got %d queries", n)
@@ -626,4 +633,27 @@ func TestResetSeveral(t *testing.T) {
 	onlyFirstSession(t, states)
 	tunnel.Close()
 	waitFor(t, "the end of all connections", func() bool { return network.open.Load() == 0 })
+}
+
+// After SetResolvers, the limit of the field Resolver does not count any more, also in the same session.
+func TestLimitOfResolverBeforeList(t *testing.T) {
+	server, pubkey := newEchoServer(t)
+	first, next := newFront(t, server), newFront(t, server)
+	tunnel := newClientWith(t, pubkey)
+	tunnel.Resolver = first.udp
+	tunnel.Resolver.RPS = 20
+	conn := dialWith(t, tunnel)
+	if err := echo(conn); err != nil {
+		t.Fatal(err)
+	}
+	if err := tunnel.SetResolvers([]client.Resolver{next.udp}); err != nil {
+		t.Fatal(err)
+	}
+	go conn.Write(make([]byte, 1<<20))
+	go io.Copy(io.Discard, conn)
+	for end := time.Now().Add(20 * time.Second); next.overUDP.Load() < 1000; time.Sleep(50 * time.Millisecond) {
+		if time.Now().After(end) {
+			t.Fatalf("only %d queries in 20 s", next.overUDP.Load())
+		}
+	}
 }

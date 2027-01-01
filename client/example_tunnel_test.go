@@ -368,6 +368,7 @@ func ExampleTunnel_settings() {
 	r.UDPSharedSocket = true              // single socket mode
 	r.UDPQueriesPerSocket = 10            // queries from one socket and source port (0 = 5, -1 = keep the socket)
 	r.UDPTimeout = 500 * time.Millisecond // per-query timeout
+	r.RPS = 700                           // most queries per second to this resolver (0 = no limit of its own), see "Several resolvers"
 	r.UDPAcceptErrors = true              // accept the first response, also an error or an empty one (disables forged filtering)
 
 	// Tunnel server options

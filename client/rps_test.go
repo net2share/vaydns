@@ -2,6 +2,8 @@ package client
 
 import (
 	"bytes"
+	"context"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -9,6 +11,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -67,7 +70,7 @@ func TestOneRateLimiterForAllSessions(t *testing.T) {
 			resolver := newRecordingResolver()
 			tr := &transport{resolverConn: resolver, remoteAddr: turbotunnel.DummyAddr{}, isAnswer: new(answerFilter)}
 			of.openDNS(tr, dns.Name{[]byte("t"), []byte("example")})
-			limiters = append(limiters, tr.dnsPacketConn.rateLimiter)
+			limiters = append(limiters, tr.dnsPacketConn.rateLimiter.Load())
 			tr.dnsPacketConn.Close()
 			close(resolver.answers)
 		}
@@ -169,8 +172,10 @@ func TestRateLimitedTransportHoldsBack(t *testing.T) {
 					t.Fatal(err)
 				}
 				defer next.Close()
-				(&DNSPacketConn{rateLimiter: conn.rateLimiter}).shareLimiter(next)
-				if doh.limiter.Load() != conn.rateLimiter || next.limiter.Load() != conn.rateLimiter {
+				limiter, other := conn.rateLimiter.Load(), new(DNSPacketConn)
+				other.rateLimiter.Store(limiter)
+				other.shareLimiter(next)
+				if doh.limiter.Load() != limiter || next.limiter.Load() != limiter {
 					t.Error("the transport does not have the rate limiter")
 				}
 			}
@@ -193,8 +198,234 @@ func TestRateLimitedTransportHoldsBack(t *testing.T) {
 	}
 }
 
+// When a resolver is left, nothing more goes out: not what waits in a transport, and not what a worker has taken already, but cannot send
+// yet. Only DoH requests that are under way go on. That is so for the field Resolver, see leave, and for one that is not in the list any more.
+func TestNothingAfterLeave(t *testing.T) {
+	for _, resolverType := range []ResolverType{ResolverTypeUDP, ResolverTypeTCP, ResolverTypeDOH, "Open"} {
+		t.Run(string(resolverType)+" alone", func(t *testing.T) { testNothingAfterLeave(t, resolverType, false) })
+		t.Run(string(resolverType)+" in a list", func(t *testing.T) { testNothingAfterLeave(t, resolverType, true) })
+	}
+}
+
+func testNothingAfterLeave(t *testing.T, resolverType ResolverType, inList bool) {
+	var queries, held atomic.Int32
+	release := make(chan struct{})
+	hold := func() { held.Add(1); <-release }
+	expected, allowed := int32(1), int32(0) // how many are held back, and how many may leave
+	r := Resolver{ResolverType: resolverType}
+	switch resolverType {
+	case ResolverTypeUDP: // each worker opens a socket
+		udp, err := net.ListenPacket("udp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { udp.Close() })
+		go func() {
+			for p := make([]byte, 4096); ; queries.Add(1) {
+				if _, _, err := udp.ReadFrom(p); err != nil {
+					return
+				}
+			}
+		}()
+		r.ResolverAddr, r.UDPWorkers, expected = udp.LocalAddr().String(), 20, 20
+		r.DialerControl = func(string, string, syscall.RawConn) error { hold(); return nil }
+	case ResolverTypeTCP: // the others wait behind the first one, which is in a Write already
+		allowed = 1
+		r.ResolverAddr = dotServer(t, func(_ int, conn *net.TCPConn) {
+			for ; ; queries.Add(1) {
+				if _, err := readMessage(conn); err != nil {
+					return
+				}
+			}
+		})
+		r.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+			conn, err := new(net.Dialer).DialContext(ctx, network, addr)
+			return heldConn{conn, hold, t.Context()}, err
+		}
+	case ResolverTypeDOH: // the requests wait for a connection
+		r.ResolverAddr = newDoHServer(t, "http", func(w http.ResponseWriter, _ *http.Request) { queries.Add(1); answer(w) }).URL
+		r.Fingerprints = noFingerprint
+		r.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+			hold()
+			return new(net.Dialer).DialContext(context.WithoutCancel(ctx), network, addr)
+		}
+	default: // as with TCP
+		allowed = 1
+		r = Resolver{Open: func(context.Context) (net.PacketConn, error) {
+			return heldPacketConn{turbotunnel.NewQueuePacketConn(turbotunnel.DummyAddr{}, 0, 0, ""), hold, &queries, t.Context()}, nil
+		}}
+	}
+
+	o := connectOptions{window: 256, forgedStats: new(ForgedStats), isAnswer: new(answerFilter)}
+	var transport net.PacketConn
+	var addr net.Addr = turbotunnel.DummyAddr{}
+	var err error
+	memory := new(resolverMemory)
+	if inList {
+		memory.set([]Resolver{r})
+		transport, err = openMany(t.Context(), memory, "t.example.com", o, false)
+	} else {
+		transport, addr, err = r.connect(t.Context(), o)
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	conn := NewDNSPacketConn(transport, addr, testDomain(t), nil, 0, 0, turbotunnel.WireConfig{ClientIDSize: 4}, new(ForgedStats), dns.RRTypeTXT, 100, turbotunnel.QueueOverflowDrop)
+	defer conn.Close()
+	for range 50 {
+		conn.WriteTo([]byte("waits"), addr)
+	}
+	eventually(t, "too few queries are held back", func() bool { return held.Load() >= expected })
+	time.Sleep(50 * time.Millisecond) // more of them come into the transport
+	many, _ := transport.(*manyConn)
+	if many != nil {
+		transport = many.ways[0].conn.PacketConn
+	}
+	doh, _ := transport.(*HTTPPacketConn)
+	if doh != nil {
+		doh.connsLock.Lock()
+		for _, conn := range doh.conns {
+			allowed += int32(conn.underWay)
+		}
+		doh.connsLock.Unlock()
+		if allowed == 0 || allowed >= 50 {
+			t.Fatalf("%d of 50 requests are under way", allowed)
+		}
+	}
+	if many != nil {
+		memory.set([]Resolver{{ResolverType: ResolverTypeTCP, ResolverAddr: "127.0.0.1:9"}})
+		many.update()
+	} else {
+		conn.leave()
+	}
+	if transport, ok := transport.(interface{ Closed() <-chan struct{} }); ok {
+		select {
+		case <-transport.Closed():
+		default:
+			t.Error("what waits in the transport can still leave")
+		}
+	}
+	close(release)
+	for range 10 {
+		conn.WriteTo([]byte("later"), addr)
+	}
+	time.Sleep(300 * time.Millisecond)
+	if n := queries.Load(); n > allowed {
+		t.Errorf("%d queries after that, expected at most %d", n, allowed)
+	}
+	if len(conn.transportErr) > 0 {
+		t.Errorf("the tunnel takes it for a failure: %v", <-conn.transportErr)
+	}
+}
+
+// Requests that the client itself ends are no failures of the DoH resolver, whose limit the tunnel remembers.
+func TestEndedRequestsAreNoFailures(t *testing.T) {
+	var underWay atomic.Int32
+	r := Resolver{ResolverType: ResolverTypeDOH, ResolverAddr: "https://192.0.2.1/dns-query", RoundTripper: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		underWay.Add(1)
+		<-r.Context().Done()
+		return nil, r.Context().Err()
+	})}
+	conn, _, err := r.connect(t.Context(), connectOptions{window: 256, forgedStats: new(ForgedStats), isAnswer: new(answerFilter)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	transport := conn.(*HTTPPacketConn)
+	transport.WriteTo(query("ended"), turbotunnel.DummyAddr{})
+	eventually(t, "no request begins", func() bool { return underWay.Load() > 0 })
+	transport.retire()
+	transport.Close()
+	transport.running.Wait()
+	transport.limit.lock.Lock()
+	defer transport.limit.lock.Unlock()
+	if n := transport.limit.failed; n > 0 {
+		t.Errorf("they count as %d", n)
+	}
+}
+
+// After Close, a DoH request that is under way still arrives: it can have what the program has sent just before.
+func TestLastRequestAfterClose(t *testing.T) {
+	for _, inList := range []bool{false, true} {
+		t.Run(fmt.Sprintf("in a list %v", inList), func(t *testing.T) {
+			var underWay, arrived atomic.Int32
+			srv := newDoHServer(t, "http", func(w http.ResponseWriter, _ *http.Request) { arrived.Add(1); answer(w) })
+			r := Resolver{ResolverType: ResolverTypeDOH, ResolverAddr: srv.URL, RoundTripper: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				underWay.Add(1)
+				select {
+				case <-time.After(100 * time.Millisecond): // the way to the resolver
+				case <-r.Context().Done():
+					return nil, r.Context().Err()
+				}
+				return http.DefaultTransport.RoundTrip(r)
+			})}
+			o := connectOptions{window: 256, forgedStats: new(ForgedStats), isAnswer: new(answerFilter)}
+			var transport net.PacketConn
+			var err error
+			if inList {
+				memory := new(resolverMemory)
+				memory.set([]Resolver{r})
+				transport, err = openMany(t.Context(), memory, "t.example.com", o, false)
+			} else {
+				transport, _, err = r.connect(t.Context(), o)
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			transport.WriteTo(query("last"), turbotunnel.DummyAddr{})
+			eventually(t, "no request begins", func() bool { return underWay.Load() > 0 })
+			transport.Close()
+			eventually(t, "the request does not arrive", func() bool { return arrived.Load() > 0 })
+		})
+	}
+}
+
+// heldPacketConn is like heldConn, and counts what is sent.
+type heldPacketConn struct {
+	net.PacketConn
+	hold func()
+	sent *atomic.Int32
+	ctx  context.Context
+}
+
+func (c heldPacketConn) WriteTo(p []byte, _ net.Addr) (int, error) {
+	c.hold()
+	c.sent.Add(1)
+	return len(p), nil
+}
+
+func (c heldPacketConn) Close() error {
+	<-c.ctx.Done()
+	return c.PacketConn.Close()
+}
+
+// heldConn calls hold before each Write, and takes until ctx ends to close.
+type heldConn struct {
+	net.Conn
+	hold func()
+	ctx  context.Context
+}
+
+func (c heldConn) Close() error {
+	<-c.ctx.Done()
+	return c.Conn.Close()
+}
+
+func (c heldConn) Write(p []byte) (int, error) {
+	c.hold()
+	return c.Conn.Write(p)
+}
+
 // The copy of a query that looks for a new connection to a DoH resolver counts as well.
 func TestRPSCountsDoHCopies(t *testing.T) {
+	for _, limit := range []func(*HTTPPacketConn) *atomic.Pointer[RateLimiter]{
+		func(c *HTTPPacketConn) *atomic.Pointer[RateLimiter] { return &c.limiter },
+		func(c *HTTPPacketConn) *atomic.Pointer[RateLimiter] { return &c.ownLimit },
+	} {
+		testRPSCountsDoHCopies(t, limit)
+	}
+}
+
+func testRPSCountsDoHCopies(t *testing.T, limit func(*HTTPPacketConn) *atomic.Pointer[RateLimiter]) {
 	var requests atomic.Int32
 	release := make(chan struct{})
 	srv := newDoHServer(t, "http", func(w http.ResponseWriter, r *http.Request) {
@@ -207,7 +438,7 @@ func TestRPSCountsDoHCopies(t *testing.T) {
 	defer conn.Close()
 	limiter := NewRateLimiter(1)
 	limiter.Wait() // the next query may pass in a second
-	conn.limiter.Store(limiter)
+	limit(conn).Store(limiter)
 	conn.connsLock.Lock()
 	conn.patience = time.Millisecond
 	conn.connsLock.Unlock()
@@ -326,6 +557,19 @@ func TestReserve(t *testing.T) {
 		}
 		if d := (*RateLimiter)(nil).reserve(); d != 0 {
 			t.Errorf("without a limit: %v", d)
+		}
+	})
+}
+
+// Only what may pass at this moment has nothing left to wait for: after a few at once, that is one after another.
+func TestRateLimiterLeftNow(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		rl, n := NewRateLimiter(100), 0
+		for ; rl.leftNow(time.Now()) == 0; n++ {
+			rl.reserve()
+		}
+		if left := rl.leftNow(time.Now()); n != 10 || left != 10*time.Millisecond {
+			t.Errorf("%d queries may pass at once, and the next one after %v, expected 10 and 10ms", n, left)
 		}
 	})
 }
