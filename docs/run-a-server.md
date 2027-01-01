@@ -61,7 +61,7 @@ Chrome and Firefox cannot log in to a SOCKS5 proxy, so they cannot use the proxy
      --user USER --password-stdin
    ```
 
-4. On your computer, start the client as in step 4, and in a second terminal:
+4. On your computer, start the client as in step 4 of the setup above, and in a second terminal:
 
    ```sh
    ssh -N -D 127.0.0.1:1080 -o HostKeyAlias=t.example.com \
@@ -108,7 +108,7 @@ The key and the domain can stay, so your users keep their public key. They are c
 
 1. Stop `vaydns-server` and its service, and keep them from starting again. If the program is `/usr/local/bin/vaydns-server`, rename it, or DNSTM goes on using this version.
 2. Take away the [rules that redirect port 53](dns-setup.md#port-53), also where you have saved them: the same commands with `-D` instead of `-I`. With these rules, no query would reach DNSTM.
-3. Install DNSTM, as in step 1 above.
+3. Install DNSTM, as in step 1 of the setup at the beginning of this page.
 4. Give your key to the new tunnel before you add it. The file must have the name `server.key` there, or DNSTM makes a new key:
 
    ```sh

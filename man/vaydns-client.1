@@ -44,6 +44,8 @@ or plaintext DNS over UDP or TCP.
 The client keeps a session in outages of up to 2 minutes,
 and open connections go on after them,
 unless the program at the other end has closed them meanwhile.
+This needs a server of v0.4.1 or later;
+with an older one, open connections survive only about 17 seconds.
 When a session is lost, it reconnects by itself,
 with a pause that doubles after each failure.
 It also begins a new session when one packet never gets through
@@ -311,6 +313,7 @@ but each of them at most the same number.
 Each resolver flag counts as one,
 also if two belong to the same provider,
 or lead to the same address in different ways.
+The same flag with the same address, given twice, counts only once.
 Below 5, even small requests can take many seconds or fail
 if no other resolver works.
 0 means no limit of its own.

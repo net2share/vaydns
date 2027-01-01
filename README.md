@@ -1,5 +1,7 @@
 # VayDNS
 
+[فارسی](docs/fa/README.md)
+
 Userspace DNS tunnel with support for DoH, DoT, and plaintext DNS over UDP or TCP. It carries TCP connections inside DNS messages, for networks where little else gets through.
 
 ## Features

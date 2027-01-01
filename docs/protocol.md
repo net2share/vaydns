@@ -11,7 +11,7 @@ This page is for people who write a program that speaks the message format of Va
 | Poll packet | `[ClientID][Nonce:4]` | `[ClientID][224+8][Padding:8]` |
 | Max data/query | 255 bytes | 223 bytes |
 
-A name has room for less data: 141 and 133 bytes with `t.example.com` and `-max-qname-len 253`.
+A name has room for less data: 141 bytes with VayDNS and 133 with dnstt, for `t.example.com` and `-max-qname-len 253`.
 
 **Filled queries.** Since v0.4.0, `[255]` and random bytes can follow the packet in a query. 255 is the length of a packet that never fits, so servers ignore it and all after it. The client fills its queries like that over UDP, with `txt` and client IDs of 4 bytes, when many answers of a download are missing.
 
@@ -25,7 +25,7 @@ The same data always gives the same letters or bytes, and some networks silently
 
 ## Times in data packets
 
-Since v0.4.1, the time (`ts`) in the KCP header of a data packet from the server can be much earlier than when the packet was made. During a download, only as much waits at the server as leaves in about half a second, and at least 16 packets, but the time shows the wait that a full queue would cause. A client sends it back unchanged in the acknowledgement, as KCP does, and the server calculates with the real time. Clients from v0.3.0 on also see from it how long packets wait at the server.
+Since v0.4.1, the time (`ts`) in the KCP header of a data packet from the server can be much earlier than when the packet was made. During a download, only as much waits at the server as leaves in about half a second, or 16 packets if that is more, and more if the queries come in bunches. But the time shows the wait that a full queue would cause. A client sends it back unchanged in the acknowledgement, as KCP does, and the server calculates with the real time. Clients from v0.3.0 on also see from it how long packets wait at the server.
 
 ## Lost sessions
 
