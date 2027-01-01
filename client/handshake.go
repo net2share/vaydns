@@ -1,6 +1,7 @@
 package client
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -340,9 +341,44 @@ func (c kcpConn) Write(p []byte) (int, error) {
 	return n, err
 }
 
+// errShortID ends a handshake with ClientIDs of oldClientIDSize that the server does not understand.
+var errShortID = errors.New("the server does not understand the size of the client ID")
+
 // createSession creates a session over tr. It gives up when ctx is done. started is called
-// when the handshake begins.
+// when a handshake begins.
+//
+// If the client begins with ClientIDs of oldClientIDSize, and the server shows that it does not understand them, there is another
+// handshake at once. It does not always show that. So after any other failure, the next attempt is with the default, and only if that fails as
+// well, the one after it is with oldClientIDSize again.
 func (t *Tunnel) createSession(ctx context.Context, tr *transport, mtu int, started func(*pathStats, *liveness)) (*session, error) {
+	search, memory := tr.dnsPacketConn.search, &cmp.Or(t.original, t).idMemory
+	if search != nil && !memory.skip.Swap(false) {
+		if short := t.shortIDMTU(tr.dnsPacketConn.domain); short > 0 {
+			shortCtx, end := context.WithCancelCause(ctx)
+			defer end(nil)
+			search.beginShort(func() { end(errShortID) })
+			s, err := t.trySession(shortCtx, tr, short, started)
+			if err == nil {
+				return s, nil
+			}
+			if !errors.Is(err, errShortID) {
+				var failure *ConnectError
+				doubt := errors.As(err, &failure) && failure.Answers > 0 && !failure.Acknowledged
+				ended := ctx.Err() != nil // by Reset, for example, maybe between the first answers
+				memory.doubt.Store(doubt && !ended)
+				memory.skip.Store(doubt || !ended)
+				return nil, err
+			}
+		}
+	}
+	s, err := t.trySession(ctx, tr, mtu, started)
+	if err == nil && memory.doubt.Swap(false) { // so it was the size
+		memory.refuse.Store(true)
+	}
+	return s, err
+}
+
+func (t *Tunnel) trySession(ctx context.Context, tr *transport, mtu int, started func(*pathStats, *liveness)) (*session, error) {
 	path := tr.forgedStats.pathStats()
 	if path == nil {
 		path = new(pathStats)

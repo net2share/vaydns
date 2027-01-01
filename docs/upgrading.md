@@ -64,7 +64,7 @@ If your program speaks our message format itself: the description of the new one
 
 > **Deprecated:** `-clientid-size` works as before in v0.4. v0.5 works without it, see [Moving to v0.5](#moving-to-v05).
 
-Each client draws a random ClientID when it connects. It has 4 bytes since v0.3.0 and had 2 before. Normally, there is nothing to set: servers accept both sizes, and clients find out which one the server uses.
+Each client draws a random ClientID when it connects. It has 4 bytes since v0.3.0 and had 2 before. It still has 2 if a query has [little room](#queries-with-little-room). Normally, there is nothing to set: servers accept both sizes, and clients find out which one the server uses.
 
 | Client | Server | Do they work together? |
 | ------ | ------ | ---------------------- |
@@ -74,7 +74,7 @@ Each client draws a random ClientID when it connects. It has 4 bytes since v0.3.
 
 ### Servers with many users
 
-Set `-clientid-size 4` on the server once most clients are updated. Clients before v0.3.0 can then no longer connect, unless they set `-clientid-size 4` too.
+Set `-clientid-size 4` on the server once most clients are updated. Clients before v0.3.0 can then no longer connect, unless they set `-clientid-size 4` too. Clients whose queries have [little room](#queries-with-little-room) then have 2 bytes less for data.
 
 With 2 bytes, two clients can get the same ID. Then the newer one works, and the older one loses its connections and has to reconnect (servers before v0.2.9 mix up the two). Clients with 4 bytes are not affected by those with 2. This is how likely it is at any moment that at least two clients share an ID:
 
@@ -90,13 +90,21 @@ The log of the server gives the same advice when it notices that two clients hav
 
 ### New clients with an old server
 
-The client begins with 4 bytes. A server that uses 2 answers without data, and then the client also tries 2 bytes. So the first two connections take about two round trips and 0.1 seconds longer. After these, the client begins with 2 bytes. With a low `-rps`, it takes much longer until the first answer, for example 6 seconds instead of 3 with `-rps 5`. With `-rps 2`, the first requests can fail. To avoid that, set `-clientid-size 2` on the client.
+The client normally begins with 4 bytes. A server that uses 2 answers without data, and then the client also tries 2 bytes. So the first two connections take about two round trips and 0.1 seconds longer. After these, the client begins with 2 bytes. With a low `-rps`, it takes much longer until the first answer, for example 6 seconds instead of 3 with `-rps 5`. With `-rps 2`, the first requests can fail. To avoid that, set `-clientid-size 2` on the client.
 
 When the server is updated, clients that are already running can keep 2 bytes until they are restarted, or until the server is set to 4.
 
+### Queries with little room
+
+Since v0.4.1, the client begins with 2 bytes if a query has room for less than 6 bytes of data with 4. That is so with [`-max-qname-len 61`](resolvers.md#resolvers-that-take-only-short-names), which some resolvers need, with `80` if the tunnel domain has 23 characters or more, and with the default one if it has 44 or more. Then 2 bytes more make a difference: with a tunnel domain of 10 characters and names of 60, a query has room for 3 bytes of data instead of 1.
+
+If the server accepts only 4 bytes, the client connects again with 4, and stays with them. Mostly, it notices that at once, and the first connection takes about three round trips longer. But with a server since v0.4.0 without a `-record-type` of its own, and another type than `txt` on the client, the first attempt fails after 15 seconds, and the next one uses 4. So the first connection after each start of the client takes about 17 seconds then, but not the later ones. To avoid this, set `-clientid-size 4` on the client. A size that is set is always used.
+
+An ID of 2 bytes is shared by chance or guessed more easily than one of 4. `-clientid-size 4` on the client keeps 4 if there is room.
+
 ### Long domains and other sizes
 
-With the default `-max-qname-len`, a tunnel domain of 52 to 54 characters has no room for 4 bytes. The client then uses 2 from the start, and cannot connect to a server with `-clientid-size 4`.
+With the default `-max-qname-len`, a tunnel domain of 52 to 54 characters has no room for 4 bytes at all. The client then uses only 2, and cannot connect to a server with `-clientid-size 4`.
 
 If the server uses another size than 4 and 2, set the same on the client. When the sizes do not fit, the logs of both sides say so.
 

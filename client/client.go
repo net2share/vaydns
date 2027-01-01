@@ -269,6 +269,8 @@ type TunnelServer struct {
 
 	// ClientIDSize is the ClientID size in bytes (default: 0 or less = 4, or 2 if the
 	// server does not understand 4 or Addr is too long for it, see DefaultClientIDSize).
+	// The sessions of Connect, Dial, Serve and ListenAndServe also prefer 2 if a query has room
+	// for less than 6 bytes of data with 4, as with a MaxQnameLen of 61.
 	// Ignored when DnsttCompat is true.
 	//
 	// Deprecated: It goes away in v0.5, which needs no setting for it. In v0.4, it works as

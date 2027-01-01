@@ -65,8 +65,9 @@ There is nothing to set for this. The times are those with the default `-idle-ti
 | Something on the way drops certain messages, for example because of a word in them | It sends the data again in [another form](protocol.md#repeated-data), and so does the server with most [record types](resolvers.md#record-types). If one packet still never gets through, it begins a new session after 10 to 25 seconds, or later on a path that is slow or loses a lot. Open connections end then. |
 | A TLS handshake fails | It tries [another fingerprint](#tls-fingerprinting). |
 | The server uses client IDs of 2 bytes, as before v0.3.0 | It uses them too, see [Client IDs](upgrading.md#client-ids). |
+| A query has almost no room for data, as with `-max-qname-len 61` | Since v0.4.1, it uses client IDs of 2 bytes, see [Queries with little room](upgrading.md#queries-with-little-room). |
 
-Except for the first line, this is so since v0.3.0. With an older server, the client notices a restart only after 15 seconds, and fewer connections survive an outage.
+Except for the first and the last line, this is so since v0.3.0. With an older server, the client notices a restart only after 15 seconds, and fewer connections survive an outage.
 
 ## UDP
 
@@ -112,7 +113,7 @@ Lower values make uploads slower, but work with more resolvers, see [Resolvers t
 | `-rps N`           | Rate limit outgoing DNS queries per second (0 = unlimited), for all resolvers together, see [below](#limiting-the-queries) | `0`             |
 | `-rps-per-resolver N` | The same limit for each resolver by itself (0 = none of its own). With `-rps`, both count. | `0`             |
 | `-dnstt-compat`    | [Deprecated](upgrading.md#moving-to-v05). Use original dnstt wire format (8-byte ClientID, padding prefixes). Also changes some defaults, see [dnstt compatibility](upgrading.md#what--dnstt-compat-changes). | `false`         |
-| `-clientid-size N` | [Deprecated](upgrading.md#moving-to-v05), but works as before in v0.4. ClientID size in bytes. Normally, leave it out: `0` means 4, or 2 if the server does not understand 4, as before v0.3.0 (see [Client IDs](upgrading.md#client-ids)). No effect with `-dnstt-compat`. | `0`             |
+| `-clientid-size N` | [Deprecated](upgrading.md#moving-to-v05), but works as before in v0.4. ClientID size in bytes. Normally, leave it out: `0` means 4, or 2 if the server does not understand 4, as before v0.3.0, or if a query has almost no room for data (see [Client IDs](upgrading.md#client-ids)). An ID of 2 bytes is shared by chance or guessed more easily, and `4` keeps 4 if there is room. No effect with `-dnstt-compat`. | `0`             |
 | `-record-type TYPE` | DNS record type for downstream data: `txt`, `null`, `cname`, `a`, `aaaa`, `mx`, `ns`, `srv`, `caa`, `private`, `https`, `ptr`, or a number from `65280` to `65534`. Servers since v0.4.0 answer all of them, unless they have a `-record-type` of their own. Older ones answer only one. See [Record types](resolvers.md#record-types). | `txt`           |
 | `-utls SPEC`       | TLS fingerprint distribution, see [TLS fingerprinting](#tls-fingerprinting)                   | weighted random |
 | `-log-level LEVEL` | Log level: debug, info, warning, error                     | `info`          |

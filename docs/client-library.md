@@ -371,7 +371,7 @@ r.UDPAcceptErrors = true              // accept the first response, also an erro
 
 // Tunnel server options
 ts.DnsttCompat = true   // deprecated: original dnstt wire format; the record type is then always txt
-ts.ClientIDSize = 3     // deprecated, but works as before in v0.4: must be the same as on the server; leave it 0 (the default) unless the server uses another size than 4, or 2 as before v0.3.0: the client finds out which of these two it is
+ts.ClientIDSize = 3     // deprecated, but works as before in v0.4: must be the same as on the server; leave it 0 (the default) unless the server uses another size than 4, or 2 as before v0.3.0: the client finds out which of these two it is, and prefers 2 if a query has almost no room for data
 ts.MaxQnameLen = 80     // QNAME length constraint, for resolvers that need shorter names than the default
 ts.MaxNumLabels = 2     // label count constraint
 ts.RPS = 200            // limit of queries/second, for all resolvers together
@@ -853,4 +853,5 @@ What to know when you change:
 - **`MaxStreams`, `ReconnectMinDelay` and `ReconnectMaxDelay`** had no effect on the steps. They have one on `Dial`.
 - **TLS:** without a fingerprint, a tunnel now looks like a browser and not like a Go program, and DoH does not use `http.DefaultTransport`. See [TLS fingerprint](#tls-fingerprint).
 - **The log** goes to `log/slog`, no longer to logrus. If your program has turned logrus off, for example to keep addresses out of a log, set `Logger` as well.
+- **Client IDs:** the old steps keep 4 bytes, also in [queries with little room](upgrading.md#queries-with-little-room).
 - The old steps have a session of their own. Do not use them beside the new calls on one tunnel, except while you change your program.

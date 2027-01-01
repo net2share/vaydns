@@ -412,8 +412,12 @@ func (t *Tunnel) maxData(domain dns.Name, mtu int) int {
 // fit, but not more than TunnelServer.MTU and most, if they are above 0. The caller holds
 // t.mu.
 func (t *Tunnel) mtu(domain dns.Name, most int) (int, error) {
+	return t.mtuWith(t.TunnelServer.wireConfig(domain), domain, most)
+}
+
+// mtuWith is mtu for another WireConfig.
+func (t *Tunnel) mtuWith(wireConfig turbotunnel.WireConfig, domain dns.Name, most int) (int, error) {
 	ts := &t.TunnelServer
-	wireConfig := ts.wireConfig(domain)
 	mtu := ts.nameMTU(domain, wireConfig)
 	if mtu < minMTU {
 		return 0, fmt.Errorf("MTU %d is too small (minimum %d); try %s", mtu, minMTU, ts.moreRoom(domain, mtu))
@@ -428,6 +432,27 @@ func (t *Tunnel) mtu(domain dns.Name, most int) (int, error) {
 		mtu = min(mtu, limit)
 	}
 	return mtu, nil
+}
+
+// shortIDMTU returns the mtu for ClientIDs of oldClientIDSize if a session should begin with them, or 0. That is so when the client
+// chooses the size and a query has room for less than fewData bytes beside a longer ID. With names of 60 characters, it is 1 to 5, and
+// 2 bytes more save up to two thirds of the queries. The price is that a shorter ID is shared by chance or guessed more easily.
+// The caller holds t.mu, or t is the copy of a link.
+func (t *Tunnel) shortIDMTU(domain dns.Name) int {
+	const fewData = 6
+	ts := &t.TunnelServer
+	if !ts.findsIDSize(domain) || ts.nameMTU(domain, ts.wireConfig(domain))-kcp.IKCP_OVERHEAD >= fewData || cmp.Or(t.original, t).idMemory.refuse.Load() {
+		return 0
+	}
+	long, err := t.mtu(domain, 0)
+	if err != nil {
+		return 0
+	}
+	short, err := t.mtuWith(turbotunnel.WireConfig{ClientIDSize: oldClientIDSize}, domain, 0)
+	if err != nil || short <= long { // because of TunnelServer.MTU
+		return 0
+	}
+	return short
 }
 
 // moreRoom returns which settings can give names below domain enough room, instead of mtu: each of

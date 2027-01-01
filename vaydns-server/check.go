@@ -180,16 +180,20 @@ func (s *checkedSettings) print(list *domainList, wireConfig turbotunnel.WireCon
 // queryBytes returns how much data a client with the default settings puts into a query below a domain of so many octets, without the end of
 // the name, or 0 if it cannot use the domain. See longDomain, and client.DNSNameCapacity.
 func queryBytes(octets int, wireConfig turbotunnel.WireConfig) int {
-	longestName, sizes := 101, []int{turbotunnel.DefaultClientIDSize, oldIDSize} // clients take the second size if there is no room for the first one
+	longestName, sizes := 101, []int{turbotunnel.DefaultClientIDSize, oldIDSize} // clients take the second size if the first one leaves little room
 	if wireConfig.ClientIDSize > 0 {
 		sizes = []int{wireConfig.ClientIDSize}
 	}
 	if wireConfig.IsDnstt() {
 		longestName = 253
 	}
-	for _, size := range sizes {
+	for i, size := range sizes {
+		least := 25
+		if i < len(sizes)-1 {
+			least = 30 // see shortIDMTU in the client
+		}
 		wireConfig.ClientIDSize = size
-		if n := (longestName-octets)*63/64*5/8 - wireConfig.DataOverhead(); n >= 25 {
+		if n := (longestName-octets)*63/64*5/8 - wireConfig.DataOverhead(); n >= least {
 			return n
 		}
 	}

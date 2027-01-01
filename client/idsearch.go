@@ -57,6 +57,12 @@ const (
 //   - The first answer with a packet of the session decides. The question that it repeats
 //     tells the size.
 //
+// If a query has almost no room for data, the client begins with oldClientIDSize instead, see shortIDMTU, and its packets fill the
+// names with it. So they do not fit beside a longer ID, and the client cannot try both. If the same signs show that the server does not
+// understand the size, the search calls refused, and the client connects again as above. That happens once for a tunnel at most. With other
+// record types than TXT, a server does not answer polls of a client that it does not know with an empty answer, so there is no sign. Then the
+// attempt fails, and the next one is as above, see createSession.
+//
 // One in 256 longer IDs works with a server for the shorter ones, too: it takes the third
 // byte, 1, for the length of a packet, and skips the fourth. Then the session is as good as
 // any other.
@@ -84,6 +90,8 @@ type idSearch struct {
 	poll    string    // the first label of the first poll of these
 	waiting []string  // the first labels of the queries since then that have no answer yet
 	empty   [2]int    // answers
+	short   func()    // refused of the next conversation, or nil
+	refused func()    // set if the client uses only oldClientIDSize
 }
 
 // idMemory is what a tunnel remembers about its server for the next connection.
@@ -91,6 +99,9 @@ type idMemory struct {
 	size   atomic.Int32 // that has worked last, or 0
 	twice  atomic.Bool  // whether it has also worked the time before
 	warned atomic.Bool  // that none works
+	refuse atomic.Bool  // whether the server has not understood oldClientIDSize when the client has used only that
+	skip   atomic.Bool  // whether the next attempt must not use only oldClientIDSize, because the last one has, and has failed
+	doubt  atomic.Bool  // whether the server has answered in that one, but not to the session: it may not understand the size
 }
 
 func newIDSearch(memory *idMemory, log logger) *idSearch {
@@ -104,12 +115,22 @@ func newIDSearch(memory *idMemory, log logger) *idSearch {
 	}
 }
 
+// beginShort is for the next call of start: the client uses only oldClientIDSize. refused is called when the server does not understand it.
+func (s *idSearch) beginShort(refused func()) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.short = refused
+}
+
 // start begins a search for a new KCP conversation. The server may be another one now.
 func (s *idSearch) start(conv uint32) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.refused, s.short = s.short, nil
 	first := DefaultClientIDSize
-	if s.memory.twice.Load() {
+	if s.refused != nil {
+		first = oldClientIDSize
+	} else if s.memory.twice.Load() {
 		first = int(s.memory.size.Load())
 	}
 	if s.ids[0].Len() != first {
@@ -204,6 +225,10 @@ func (s *idSearch) received(resp *dns.Message, payload []byte) (use bool) {
 	}
 	s.found, s.foundAt, s.first, s.waiting = s.ids[i], time.Now(), nil, nil
 	s.over.Store(!s.both)
+	if s.refused != nil { // this says nothing about the default
+		s.refused = nil
+		return true
+	}
 	size := s.found.Len()
 	last := int(s.memory.size.Swap(int32(size)))
 	s.memory.twice.Store(size == last)
@@ -228,6 +253,13 @@ func (s *idSearch) isEmpty(i int, label string) {
 			s.waiting = slices.Delete(s.waiting, n, n+1)
 		}
 		if isPoll && n == 0 && s.asked {
+			if s.refused != nil {
+				s.memory.refuse.Store(true)
+				s.log.Infof("the server does not understand client IDs of %d bytes, which would leave more room for data: connecting again with %d", oldClientIDSize, DefaultClientIDSize)
+				s.refused()
+				s.refused, s.waiting = nil, nil
+				return
+			}
 			s.both, s.waiting = true, nil
 			s.wakeUp()
 		} else if n >= 0 && !s.asking && (isLate || !isPoll && !s.asked) {

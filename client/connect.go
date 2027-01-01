@@ -220,7 +220,7 @@ func (l *link) listenAndServe(listenAddr string) error {
 	log := l.settings.listenLogger()
 	if log == logrusLogger { // otherwise, shareLink has logged it
 		l.settings.logSettings(log.Infof)
-		log.Infof("effective MTU %d", l.mtu)
+		log.Infof("effective MTU %d", l.firstMTU)
 	}
 
 	f := &forwarder{link: l, log: log}
@@ -447,6 +447,7 @@ func (q *stateQueue) close(from *stateSource) {
 type link struct {
 	settings   *Tunnel // a copy of the tunnel, so that a program can change the original
 	mtu        int
+	firstMTU   int             // the same, or a bit more, see shortIDMTU
 	shortDelay time.Duration   // the longest pause while a program is waiting
 	ctx        context.Context // until the end of the link
 	cancel     context.CancelCauseFunc
@@ -544,7 +545,7 @@ func (t *Tunnel) shareLink(use linkUse) (*link, error) {
 			}
 			if settings.log != logrusLogger { // there, ListenAndServe logs it a bit later
 				settings.logSettings(settings.log.Debugf)
-				settings.log.Debugf("effective MTU %d", l.mtu)
+				settings.log.Debugf("effective MTU %d", l.firstMTU)
 			}
 		}
 	}
@@ -583,6 +584,7 @@ func newLink(settings *Tunnel) *link {
 	}
 	tunnel.memory.reportTo(l.states, &l.source, settings.TunnelServer.Addr)
 	l.mtu, _ = settings.mtu(settings.TunnelServer.Addr, 0)
+	l.firstMTU = max(l.mtu, settings.shortIDMTU(settings.TunnelServer.Addr))
 	l.ctx, l.cancel = context.WithCancelCause(context.Background())
 	return l
 }
