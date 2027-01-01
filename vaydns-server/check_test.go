@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -289,13 +290,36 @@ func TestQueryBytes(t *testing.T) {
 			expected := 0
 			for _, size := range test.sizes {
 				room := client.DNSNameCapacity(name, test.maxLen, 0) - turbotunnel.WireConfig{ClientIDSize: size, Compat: test.wireConfig.Compat}.DataOverhead()
-				if expected == 0 && room >= 25 {
+				least := 25
+				if size == 4 && len(test.sizes) > 1 { // with less, the client takes 2
+					least = 30
+				}
+				if expected == 0 && room >= least {
 					expected = room
 				}
 			}
 			if got := queryBytes(nameLen(name)-1, test.wireConfig); got != expected {
 				t.Errorf("%+v, a domain of %d characters: %d bytes, expected %d", test.wireConfig, length, got, expected)
 			}
+		}
+	}
+}
+
+// It is also what the client says in its log as the effective MTU.
+func TestQueryBytesOfClient(t *testing.T) {
+	for length := 30; length <= 54; length++ {
+		var log refusals
+		tunnel := newClient(t, "127.0.0.1:9", strings.Repeat("01", 32))
+		tunnel.TunnelServer.Addr, tunnel.Logger = nameOf(length+2), log.logger()
+		ctx, cancel := context.WithTimeout(t.Context(), 20*time.Millisecond) // it only has to begin
+		tunnel.Connect(ctx)
+		cancel()
+		tunnel.Close()
+		got := fmt.Sprint(queryBytes(length+1, turbotunnel.WireConfig{}))
+		if mtu := log.mtu.Load(); mtu == nil {
+			t.Errorf("a domain of %d characters: the client says nothing", length)
+		} else if *mtu != got {
+			t.Errorf("a domain of %d characters: %s bytes, the client says %s", length, got, *mtu)
 		}
 	}
 }

@@ -781,4 +781,5 @@ What to know when you change:
 - **`MaxStreams`, `ReconnectMinDelay` and `ReconnectMaxDelay`** had no effect on the steps. They have one on `Dial`.
 - **TLS:** without a fingerprint, a tunnel now looks like a browser and not like a Go program, and DoH does not use `http.DefaultTransport`. See [TLS fingerprint](#tls-fingerprint).
 - **The log** goes to `log/slog`, no longer to logrus. If your program has turned logrus off, for example to keep addresses out of a log, set `Logger` as well.
+- **Client IDs:** the old steps keep 4 bytes, also in [queries with little room](upgrading.md#queries-with-little-room).
 - The old steps have a session of their own. Do not use them beside the new calls on one tunnel, except while you change your program.

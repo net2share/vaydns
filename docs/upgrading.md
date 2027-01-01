@@ -96,9 +96,9 @@ When the server is updated, clients that are already running can keep 2 bytes un
 
 ### Queries with little room
 
-Since v0.4.1, the client begins with 2 bytes if a query has room for less than 6 bytes of data with 4. That is so with [`-max-qname-len 61`](resolvers.md#resolvers-that-take-only-short-names), which some resolvers need, and with the default one if the tunnel domain has 44 characters or more. Then 2 bytes more make a difference: with a tunnel domain of 10 characters and names of 60, a query has room for 3 bytes of data instead of 1.
+Since v0.4.1, the client begins with 2 bytes if a query has room for less than 6 bytes of data with 4. That is so with [`-max-qname-len 61`](resolvers.md#resolvers-that-take-only-short-names), which some resolvers need, with `80` if the tunnel domain has 23 characters or more, and with the default one if it has 44 or more. Then 2 bytes more make a difference: with a tunnel domain of 10 characters and names of 60, a query has room for 3 bytes of data instead of 1.
 
-If the server accepts only 4 bytes, the client connects again with 4, and stays with them. Mostly, it notices that at once, and the first connection takes about three round trips longer. But with a server since v0.4.0 and another record type than `txt`, the first attempt fails after 15 seconds, and the next one uses 4. So the first connection after each start of the client takes about 17 seconds then, but not the later ones. To avoid this, set `-clientid-size 4` on the client. A size that is set is always used.
+If the server accepts only 4 bytes, the client connects again with 4, and stays with them. Mostly, it notices that at once, and the first connection takes about three round trips longer. But with a server since v0.4.0 without a `-record-type` of its own, and another type than `txt` on the client, the first attempt fails after 15 seconds, and the next one uses 4. So the first connection after each start of the client takes about 17 seconds then, but not the later ones. To avoid this, set `-clientid-size 4` on the client. A size that is set is always used.
 
 An ID of 2 bytes is shared by chance or guessed more easily than one of 4. `-clientid-size 4` on the client keeps 4 if there is room.
 

@@ -67,7 +67,7 @@ There is nothing to set for this. The times are those with the default `-idle-ti
 | The server uses client IDs of 2 bytes, as before v0.3.0 | It uses them too, see [Client IDs](upgrading.md#client-ids). |
 | A query has almost no room for data, as with `-max-qname-len 61` | Since v0.4.1, it uses client IDs of 2 bytes, see [Queries with little room](upgrading.md#queries-with-little-room). |
 
-Except for the first line, this is so since v0.3.0. With an older server, the client notices a restart only after 15 seconds, and fewer connections survive an outage.
+Except for the first and the last line, this is so since v0.3.0. With an older server, the client notices a restart only after 15 seconds, and fewer connections survive an outage.
 
 ## UDP
 
