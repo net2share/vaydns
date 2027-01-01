@@ -224,7 +224,7 @@ func newModel(seed uint64, isServer, withoutLine bool) (m *model, name string) {
 	m.room = []int{32, 64, 512}[rng.IntN(3)]
 	m.interval = time.Second / time.Duration([]int{100, 200, 700}[rng.IntN(3)])
 	if isServer { // there, the window of KCP limits what waits
-		m.Line, m.room = ForServer(), 512
+		m.Line, m.room = ForServer(usualWindow), 512
 	}
 	m.slower = 1 + rng.IntN(5)
 	m.loss = []float64{0, 0.002, 0.05}[rng.IntN(3)]

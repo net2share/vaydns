@@ -585,6 +585,7 @@ func serverNoiseHandshake(conn *kcp.UDPSession, sessions *sessionTable, privkey 
 // acceptSessions listens for incoming KCP connections and passes them to
 // acceptStreams.
 func acceptSessions(ln *kcp.Listener, sessions *sessionTable, privkey []byte, mtu int, upstream string, keepAlive time.Duration, kcpWindowSize int) error {
+	sessions.window = kcpWindowSize
 	for {
 		conn, err := ln.AcceptKCP()
 		if err != nil {
@@ -1390,6 +1391,7 @@ func sendLoop(dnsConn net.PacketConn, paths *clientPaths, ttConn *turbotunnel.Qu
 				if p == nil || len(p) > room || !fits(p, room, recs) {
 					return nil, 0
 				}
+				sessions.stamp(p[2:], rec.ClientID)
 				return p, wait
 			}
 			if p, wait := missing(); p != nil && payload.Len() == 0 {

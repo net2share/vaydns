@@ -12,7 +12,7 @@ The price: beside many small connections at a time, such as those of a port scan
 
 Also in `shaper.go`: a `Write` that has reached its deadline leaves its place to the next one of its stream, so that a program with short deadlines sends something too. v1.5.64 does not have this. And `sendLoop` lets new frames into the queue when it is not full any more, not only when it is empty.
 
-`session.go`, `sendLoop`: if the connection below has `WaitForRoom`, it is called before the choice of each frame. In the client, KCP takes a whole window of packets, and with few queries per second, they wait for seconds in front of the wire, where no order helps. So the client lets frames wait here instead, see `internal/line`.
+`session.go`, `sendLoop`: if the connection below has `WaitForRoom`, it is called before the choice of each frame. KCP takes a whole window of packets, and with few queries per second, they wait for seconds in front of the wire, where no order helps. So the client and the server let frames wait here instead, see `internal/line`.
 
 `stream.go`: the changes are for streams whose session ends. Without them, `Read` could return `io.EOF` although the peer had not sent everything, and an error although it had, in the second case without the rest of the data. Newer versions have the first of these.
 
