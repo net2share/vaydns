@@ -281,8 +281,8 @@ func (t *Tunnel) Close() error {
 type State int
 
 const (
-	StateDisconnected State = iota
-	StateConnected
+	StateDisconnected State = iota // there is no session, or the server is silent, see SilentError
+	StateConnected                 // there is a session, and the server answers
 )
 
 func (s State) String() string {

@@ -54,7 +54,7 @@ const (
 	DefaultIdleTimeout          = 10 * time.Second
 	DefaultKeepAlive            = 2 * time.Second
 	DefaultOpenStreamTimeout    = 30 * time.Second
-	DefaultReconnectDelay       = 1 * time.Second
+	DefaultReconnectDelay       = 1 * time.Second // of ReconnectMinDelay
 	DefaultReconnectMaxDelay    = 30 * time.Second
 	DefaultSessionCheckInterval = 500 * time.Millisecond
 	DefaultUDPResponseTimeout   = 500 * time.Millisecond
@@ -76,10 +76,10 @@ const (
 type ResolverType string
 
 const (
-	ResolverTypeUDP ResolverType = "udp"
-	ResolverTypeTCP ResolverType = "tcp"
-	ResolverTypeDOT ResolverType = "dot"
-	ResolverTypeDOH ResolverType = "doh"
+	ResolverTypeUDP ResolverType = "udp" // plain DNS over UDP
+	ResolverTypeTCP ResolverType = "tcp" // plain DNS over TCP
+	ResolverTypeDOT ResolverType = "dot" // DNS over TLS
+	ResolverTypeDOH ResolverType = "doh" // DNS over HTTPS
 )
 
 // Resolver holds DNS resolver configuration.
@@ -142,8 +142,13 @@ type Resolver struct {
 	// the tunnel reconnects, it calls Open again, and while the server is silent, again and
 	// again. Reset does that as well, while the last connection stays open for a few more
 	// seconds. With several resolvers, it is also called each time this one gets a rest
-	// because it does not answer. An error of ReadFrom or WriteTo ends the session, except
-	// for a timeout or a syscall.Errno such as ENETUNREACH: these can pass.
+	// because it does not answer. Calls can overlap, for example if one takes long.
+	//
+	// An error of ReadFrom or WriteTo ends the session, except for a timeout or a
+	// syscall.Errno such as ENETUNREACH: these can pass. With Resolvers, also with a single
+	// entry, the tunnel opens this one again and the session goes on, as in an outage if all
+	// of them fail. It also goes on while the tunnel connects to the resolver again after
+	// Reset or in a silence.
 	Open func(ctx context.Context) (net.PacketConn, error)
 
 	// RPS is how many queries per second this resolver gets at most; 0 or less means no limit of its own. The limit of
@@ -169,7 +174,8 @@ type Resolver struct {
 	UDPQueriesPerSocket int
 }
 
-// NewResolver creates a Resolver with the given type and address.
+// NewResolver creates a Resolver with the given type and address. It checks only the type:
+// use Tunnel.Check for the address.
 func NewResolver(resolverType ResolverType, resolverAddr string) (Resolver, error) {
 	switch resolverType {
 	case ResolverTypeUDP, ResolverTypeTCP, ResolverTypeDOT, ResolverTypeDOH:
@@ -253,8 +259,9 @@ func (r *Resolver) checkAddr() error {
 
 // TunnelServer holds tunnel server configuration (domain + public key).
 type TunnelServer struct {
-	Addr               dns.Name
-	PubKey             string // the 64 hex digits that vaydns-server -gen-key prints
+	Addr   dns.Name // the tunnel domain, not the address of the server
+	PubKey string   // the 64 hex digits that vaydns-server -gen-key prints
+
 	decodedNoisePubKey []byte // by NewTunnelServer, for programs that clear PubKey after it
 
 	// MTU is the most data that KCP may put into a query, at least 25 (default: 0 or
@@ -300,8 +307,8 @@ type TunnelServer struct {
 	RecordType string
 }
 
-// NewTunnelServer creates a TunnelServer from a domain string and hex-encoded
-// public key.
+// NewTunnelServer creates a TunnelServer from the tunnel domain and the public key of the
+// server, 64 hex digits. Its errors begin with "invalid domain" or "pubkey format error".
 func NewTunnelServer(addr string, pubKeyString string) (TunnelServer, error) {
 	domain, err := dns.ParseName(addr)
 	if err == nil && addr == "" {
