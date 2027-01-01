@@ -21,7 +21,7 @@ import (
 )
 
 // checkedSettings is what -check prints: all that the server knows after it has read its settings and files, except for secrets. The names
-// are public, and programs read them: they must not change, but there can be more. A value with a flag has its name, and is written as the
+// are public, and programs read them: they must not change within v0.4, but there can be more. A value with a flag has its name, and is written as the
 // flag takes it.
 type checkedSettings struct {
 	Version   string `json:"version"`
@@ -93,7 +93,7 @@ type checkedLimits struct {
 }
 
 // checkedDeprecated has the flags that go away in v0.5, and these names with them.
-// -kcp-window-size is not here, because its name kcp_window_size stays.
+// -queue-size, -kcp-window-size and -queue-overflow are not here, because programs already read their names above. Those go away in v0.5 too.
 type checkedDeprecated struct {
 	DnsttCompat  bool   `json:"dnstt_compat"`
 	ClientIDSize []int  `json:"clientid_size"` // all that the server accepts

@@ -148,7 +148,7 @@ if err != nil && ctx.Err() == nil {
 
 Every program on the device can connect to this port. If only your app should use the tunnel, use [`Dial`](#dial-connections-inside-your-program), which needs no port, or ask for a login at the proxy behind the server.
 
-`tunnel.ListenAndServe("127.0.0.1:7000")` does the same with a port of its own, until `Close`. The address must not be empty; `:7000` listens on all networks. It is older than `Serve`: without a `Logger`, it logs with [logrus](https://github.com/sirupsen/logrus).
+`tunnel.ListenAndServe("127.0.0.1:7000")` does the same with a port of its own, until `Close`. The address must not be empty; `:7000` listens on all networks. It is older than `Serve`: without a `Logger`, it logs with [logrus](https://github.com/sirupsen/logrus), until [v0.5](#what-else-changes-in-v05).
 
 ## Connect: try a resolver
 
@@ -408,10 +408,10 @@ r.UDPAcceptErrors = true              // accept the first response, also an erro
 // Tunnel server options
 ts.DnsttCompat = true   // deprecated: original dnstt wire format; the record type is then always txt
 ts.ClientIDSize = 3     // deprecated, but works as before in v0.4: must be the same as on the server; leave it 0 (the default) unless the server uses another size than 4, or 2 as before v0.3.0: the client finds out which of these two it is, and prefers 2 if a query has almost no room for data
-ts.MaxQnameLen = 80     // QNAME length constraint, for resolvers that need shorter names than the default
+ts.MaxQnameLen = 80     // QNAME length constraint, for resolvers that need shorter names than the default; v0.5 has MaxNameLength instead
 ts.MaxNumLabels = 2     // label count constraint
 ts.RPS = 200            // limit of queries/second, for all resolvers together
-ts.MTU = 40             // most data in a query, if less than fits (at least 25)
+ts.MTU = 40             // deprecated: most data in a query (at least 25); leave it 0 (as much as fits), and use MaxQnameLen for shorter queries
 ts.RecordType = "cname" // DNS record type for downstream data: txt, null, cname, a, aaaa, mx, ns, srv, caa, private, https, ptr, or 65280 to 65534 (default: "txt")
 
 // Session options
@@ -422,15 +422,15 @@ t.OpenStreamTimeout = 30 * time.Second
 t.MaxStreams = 256                              // open at the same time; more have to wait
 t.ReconnectMinDelay = 1 * time.Second           // the pause after the first failure
 t.ReconnectMaxDelay = 30 * time.Second          // the longest pause, at least ReconnectMinDelay
-t.SessionCheckInterval = 500 * time.Millisecond // the pause of Serve after a temporary error of the listener
+t.SessionCheckInterval = 500 * time.Millisecond // deprecated: leave it 0; the pause of Serve after a temporary error of the listener
 t.OnState = stateFunc                           // see "States"
 t.OnResolverState = resolverFunc                // see "Several resolvers"
 t.Logger = logger                               // see "Logging"
 
 // Transport queue options
-t.PacketQueueSize = 512                             // queue capacity
+t.PacketQueueSize = 512                             // deprecated: leave it 0 (512), the default is best
 t.KCPWindowSize = 256                               // deprecated: leave it 0 (half of PacketQueueSize), the default is best
-t.QueueOverflowMode = turbotunnel.QueueOverflowDrop // "drop" or "block"
+t.QueueOverflowMode = turbotunnel.QueueOverflowDrop // deprecated: leave it empty ("drop"), the default is best
 
 // Memory for programs that do not read, see "Speed, traffic and memory"
 t.MaxSessionBuffer = 4 << 20  // bytes of all connections together
@@ -879,6 +879,7 @@ Everything that a program for v0.2.9 uses still works, but these functions and f
 | `InitiateResolverConnection`, `InitiateDNSPacketConn`, `InitiateKCPConn`, `InitiateNoiseChannel`, `InitiateSmuxSession` | `Connect(ctx)`, or nothing: `Dial` connects by itself |
 | `OpenStream()` | `Dial(ctx)` |
 | `Handle(conn)` | `Serve(ctx, listener)`, or `Dial` and `io.Copy` |
+| `NewTunnel(resolver, server)` | `&client.Tunnel{Resolver: resolver, TunnelServer: server}`; there is no error to check |
 | `Outbound` | `Tunnel` |
 | `UTLSClientHelloID`, `SampleUTLSDistribution`, `UTLSLookup`, `UTLSClientHelloIDMap`, `UTLSDialContext`, `NewUTLSRoundTripper` | [`Resolver.Fingerprints`](#tls-fingerprint), `FingerprintNames` |
 | `NewDNSPacketConn`, `DNSPacketConn`, `turbotunnel.WireConfig` | `Tunnel`, with [`Resolver.Open`](#vpn-apps-and-other-cores) for a transport of your own |
@@ -887,8 +888,13 @@ Everything that a program for v0.2.9 uses still works, but these functions and f
 | `NewUDPPacketConn`, `NewTLSPacketConn`, `NewHTTPPacketConn`, their types, `ForgedStats` | [`Resolver.PacketConn`](#packetconn-our-transports-in-yours) |
 | `NewRateLimiter`, `RateLimiter` | `TunnelServer.RPS`, `Resolver.RPS` |
 | `DNSNameCapacity`, and in the package `dns` the functions for the data in `A`, `AAAA`, `CNAME`, `NS`, `MX` and `SRV` records, `MultiRRCapacity`, `UnnumberedMultiRR` | nothing; only the old message format needs them |
+| in the package `dns`, `EncodeRDataTXT`, `DecodeRDataTXT`, and the same functions for `NULL`, `CAA` and `HTTPS` records | nothing; only the client and the server need them |
 | `DnsttCompat`, `DnsttIdleTimeout`, `DnsttKeepAlive` | nothing; for a dnstt server, use a dnstt client |
-| `KCPWindowSize` | nothing; the default is best, and in v0.5 the window is 256, or as large as `PacketQueueSize` if that is smaller |
+| `PacketQueueSize`, `QueueOverflowMode`, and in the package `turbotunnel` the type `QueueOverflowMode`, its values, `DefaultQueueOverflowMode`, `ParseQueueOverflowMode`, `QueuePacketConn.Drops` and the last parameter of `NewQueuePacketConn` | nothing; the defaults are best, and in v0.5 the sizes are fixed |
+| `KCPWindowSize` | nothing; the default is best, and in v0.5 the window is always 256 |
+| `SessionCheckInterval`, `DefaultSessionCheckInterval` | nothing; in v0.5, the pause is fixed |
+| `TunnelServer.MTU` | `MaxQnameLen`, if queries should be shorter |
+| `MaxQnameLen`, `DefaultMaxQnameLen` | Keep `MaxQnameLen` until you move. v0.5 has `MaxNameLength` instead, which counts the characters of a name. That is one less: `60` instead of `61`. v0.4 does not know it yet, so the comments in the code do not say "deprecated". |
 | `ClientIDSize`, `DefaultClientIDSize` | v0.5 needs no setting for it; in v0.4, it works as before |
 
 `ListenAndServe` stays.
@@ -902,3 +908,14 @@ What to know when you change:
 - **The log** goes to `log/slog`, no longer to logrus. If your program has turned logrus off, for example to keep addresses out of a log, set `Logger` as well.
 - **Client IDs:** the old steps keep 4 bytes, also in [queries with little room](upgrading.md#queries-with-little-room).
 - The old steps have a session of their own. Do not use them beside the new calls on one tunnel, except while you change your program.
+
+### What else changes in v0.5
+
+These have no name of their own that could be marked as deprecated. You can change your program now, because what v0.5 needs also works with v0.4:
+
+| In v0.4 | In v0.5 |
+|---|---|
+| `ListenAndServe` without a `Logger` logs to the standard logger of logrus | It logs to `slog.Default()`, like `Serve`. If your program turns logrus off or reads its lines, set `Logger`. |
+| The errors of closed streams match `net.ErrClosed`, and also `io.ErrClosedPipe` | They match only `net.ErrClosed` |
+| A tunnel works if the program clears `PubKey` after `NewTunnelServer` | `PubKey` has to stay set |
+| The library accepts some values that the command-line client refuses: a `KeepAlive` that is as long as `IdleTimeout`, a negative `ReconnectMinDelay` or `ReconnectMaxDelay`, a `ReconnectMaxDelay` that is shorter than `ReconnectMinDelay`, and a `RecordType` with a space or a line break at one end. The defaults count as well: a `ReconnectMinDelay` of 1 minute needs a longer `ReconnectMaxDelay` than the default, 30 seconds. | Both refuse them |

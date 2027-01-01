@@ -83,7 +83,7 @@ In the browser, set the SOCKS5 proxy to the address after `-listen`, here `127.0
 
 ## Change settings with DNSTM
 
-Where these pages name a flag of the server, such as `-mtu` or `-queue-size`, use the setting of DNSTM. For a new tunnel, `tunnel add` has flags with two dashes, such as `--mtu` and `--queue-size`. For an existing one:
+Where these pages name a flag of the server, such as `-mtu` or `-idle-timeout`, use the setting of DNSTM. For a new tunnel, `tunnel add` has flags with two dashes, such as `--mtu` and `--idle-timeout`. For an existing one:
 
 1. Write the configuration to a file. Make a new one each time: loading an old one removes the tunnels that you have added since, with their keys.
 
@@ -120,7 +120,7 @@ The key and the domain can stay, so your users keep their public key. They are c
 
 5. Compare the public key: `sudo dnstm tunnel status -t my-tunnel`.
 
-If you had set `-idle-timeout`, `-keepalive`, `-clientid-size`, `-dnstt-compat`, `-mtu`, `-fallback` or the sizes of the queues, give `tunnel add` the same values. Leave out `-record-type` if DNSTM refuses it: from v0.4.0 on, the server answers every type without it. With `--backend socks`, the clients need the login of the new proxy. To keep your own proxy instead, for example on port 8000, add it first and use `--backend my-proxy`:
+If you had set `-idle-timeout`, `-keepalive`, `-clientid-size`, `-dnstt-compat`, `-mtu` or `-fallback`, give `tunnel add` the same values. Leave out `-queue-size`, `-kcp-window-size` and `-queue-overflow`: they are [deprecated](upgrading.md#moving-to-v05), and the defaults are best. Leave out `-record-type` if DNSTM refuses it: from v0.4.0 on, the server answers every type without it. With `--backend socks`, the clients need the login of the new proxy. To keep your own proxy instead, for example on port 8000, add it first and use `--backend my-proxy`:
 
 ```sh
 sudo dnstm backend add -t my-proxy --type custom --address 127.0.0.1:8000

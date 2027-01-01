@@ -95,9 +95,9 @@ These flags apply to all transports (UDP, TCP, DoH, DoT) on the client side. The
 
 | Flag                   | Description                                                        | Default |
 | ---------------------- | ------------------------------------------------------------------ | ------- |
-| `-queue-size N`        | Packet queue size for transport and DNS layers. Keep the default: half of it is the window of KCP, so a smaller one makes downloads slower. | `512`   |
+| `-queue-size N`        | [Deprecated](upgrading.md#moving-to-v05), but works as before in v0.4. Packet queue size for transport and DNS layers. Leave it out: half of it is the window of KCP, so a smaller one makes downloads slower. | `512`   |
 | `-kcp-window-size N`   | [Deprecated](upgrading.md#moving-to-v05), but works as before in v0.4. KCP send/receive window size in packets (0 = queue-size/2). Must be <= queue-size, and is at most 65535. Leave it out, see [Websites load slowly beside a download](tuning.md#websites-load-slowly-beside-a-download). | `0`     |
-| `-queue-overflow MODE` | Queue overflow behavior: `drop` (silent discard, KCP retransmits) or `block` (backpressure). | `drop`  |
+| `-queue-overflow MODE` | [Deprecated](upgrading.md#moving-to-v05), but works as before in v0.4. Queue overflow behavior: `drop` (silent discard, KCP retransmits) or `block` (backpressure). | `drop`  |
 
 > **Note:** Keep the default, `drop`: KCP sends lost packets again. With the default sizes, a queue hardly ever overflows. The client and the server can use different modes.
 
@@ -105,7 +105,7 @@ These flags apply to all transports (UDP, TCP, DoH, DoT) on the client side. The
 
 | Flag                | Description                                                                 | Default |
 | ------------------- | --------------------------------------------------------------------------- | ------- |
-| `-max-qname-len N`  | Max total QNAME length in wire format (0 = default)                         | `101`   |
+| `-max-qname-len N`  | Max total QNAME length in wire format (0 = default). v0.5 has [`-max-name-length`](upgrading.md#moving-to-v05) instead. | `101`   |
 | `-max-num-labels N` | Max data labels before the tunnel domain (0 = unlimited, 1 = most DNS-like) | `0`     |
 
 Lower values make uploads slower, but work with more resolvers, see [Resolvers that take only short names](resolvers.md#resolvers-that-take-only-short-names). `253` makes them several times as fast where such names get through, see [Faster uploads with long names](resolvers.md#faster-uploads-with-long-names). The size of the answers is set on the server, with [`-mtu`](tuning.md#payload-sizes).

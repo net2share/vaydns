@@ -207,10 +207,11 @@ func TestCheckValues(t *testing.T) {
 		{nil, map[string]any{"udp": "127.0.0.1:0", "tcp": "127.0.0.1:0"}, nil},
 		{[]string{"-tcp", "none", "-fallback", "127.0.0.1:8888", "-keepalive", "0", "-idle-timeout", "2m"},
 			map[string]any{"tcp": "none", "fallback": "127.0.0.1:8888", "keepalive": "2s", "idle_timeout": "2m0s", "session_timeout": "4m0s", "outage_timeout": "4m0s"}, nil},
-		{[]string{"-mtu", "5000", "-queue-size", "100"}, map[string]any{"mtu": 4096, "answer_bytes.txt": 3785, "queue_size": 100, "kcp_window_size": 50}, []string{"-mtu 5000 is more than"}},
+		{[]string{"-mtu", "5000", "-queue-size", "100"}, map[string]any{"mtu": 4096, "answer_bytes.txt": 3785, "queue_size": 100, "kcp_window_size": 50}, []string{"-mtu 5000 is more than", "-queue-size is deprecated"}},
 		{[]string{"-max-silent-memory", "1000"}, map[string]any{"max_silent_memory": "1000", "max_silent_memory_bytes": float64(1000 << 20), "session_timeout": "20s", "outage_timeout": "2m0s"}, nil},
 		{[]string{"-max-silent-memory", "none"}, map[string]any{"max_silent_memory": "none", "max_silent_memory_bytes": 0, "session_timeout": "20s", "outage_timeout": "20s"}, nil},
-		{[]string{"-queue-size", "200000"}, map[string]any{"queue_size": 200000, "kcp_window_size": 65535}, []string{"a KCP window of 100000 packets is more than KCP can use"}},
+		{[]string{"-queue-size", "200000"}, map[string]any{"queue_size": 200000, "kcp_window_size": 65535}, []string{"a KCP window of 100000 packets is more than KCP can use", "-queue-size is deprecated"}},
+		{[]string{"-kcp-window-size", "128", "-queue-overflow", "block"}, map[string]any{"queue_size": 512, "kcp_window_size": 128, "queue_overflow": "block"}, []string{"-kcp-window-size is deprecated", "-queue-overflow is deprecated"}},
 		{[]string{"-mtu", "600"}, map[string]any{"mtu": 600, "answer_bytes.a": nil, "limits.min_mtu_by_type.a": 730}, []string{"there is more room"}},
 		{[]string{"-mtu", "512"}, map[string]any{"answer_bytes.txt": 362, "shortest_domain.answer_bytes.txt": 362}, nil}, // for clients with the default -max-qname-len
 		{[]string{"-mtu", "382"}, map[string]any{"answer_bytes.txt": 238, "answer_bytes.caa": nil, "answer_bytes.https": nil}, nil},

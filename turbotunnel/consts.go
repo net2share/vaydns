@@ -16,8 +16,13 @@ const QueueSize = 512
 
 // QueueOverflowMode controls how QueuePacketConn behaves when its queues are
 // full.
+//
+// Deprecated: Leave the mode empty, the default is best. It goes away in v0.5.
 type QueueOverflowMode string
 
+// The values of a QueueOverflowMode.
+//
+// Deprecated: They go away in v0.5, with QueueOverflowMode.
 const (
 	// QueueOverflowDrop silently drops packets when queues are full. This is
 	// the original dnstt/vaydns behavior and the correct default for
@@ -31,6 +36,8 @@ const (
 )
 
 // ParseQueueOverflowMode validates a queue overflow mode string.
+//
+// Deprecated: It goes away in v0.5, with QueueOverflowMode.
 func ParseQueueOverflowMode(s string) (QueueOverflowMode, error) {
 	switch mode := QueueOverflowMode(strings.ToLower(s)); mode {
 	case "":

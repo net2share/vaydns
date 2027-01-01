@@ -180,15 +180,25 @@ func TestStart(t *testing.T) {
 }
 
 // The log warns once of a flag that goes away, and only if it is used. With -dnstt-compat,
-// -clientid-size has no effect, so the log says nothing about it.
+// -clientid-size has no effect, so the log says nothing about it. There is no warning for
+// -max-qname-len, because v0.4 has nothing else for it.
 func TestDeprecatedFlags(t *testing.T) {
 	const dnstt, idSize = `level=warning msg="-dnstt-compat is deprecated`, `level=warning msg="-clientid-size is deprecated`
-	const window = `level=warning msg="-kcp-window-size is deprecated`
+	const window, queue = `level=warning msg="-kcp-window-size is deprecated`, `level=warning msg="-queue-size is deprecated`
+	const overflow, pause = `level=warning msg="-queue-overflow is deprecated`, `level=warning msg="-session-check-interval is deprecated`
 	for args, expected := range map[string]string{"": "", "-dnstt-compat=false": "", "-dnstt-compat": dnstt,
-		"-clientid-size 4": idSize, "-clientid-size 2 -dnstt-compat": dnstt, "-kcp-window-size 128": window, "-queue-size 256": ""} {
+		"-clientid-size 4": idSize, "-clientid-size 2 -dnstt-compat": dnstt, "-kcp-window-size 128": window,
+		"-queue-size 256": queue, "-queue-size 512": queue, "-queue-overflow block": overflow, "-queue-overflow drop": overflow,
+		"-record-type a": "", "-max-qname-len 80": "", "-session-check-interval 1s": pause} {
 		output, _ := runUntil(t, listening, strings.Fields(args)...)
 		if n := strings.Count(output, "deprecated"); n != min(len(expected), 1) || !strings.Contains(output, expected) {
 			t.Errorf("%q: expected only %q, got:\n%s", args, expected, output)
+		}
+	}
+	output, _ := runUntil(t, listening, "-queue-overflow=block", "-kcp-window-size=128", "-queue-size=256")
+	for _, expected := range []string{queue, window, overflow} {
+		if strings.Count(output, expected) != 1 || strings.Count(output, "deprecated") != 3 {
+			t.Errorf("expected %q once, got:\n%s", expected, output)
 		}
 	}
 }

@@ -2095,12 +2095,12 @@ Example:
 	// idle-timeout. Should match the client's -keepalive value.
 	flag.StringVar(&keepAliveStr, "keepalive", defaultKeepAlive.String(), "keepalive ping interval (e.g. 2s, 500ms); must be less than idle-timeout")
 	flag.BoolVar(&compatDnstt, "dnstt-compat", false, "deprecated, goes away in v0.5: use original dnstt wire format (8-byte ClientID, padding prefixes)")
-	flag.IntVar(&clientIDSize, "clientid-size", 0, "deprecated, but works as before in v0.4; v0.5 ignores it: accept only clients with this client ID size in bytes (default 4 and 2, the defaults of clients since v0.3.0 and before). With many clients, 4 is better, because those with 2 bytes can get the same ID and interrupt each other; then clients before v0.3.0 can only connect if they set 4 too. Ignored when -dnstt-compat is set")
-	flag.StringVar(&recordTypeStr, "record-type", "", "deprecated: without it, the server answers every record type, each client with the one that it uses. With it, only this one: txt, null, cname, a, aaaa, mx, ns, srv, caa, private, https, ptr, or a number from 65280 to 65534")
-	flag.IntVar(&queueSize, "queue-size", turbotunnel.QueueSize, "packet queue size for DNS tunnel transport, at least 32")
+	flag.IntVar(&clientIDSize, "clientid-size", 0, "deprecated, but works as before in v0.4; goes away in v0.5: accept only clients with this client ID size in bytes (default 4 and 2, the defaults of clients since v0.3.0 and before). With many clients, 4 is better, because those with 2 bytes can get the same ID and interrupt each other; then clients before v0.3.0 can only connect if they set 4 too. Ignored when -dnstt-compat is set")
+	flag.StringVar(&recordTypeStr, "record-type", "", "deprecated, goes away in v0.5: without it, the server answers every record type, each client with the one that it uses. With it, only this one: txt, null, cname, a, aaaa, mx, ns, srv, caa, private, https, ptr, or a number from 65280 to 65534")
+	flag.IntVar(&queueSize, "queue-size", turbotunnel.QueueSize, "deprecated, but works as before in v0.4; goes away in v0.5: packet queue size for DNS tunnel transport, at least 32; the default is best")
 	flag.IntVar(&kcpWindowSize, "kcp-window-size", 0, "deprecated, but works as before in v0.4; goes away in v0.5: KCP send/receive window size in packets (0 = queue-size/2, which is best)")
 	flag.StringVar(&maxSilentMemoryStr, "max-silent-memory", "auto", "how much memory, in MB, sessions can hold together while they wait for clients that are silent, for example in an outage; above it, the most silent one ends (auto = as long as enough memory is left, and at most half of all memory, or 1 GB if that is more; none = no session waits for longer than twice -idle-timeout)")
-	flag.StringVar(&queueOverflowStr, "queue-overflow", string(turbotunnel.DefaultQueueOverflowMode), "queue overflow behavior: drop or block")
+	flag.StringVar(&queueOverflowStr, "queue-overflow", string(turbotunnel.DefaultQueueOverflowMode), "deprecated, but works as before in v0.4; goes away in v0.5: queue overflow behavior: drop (which is best) or block")
 
 	var logLevel string
 	flag.StringVar(&logLevel, "log-level", "info", "log level (debug, info, warning, error)")
@@ -2428,8 +2428,10 @@ Example:
 			os.Exit(process.ExitConfig)
 		}
 		log.Infof("transport config: queue-size=%d kcp-window-size=%d queue-overflow=%s", queueSize, kcpWindowSize, queueOverflowMode)
-		if explicitFlags["kcp-window-size"] {
-			log.Warnf("-kcp-window-size is deprecated, but works as before in v0.4; it goes away in v0.5. Leave it out: the default is best")
+		for _, name := range []string{"queue-size", "kcp-window-size", "queue-overflow"} {
+			if explicitFlags[name] {
+				log.Warnf("-%s is deprecated, but works as before in v0.4; it goes away in v0.5. Leave it out: the default is best", name)
+			}
 		}
 
 		var wireConfig turbotunnel.WireConfig
@@ -2446,12 +2448,12 @@ Example:
 				os.Exit(process.ExitConfig)
 			}
 			if explicitFlags["clientid-size"] {
-				log.Warnf("-clientid-size is deprecated, but works as before in v0.4, so keep it if you need it; v0.5 will ignore it")
+				log.Warnf("-clientid-size is deprecated, but works as before in v0.4, so keep it if you need it; it goes away in v0.5")
 			}
 			wireConfig = turbotunnel.WireConfig{ClientIDSize: clientIDSize}
 		}
 		if recordTypeStr != "" && !compatDnstt {
-			log.Warnf("-record-type is deprecated: leave it out, then each client can use the record type that works for it")
+			log.Warnf("-record-type is deprecated and goes away in v0.5: leave it out, then each client can use the record type that works for it")
 		}
 		log.Infof("wire config: clientid-size=%s compat=%v", idSizes(wireConfig), wireConfig.Compat)
 		served, err := newDomains(names)

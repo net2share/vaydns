@@ -31,7 +31,7 @@ type upstreamConn interface {
 }
 
 // splitUpstream returns the network and the address in the value of -upstream. A Unix socket is
-// "unix:" and a path with a slash. Without one, it is a port of the host "unix", as up to v0.3.0.
+// "unix:" and a path with a slash. Without one, it is a port of the host "unix", as up to v0.3.0. In v0.5, "unix:" always means a socket.
 func splitUpstream(upstream string) (network, address string) {
 	if path, ok := strings.CutPrefix(upstream, "unix:"); ok && strings.Contains(path, "/") {
 		return "unix", path

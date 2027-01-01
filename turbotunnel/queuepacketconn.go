@@ -45,7 +45,8 @@ type QueuePacketConn struct {
 
 // NewQueuePacketConn makes a new QueuePacketConn, set to track recent peers
 // for at least a duration of timeout. If queueSize is <= 0, the default
-// QueueSize is used. If overflowMode is empty, QueueOverflowDrop is used.
+// QueueSize is used. If overflowMode is empty, QueueOverflowDrop is used. In v0.5, it
+// has no overflowMode any more. Until then, leave it empty.
 func NewQueuePacketConn(localAddr net.Addr, timeout time.Duration, queueSize int, overflowMode QueueOverflowMode) *QueuePacketConn {
 	if queueSize <= 0 {
 		queueSize = QueueSize
@@ -89,6 +90,8 @@ func (c *QueuePacketConn) QueueIncoming(p []byte, addr net.Addr) {
 }
 
 // Drops returns whether a full queue loses packets, instead of letting the writer wait.
+//
+// Deprecated: Only the server needs it. It goes away in v0.5, with QueueOverflowMode.
 func (c *QueuePacketConn) Drops() bool { return c.overflowMode != QueueOverflowBlock }
 
 // OutgoingQueue returns the queue of outgoing packets corresponding to addr,
