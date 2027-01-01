@@ -81,6 +81,8 @@ func (c *streamConn) opError(op string, err error) error {
 		err = os.ErrDeadlineExceeded
 	case errors.Is(err, io.ErrClosedPipe):
 		err = errStreamClosed
+	case !errors.Is(err, net.ErrClosed): // the session is lost, or a faulty server has made the stream unusable
+		err = fmt.Errorf("%w (%w)", net.ErrClosed, err)
 	}
 	return &net.OpError{Op: op, Net: c.local.Network(), Source: c.local, Addr: c.remote, Err: err}
 }

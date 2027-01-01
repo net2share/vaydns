@@ -47,8 +47,13 @@ func TestStreamConn(t *testing.T) {
 // newStream returns a stream of a tunnel, the server's side of it, and the tunnel's
 // side of the connection below.
 func newStream(t *testing.T) (net.Conn, *smux.Stream, net.Conn) {
+	return newStreamOn(t, func(conn net.Conn) net.Conn { return conn })
+}
+
+// newStreamOn is like newStream, with what wrap returns as the tunnel's side of the connection below.
+func newStreamOn(t *testing.T, wrap func(net.Conn) net.Conn) (net.Conn, *smux.Stream, net.Conn) {
 	clientConn, serverConn := net.Pipe()
-	tunnel := &Tunnel{noiseChannel: clientConn, live: newLiveness(), KeepAlive: time.Second, IdleTimeout: time.Minute}
+	tunnel := &Tunnel{noiseChannel: wrap(clientConn), live: newLiveness(), KeepAlive: time.Second, IdleTimeout: time.Minute}
 	server, err := smux.Server(serverConn, tunnel.smuxConfig())
 	if err != nil {
 		t.Fatal(err)
@@ -67,6 +72,19 @@ func newStream(t *testing.T) (net.Conn, *smux.Stream, net.Conn) {
 	// This also keeps accepted: smux closes a stream that nobody uses any more.
 	t.Cleanup(func() { tunnel.Close(); accepted.Close(); server.Close() })
 	return stream, accepted, clientConn
+}
+
+// writeFailsConn is a connection whose writes fail once a stream sends data.
+type writeFailsConn struct {
+	net.Conn
+	err error
+}
+
+func (c *writeFailsConn) Write(p []byte) (int, error) {
+	if len(p) > smuxHeader { // not the frame that opens the stream
+		return 0, c.err
+	}
+	return c.Conn.Write(p)
 }
 
 func TestStreamAddr(t *testing.T) {
@@ -120,6 +138,19 @@ func TestStreamErrors(t *testing.T) {
 			mustBe(t, what, err, net.ErrClosed)
 			mustBe(t, what, err, io.ErrClosedPipe) // as in v0.2.9
 		}
+	})
+
+	// The connection below can fail in the middle of a write, for example when the tunnel is closed at that moment.
+	t.Run("lost", func(t *testing.T) {
+		cause := errors.New("no connection any more")
+		stream, _, _ := newStreamOn(t, func(conn net.Conn) net.Conn { return &writeFailsConn{Conn: conn, err: cause} })
+		stream.SetDeadline(time.Now().Add(10 * time.Second))
+		_, writeErr := stream.Write(make([]byte, 1))
+		_, againErr := stream.Write(make([]byte, 1))
+		for what, err := range map[string]error{"Write": writeErr, "the next Write": againErr} {
+			mustBe(t, what, err, net.ErrClosed)
+		}
+		mustBe(t, "Write", writeErr, cause) // the program can see why
 	})
 
 	// io.Copy returns nil when all is copied, and the errors of the writer as they are.
