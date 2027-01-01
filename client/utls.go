@@ -165,6 +165,10 @@ func sameHello(dialTLSContext, dialTCP dialFunc) (first, more dialFunc) {
 // lists independently. With TLS 1.3, it also takes out SCT if the hello asks for
 // OCSP as well: when a server such as Cloudflare sends the SCTs first, uTLS
 // computes a wrong hash (https://github.com/refraction-networking/utls/pull/445).
+//
+// It also adds a cipher suite with AES-GCM for each kind of certificate, RSA and ECDSA,
+// if there is no modern one. Without one, a server with TLS 1.2 chooses a suite that
+// HTTP/2 does not allow, and can end the connection (RFC 9113, section 9.2.2).
 // Other hellos are left as they are.
 func fixRandomHello(uconn *utls.UConn) error {
 	switch uconn.ClientHelloID.Client {
@@ -204,6 +208,20 @@ func fixRandomHello(uconn *utls.UConn) error {
 	shares.KeyShares = slices.DeleteFunc(shares.KeyShares, func(s utls.KeyShare) bool { return !slices.Contains(curves.Curves, s.Group) })
 	if has(utls.X25519) {
 		shares.KeyShares = slices.DeleteFunc(shares.KeyShares, func(s utls.KeyShare) bool { return s.Group == utls.CurveP256 })
+	}
+	hello := uconn.HandshakeState.Hello
+	for _, modern := range [][]uint16{
+		{utls.TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256, utls.TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384, utls.TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256},
+		{utls.TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256, utls.TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384, utls.TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256},
+	} {
+		if !slices.ContainsFunc(hello.CipherSuites, func(suite uint16) bool { return slices.Contains(modern, suite) }) {
+			// As uTLS orders them: first those of TLS 1.3 (0x13..), then those of TLS 1.2, then all older ones.
+			place := slices.IndexFunc(hello.CipherSuites, func(suite uint16) bool { return suite>>8 != 0x13 })
+			if place < 0 {
+				place = len(hello.CipherSuites)
+			}
+			hello.CipherSuites = slices.Insert(slices.Clone(hello.CipherSuites), place, modern[0])
+		}
 	}
 	return nil
 }

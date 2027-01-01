@@ -2,13 +2,22 @@ package client
 
 import (
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
 	"crypto/tls"
+	"crypto/x509"
+	"encoding/binary"
+	"io"
+	"log"
+	"math/big"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	utls "github.com/refraction-networking/utls"
 )
@@ -191,6 +200,97 @@ func TestRandomHelloSCT(t *testing.T) {
 					t.Errorf("hellos with %+v: %t", a, seen[a])
 				}
 			}
+		}
+	}
+}
+
+// HTTP/2 does not allow the older cipher suites of TLS 1.2, and a server may end a connection
+// with one. These hellos had no other suite for the certificate of the server.
+func TestRandomHelloHTTP2(t *testing.T) {
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	template := &x509.Certificate{SerialNumber: big.NewInt(1), NotAfter: time.Now().Add(time.Hour)}
+	der, err := x509.CreateCertificate(rand.Reader, template, template, &key.PublicKey, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, test := range []struct {
+		name   string
+		seed   uint64
+		config *tls.Config // nil for the RSA certificate of httptest
+	}{
+		{"RSA", 617, nil},
+		{"ECDSA", 3255, &tls.Config{Certificates: []tls.Certificate{{Certificate: [][]byte{der}, PrivateKey: key}}}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			server := httptest.NewUnstartedServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+			server.EnableHTTP2, server.TLS = true, test.config
+			server.Config.ErrorLog = log.New(io.Discard, "", 0)
+			server.StartTLS()
+			defer server.Close()
+			id := *UTLSLookup("random")
+			id.Seed = new(utls.PRNGSeed)
+			binary.LittleEndian.PutUint64(id.Seed[:], test.seed*0x9e3779b97f4a7c15)
+			req, err := http.NewRequestWithContext(t.Context(), "GET", server.URL, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			resp, err := NewUTLSRoundTripper(&utls.Config{InsecureSkipVerify: true}, &id).RoundTrip(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			resp.Body.Close()
+			if resp.ProtoMajor != 2 || resp.TLS != nil && resp.TLS.Version != tls.VersionTLS12 {
+				t.Errorf("%s, so this hello does not test it any more", resp.Proto)
+			}
+		})
+	}
+}
+
+// Every random hello has a modern cipher suite for both kinds of certificates, and all suites of
+// TLS 1.2 before the older ones, as uTLS puts them. Anywhere else, it would make the hello easy
+// to recognize.
+func TestRandomHelloSuites(t *testing.T) {
+	var olds []uint16 // that also work below TLS 1.2
+	for _, suite := range append(tls.CipherSuites(), tls.InsecureCipherSuites()...) {
+		if slices.Contains(suite.SupportedVersions, tls.VersionTLS10) {
+			olds = append(olds, suite.ID)
+		}
+	}
+	for i := uint64(0); i < 4000; i++ { // 617 has none for RSA, and 3255 none for ECDSA
+		id := *UTLSLookup("random")
+		id.Seed = new(utls.PRNGSeed)
+		binary.LittleEndian.PutUint64(id.Seed[:], i*0x9e3779b97f4a7c15)
+		uconn := utls.UClient(nil, &utls.Config{ServerName: "example.com"}, id)
+		if err := fixRandomHello(uconn); err != nil {
+			t.Fatal(err)
+		}
+		// The handshake builds the hello once more.
+		if err := uconn.BuildHandshakeState(); err != nil {
+			t.Fatal(err)
+		}
+		suites := utls.UnmarshalClientHello(uconn.HandshakeState.Hello.Raw).CipherSuites
+		rsa, ecdsa, older := false, false, false
+		for n, suite := range suites {
+			isOld := slices.Contains(olds, suite)
+			if older && !isOld {
+				t.Fatalf("seed %d: a suite of TLS 1.2 behind an older one: %x", i, suites)
+			}
+			older = isOld
+			if suite>>8 == 0x13 && n > 0 && suites[n-1]>>8 != 0x13 {
+				t.Fatalf("seed %d: a suite of TLS 1.3 behind another one: %x", i, suites)
+			}
+			switch suite {
+			case utls.TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256, utls.TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384, utls.TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256:
+				rsa = true
+			case utls.TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256, utls.TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384, utls.TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256:
+				ecdsa = true
+			}
+		}
+		if !rsa || !ecdsa {
+			t.Fatalf("seed %d: no modern suite for RSA (%t) or ECDSA (%t)", i, rsa, ecdsa)
 		}
 	}
 }
