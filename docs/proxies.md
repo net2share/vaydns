@@ -66,7 +66,7 @@ Every program that takes TCP connections can be behind the server: put its addre
 
 With `-upstream unix:/run/app/s.sock`, the server forwards to a Unix socket instead of a TCP port, so the program behind it needs no port that others on the machine can use. This does not work on Windows.
 
-- The path must have a slash. `unix:8000` is port 8000 of a host with the name `unix`.
+- The path must have a slash. `unix:8000` is port 8000 of a host with the name `unix`, but a socket in v0.5.
 - The server needs the right to write to the socket, and to enter the directories above it. If it runs as another user than the program, give both a common group and the socket the mode `0660`.
 - Put the socket into a directory in which only the program can create files, such as `/run/app`. In `/tmp`, another user of the machine could create it first and get all connections.
 - The socket can be missing at the start of the server, and the program can replace it at any time, because the server connects anew for each stream. In a container, mount the directory of the socket. If you mount the socket itself, the container keeps the old one when the program starts again.

@@ -51,17 +51,21 @@ import (
 
 // Default timeouts for VayDNS mode.
 const (
-	DefaultIdleTimeout          = 10 * time.Second
-	DefaultKeepAlive            = 2 * time.Second
-	DefaultOpenStreamTimeout    = 30 * time.Second
-	DefaultReconnectDelay       = 1 * time.Second // of ReconnectMinDelay
-	DefaultReconnectMaxDelay    = 30 * time.Second
+	DefaultIdleTimeout         = 10 * time.Second
+	DefaultKeepAlive           = 2 * time.Second
+	DefaultOpenStreamTimeout   = 30 * time.Second
+	DefaultReconnectDelay      = 1 * time.Second // of ReconnectMinDelay
+	DefaultReconnectMaxDelay   = 30 * time.Second
+	DefaultUDPResponseTimeout  = 500 * time.Millisecond
+	DefaultUDPWorkers          = 100
+	DefaultUDPQueriesPerSocket = 5
+	DefaultMaxStreams          = 0 // unlimited
+	DefaultHandshakeTimeout    = 15 * time.Second
+
+	// DefaultSessionCheckInterval is the default of Tunnel.SessionCheckInterval.
+	//
+	// Deprecated: It goes away in v0.5, with Tunnel.SessionCheckInterval.
 	DefaultSessionCheckInterval = 500 * time.Millisecond
-	DefaultUDPResponseTimeout   = 500 * time.Millisecond
-	DefaultUDPWorkers           = 100
-	DefaultUDPQueriesPerSocket  = 5
-	DefaultMaxStreams           = 0 // unlimited
-	DefaultHandshakeTimeout     = 15 * time.Second
 )
 
 // Default timeouts for dnstt compatibility mode.
@@ -267,6 +271,9 @@ type TunnelServer struct {
 	// MTU is the most data that KCP may put into a query, at least 25 (default: 0 or
 	// less = as much as fits). InitiateKCPConn replaces it by the number that is in
 	// use.
+	//
+	// Deprecated: Leave it 0. For shorter queries, use MaxQnameLen. MTU works as before in
+	// v0.4, and goes away in v0.5.
 	MTU int
 
 	// DnsttCompat enables the original dnstt wire format (8-byte ClientID,
@@ -289,6 +296,10 @@ type TunnelServer struct {
 	// with DnsttCompat). There is no difference between 253 and more. Many resolvers
 	// drop queries with longer names than the default, and some need even shorter ones,
 	// such as 80 or 61.
+	//
+	// v0.5 has MaxNameLength instead. That counts the characters of a name, which is one
+	// less: 60 instead of 61. MaxQnameLen is not marked as deprecated, because v0.4 has
+	// nothing else for it: keep it until you move to v0.5.
 	MaxQnameLen int
 
 	// MaxNumLabels is the maximum number of data labels (default: 0 or less =
@@ -309,6 +320,9 @@ type TunnelServer struct {
 
 // NewTunnelServer creates a TunnelServer from the tunnel domain and the public key of the
 // server, 64 hex digits. Its errors begin with "invalid domain" or "pubkey format error".
+//
+// Leave PubKey set. In v0.4, the tunnel also works if the program clears it afterwards, but not
+// in v0.5.
 func NewTunnelServer(addr string, pubKeyString string) (TunnelServer, error) {
 	domain, err := dns.ParseName(addr)
 	if err == nil && addr == "" {
@@ -497,27 +511,46 @@ type Tunnel struct {
 	// than the host of the URL of a DoH resolver, but addresses of resolvers can be in them.
 	//
 	// ListenAndServe uses it as well if it is set, and otherwise the standard logger of
-	// logrus. The Initiate* steps and the functions of this package always use that one.
+	// logrus, but slog.Default() from v0.5 on. The Initiate* steps and the functions of this
+	// package always use that of logrus.
 	Logger *slog.Logger
 
 	// Session configuration. Zero values use defaults. The Initiate* steps do not use
-	// MaxStreams and the three fields after it.
+	// MaxStreams, ReconnectMinDelay, ReconnectMaxDelay and SessionCheckInterval.
 	//
 	// A session ends after 1.5 times IdleTimeout without data from the server. If the server does
 	// not answer anything at all, the network or the resolver has probably failed, and open streams
 	// may go on later. So the session waits for 12 times IdleTimeout, at most 2 minutes, but at
 	// least twice IdleTimeout. OnState learns of the silence after twice IdleTimeout. The Initiate*
 	// steps always wait for twice IdleTimeout.
-	IdleTimeout          time.Duration                 // default: 10s (2m with DnsttCompat)
-	KeepAlive            time.Duration                 // default: 2s (10s with DnsttCompat); at most IdleTimeout
-	OpenStreamTimeout    time.Duration                 // default and at most: 30s
-	MaxStreams           int                           // default: 0 or less (unlimited)
-	ReconnectMinDelay    time.Duration                 // default: 1s; the pause after a failure doubles from here
-	ReconnectMaxDelay    time.Duration                 // default: 30s, at least ReconnectMinDelay
-	SessionCheckInterval time.Duration                 // default: 500ms; the pause of Serve after a temporary error of the listener
-	HandshakeTimeout     time.Duration                 // default: 15s
-	PacketQueueSize      int                           // default: QueueSize (512)
-	QueueOverflowMode    turbotunnel.QueueOverflowMode // default: drop
+	IdleTimeout       time.Duration // default: 10s (2m with DnsttCompat)
+	KeepAlive         time.Duration // default: 2s (10s with DnsttCompat); at most IdleTimeout
+	OpenStreamTimeout time.Duration // default and at most: 30s
+	MaxStreams        int           // default: 0 or less (unlimited)
+	ReconnectMinDelay time.Duration // default: 1s; the pause after a failure doubles from here
+	ReconnectMaxDelay time.Duration // default: 30s, at least ReconnectMinDelay
+	HandshakeTimeout  time.Duration // default: 15s
+
+	// SessionCheckInterval is the pause of Serve after a temporary error of the listener
+	// (default: 500ms).
+	//
+	// Deprecated: Leave it 0. It works as before in v0.4, and goes away in v0.5, where the pause
+	// is fixed.
+	SessionCheckInterval time.Duration
+
+	// PacketQueueSize is how many packets a queue of the tunnel can hold (default:
+	// turbotunnel.QueueSize, 512). Half of it is also the default of KCPWindowSize.
+	//
+	// Deprecated: Leave it 0, the default is best. It works as before in v0.4, and goes away in
+	// v0.5, where the size is fixed.
+	PacketQueueSize int
+
+	// QueueOverflowMode is what happens to a packet when a queue is full (default: drop, so
+	// KCP sends it again later).
+	//
+	// Deprecated: Leave it empty, the default is best. It works as before in v0.4, and goes away
+	// in v0.5.
+	QueueOverflowMode turbotunnel.QueueOverflowMode
 
 	// KCPWindowSize is how many packets of KCP can be under way in each direction (default:
 	// PacketQueueSize/2).
@@ -586,6 +619,8 @@ var errReplaced = errors.New("the connection was replaced by a newer one")
 // NewTunnel returns &Tunnel{Resolver: resolver, TunnelServer: tunnelServer}, and no error.
 // Settings that can never work are an error of the call that connects, because they can
 // still be changed until then.
+//
+// Deprecated: Use &Tunnel{Resolver: resolver, TunnelServer: tunnelServer}. It goes away in v0.5.
 func NewTunnel(resolver Resolver, tunnelServer TunnelServer) (*Tunnel, error) {
 	return &Tunnel{
 		Resolver:     resolver,
@@ -1072,7 +1107,7 @@ func (t *Tunnel) openDNS(tr *transport, domain dns.Name) {
 // mtu is an upper limit like TunnelServer.MTU, or 0 for none. When it is called again,
 // it closes the old connection and all layers above it, unless it fails.
 //
-// Deprecated: Use Connect, and TunnelServer.MTU for the limit. It goes away in v0.5.
+// Deprecated: Use Connect, and TunnelServer.MaxQnameLen for shorter queries. It goes away in v0.5.
 func (t *Tunnel) InitiateKCPConn(mtu int) error {
 	mtu, err := t.initiateKCPConn(mtu)
 	if err == nil {

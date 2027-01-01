@@ -30,6 +30,7 @@ const (
 	// DnsttCompat. Do not make it larger: many resolvers drop queries with names of more
 	// than 101 characters, and then the client does not work at all. The names have at
 	// most 100, because this also counts the length of the first label.
+	// DefaultMaxQnameLen goes away in v0.5, with TunnelServer.MaxQnameLen.
 	DefaultMaxQnameLen = 101
 
 	// DefaultClientIDSize is the size that the client tries first if

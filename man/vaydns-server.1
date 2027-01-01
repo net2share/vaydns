@@ -340,8 +340,9 @@ When set, the
 option is ignored.
 .
 .It Fl clientid-size Ar N
-Deprecated: v0.5 works without this option and ignores it.
-In v0.4, it works as before, so keep it where you need it.
+Deprecated: it works as before in v0.4, and goes away in v0.5,
+which needs no setting for it.
+Keep it where you need it, and take it out before you move to v0.5.
 .Pp
 Accept only clients with this ClientID size in bytes.
 Default:
@@ -375,7 +376,8 @@ Ignored when
 is set.
 .
 .It Fl record-type Ar TYPE
-Deprecated: leave it out.
+Deprecated: it goes away in v0.5.
+Leave it out.
 Then the server answers all record types at the same time, each client with the one that it uses.
 With this option, the server answers only this type, and the clients must use the same:
 .Cm txt ,
@@ -391,7 +393,8 @@ With this option, the server answers only this type, and the clients must use th
 .Cm https ,
 .Cm ptr ,
 or a number from 65280 to 65534.
-If all your clients use the same record type, you can keep this option until v0.5.
+If all your clients use the same record type, you can keep this option,
+but take it out before you move to v0.5.
 With
 .Fl dnstt-compat ,
 the type is always
@@ -424,11 +427,12 @@ Default:
 .Cm auto .
 .
 .It Fl queue-size Ar N
+Deprecated: it works as before in v0.4, and goes away in v0.5.
+Leave it out, the default is best.
 Packet queue size for the transport and DNS layers, at least 32.
 Lost packets and acknowledgements go first, and have a queue of their own for up
 to 256 packets per client.
-Keep the default: half of it is the window of KCP, so a smaller one makes
-downloads slower.
+Half of it is the window of KCP, so a smaller one makes downloads slower.
 Default:
 .Cm 512 .
 .
@@ -448,6 +452,8 @@ Default:
 .Cm 0 .
 .
 .It Fl queue-overflow Ar MODE
+Deprecated: it works as before in v0.4, and goes away in v0.5.
+Leave it out, the default is best.
 What to do with a packet when a queue is full:
 .Cm drop
 discards it, and KCP sends it again later;
@@ -625,8 +631,9 @@ pubkey 14ca15f53660e248d289d9302f992c4bee518f2361d6343dafa7b417b5a3d752
 .Pp
 At startup,
 .Nm
-logs the effective MTU, which is the amount of useful payload capacity
-in each DNS response after accounting for encoding overhead.
+logs the effective MTU, which is the size of the largest packet that fits
+into a DNS response.
+24 bytes of it are the header of KCP.
 This number depends on
 .Fl mtu
 and on the record type that a client uses.

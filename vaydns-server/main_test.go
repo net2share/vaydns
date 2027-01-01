@@ -117,13 +117,21 @@ func TestStart(t *testing.T) {
 func TestDeprecatedFlags(t *testing.T) {
 	const dnstt, idSize = `level=warning msg="-dnstt-compat is deprecated`, `level=warning msg="-clientid-size is deprecated`
 	const recordType, window = `level=warning msg="-record-type is deprecated`, `level=warning msg="-kcp-window-size is deprecated`
+	const queue, overflow = `level=warning msg="-queue-size is deprecated`, `level=warning msg="-queue-overflow is deprecated`
 	for args, expected := range map[string]string{"": "", "-dnstt-compat=false": "", "-dnstt-compat": dnstt,
 		"-clientid-size 4": idSize, "-clientid-size 2 -dnstt-compat": dnstt,
 		"-record-type txt": recordType, "-record-type 65280": recordType, "-record-type a -dnstt-compat": dnstt,
-		"-kcp-window-size 128": window, "-queue-size 256": ""} {
+		"-kcp-window-size 128": window, "-queue-size 256": queue, "-queue-size 512": queue,
+		"-queue-overflow block": overflow, "-queue-overflow drop": overflow} {
 		output := runServerProgram(t, "effective MTU", args)
 		if n := strings.Count(output, "deprecated"); n != min(len(expected), 1) || !strings.Contains(output, expected) {
 			t.Errorf("%q: expected only %q, got:\n%s", args, expected, output)
+		}
+	}
+	output := runServerProgram(t, "effective MTU", "-queue-overflow block -kcp-window-size 128 -queue-size 256")
+	for _, expected := range []string{queue, window, overflow} {
+		if strings.Count(output, expected) != 1 || strings.Count(output, "deprecated") != 3 {
+			t.Errorf("expected %q once, got:\n%s", expected, output)
 		}
 	}
 }

@@ -74,7 +74,7 @@ func withFlagNames(message string) string {
 }
 
 // resolverFlag is a flag that adds a resolver of one type each time it is given. An empty value takes
-// the ones before it back, as it did when only the last value counted.
+// the ones before it back, as it did when only the last value counted. In v0.5, it is an error.
 type resolverFlag struct {
 	resolverType client.ResolverType
 	list         *[]client.Resolver
@@ -197,7 +197,7 @@ Known TLS fingerprints for -utls are:
 		"choose TLS fingerprint from weighted distribution")
 	flag.StringVar(&domainArg, "domain", "", "tunnel domain (e.g., t.example.com)")
 	flag.StringVar(&listenAddr, "listen", "", "TCP address to listen on for local connections (e.g., 127.0.0.1:7000)")
-	flag.IntVar(&maxQnameLen, "max-qname-len", client.DefaultMaxQnameLen, "maximum total QNAME length in wire format (0 = default, 253 with -dnstt-compat)")
+	flag.IntVar(&maxQnameLen, "max-qname-len", client.DefaultMaxQnameLen, "maximum total QNAME length in wire format (0 = default, 253 with -dnstt-compat); v0.5 has -max-name-length instead, which counts the characters, one less")
 	flag.IntVar(&maxNumLabels, "max-num-labels", 0, "maximum number of data labels in query name (0 = unlimited)")
 	flag.Float64Var(&rpsLimit, "rps", 0, "limit outgoing DNS queries per second, for all resolvers together (0 = unlimited)")
 	flag.Float64Var(&rpsPerResolver, "rps-per-resolver", 0, "the same limit for each resolver by itself (0 = none of its own); with -rps, both count")
@@ -205,7 +205,7 @@ Known TLS fingerprints for -utls are:
 	flag.StringVar(&keepAliveStr, "keepalive", client.DefaultKeepAlive.String(), "keepalive ping interval (e.g. 2s, 500ms); must be less than idle-timeout")
 	flag.StringVar(&reconnectMinStr, "reconnect-min", client.DefaultReconnectDelay.String(), "minimum delay before retrying session creation (e.g. 500ms, 1s)")
 	flag.StringVar(&reconnectMaxStr, "reconnect-max", client.DefaultReconnectMaxDelay.String(), "maximum delay before retrying session creation (e.g. 5s, 30s)")
-	flag.StringVar(&sessionCheckIntervalStr, "session-check-interval", client.DefaultSessionCheckInterval.String(), "pause before the next local connection is accepted after an error such as too many open files (e.g. 100ms, 500ms)")
+	flag.StringVar(&sessionCheckIntervalStr, "session-check-interval", client.DefaultSessionCheckInterval.String(), "deprecated, but works as before in v0.4; goes away in v0.5: pause before the next local connection is accepted after an error such as too many open files (e.g. 100ms, 500ms)")
 	flag.StringVar(&openStreamTimeoutStr, "open-stream-timeout", client.DefaultOpenStreamTimeout.String(), "how long a new connection may wait until it gets through (e.g. 5s, 20s; at most 30s)")
 	flag.IntVar(&maxStreams, "max-streams", client.DefaultMaxStreams, "max concurrent streams per session (0 = unlimited)")
 	flag.IntVar(&udpWorkers, "udp-workers", client.DefaultUDPWorkers, "number of concurrent UDP worker goroutines")
@@ -214,11 +214,11 @@ Known TLS fingerprints for -utls are:
 	flag.IntVar(&udpQueriesPerSocket, "udp-queries-per-socket", client.DefaultUDPQueriesPerSocket, "queries that a UDP worker sends from one socket before it opens a new one (-1 = keep the socket)")
 	flag.BoolVar(&udpAcceptErrors, "udp-accept-errors", false, "accept the first DNS response, also an error or an empty one, instead of filtering them (disables censorship evasion)")
 	flag.BoolVar(&compatDnstt, "dnstt-compat", false, "deprecated, goes away in v0.5: use original dnstt wire format (8-byte ClientID, padding prefixes)")
-	flag.IntVar(&clientIDSize, "clientid-size", 0, "deprecated, but works as before in v0.4; v0.5 ignores it: client ID size in bytes; 0 means 4, or 2 if the server does not understand 4, as before v0.3.0, or if a query has almost no room for data (ignored when -dnstt-compat is set)")
+	flag.IntVar(&clientIDSize, "clientid-size", 0, "deprecated, but works as before in v0.4; goes away in v0.5: client ID size in bytes; 0 means 4, or 2 if the server does not understand 4, as before v0.3.0, or if a query has almost no room for data (ignored when -dnstt-compat is set)")
 	flag.StringVar(&recordTypeStr, "record-type", "txt", "DNS record type for downstream data (txt, null, cname, a, aaaa, mx, ns, srv, caa, private, https, ptr), or the number of a type for private use from 65280 to 65534; private is 65399")
-	flag.IntVar(&queueSize, "queue-size", turbotunnel.QueueSize, "packet queue size for transport and DNS layers")
+	flag.IntVar(&queueSize, "queue-size", turbotunnel.QueueSize, "deprecated, but works as before in v0.4; goes away in v0.5: packet queue size for transport and DNS layers; the default is best")
 	flag.IntVar(&kcpWindowSize, "kcp-window-size", 0, "deprecated, but works as before in v0.4; goes away in v0.5: KCP send/receive window size in packets (0 = queue-size/2, which is best)")
-	flag.StringVar(&queueOverflowStr, "queue-overflow", string(turbotunnel.DefaultQueueOverflowMode), "queue overflow behavior: drop or block")
+	flag.StringVar(&queueOverflowStr, "queue-overflow", string(turbotunnel.DefaultQueueOverflowMode), "deprecated, but works as before in v0.4; goes away in v0.5: queue overflow behavior: drop (which is best) or block")
 
 	var logLevel string
 	flag.StringVar(&logLevel, "log-level", "info", "log level (debug, info, warning, error)")
@@ -331,10 +331,12 @@ Known TLS fingerprints for -utls are:
 			keepAlive = client.DnsttKeepAlive
 		}
 	} else if given["clientid-size"] {
-		log.Warnf("-clientid-size is deprecated, but works as before in v0.4, so keep it if you need it; v0.5 will ignore it")
+		log.Warnf("-clientid-size is deprecated, but works as before in v0.4, so keep it if you need it; it goes away in v0.5")
 	}
-	if given["kcp-window-size"] {
-		log.Warnf("-kcp-window-size is deprecated, but works as before in v0.4; it goes away in v0.5. Leave it out: the default is best")
+	for _, name := range []string{"queue-size", "kcp-window-size", "queue-overflow", "session-check-interval"} {
+		if given[name] {
+			log.Warnf("-%s is deprecated, but works as before in v0.4; it goes away in v0.5. Leave it out: the default is best", name)
+		}
 	}
 
 	// The library checks the settings. It goes on with some values that this program has

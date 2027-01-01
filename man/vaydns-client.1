@@ -323,6 +323,8 @@ Default:
 .It Fl max-qname-len Ar N
 Maximum total QNAME length in wire format.
 0 means the default.
+v0.5 has -max-name-length instead, which counts the characters of a name.
+That is one less: 60 instead of 61.
 Many resolvers drop queries with longer names than the default.
 Some need even shorter ones, such as 80 or 61,
 which makes uploads much slower;
@@ -497,8 +499,9 @@ When set, the
 option is ignored.
 .
 .It Fl clientid-size Ar N
-Deprecated: v0.5 works without this option and ignores it.
-In v0.4, it works as before, so keep it where you need it.
+Deprecated: it works as before in v0.4, and goes away in v0.5,
+which needs no setting for it.
+Keep it where you need it, and take it out before you move to v0.5.
 .Pp
 ClientID size in bytes.
 Normally, leave it out: with
@@ -575,9 +578,10 @@ Default:
 .Cm txt .
 .
 .It Fl queue-size Ar N
+Deprecated: it works as before in v0.4, and goes away in v0.5.
+Leave it out, the default is best.
 Packet queue size for the transport and DNS layers.
-Keep the default: half of it is the window of KCP, so a smaller one makes
-downloads slower.
+Half of it is the window of KCP, so a smaller one makes downloads slower.
 Default:
 .Cm 512 .
 .
@@ -594,6 +598,8 @@ Default:
 .Cm 0 .
 .
 .It Fl queue-overflow Ar MODE
+Deprecated: it works as before in v0.4, and goes away in v0.5.
+Leave it out, the default is best.
 What to do with a packet when a queue is full:
 .Cm drop
 discards it, and KCP sends it again later;
@@ -686,8 +692,9 @@ writes running logs to standard error.
 .Pp
 At startup,
 .Nm
-logs the effective MTU, which is the amount of useful payload capacity
-in each DNS query after accounting for encoding overhead.
+logs the effective MTU, which is the size of the largest packet that fits
+into a DNS query.
+24 bytes of it are the header of KCP.
 This number varies depending on the domain length,
 .Fl max-qname-len ,
 .Fl max-num-labels ,
