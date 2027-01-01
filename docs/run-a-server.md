@@ -44,7 +44,7 @@ It needs Linux with systemd, root access, and a domain with the records of the [
      https://wtfismyip.com/text
    ```
 
-The [documentation of DNSTM](https://github.com/net2share/dnstm#readme) says how to run several tunnels at once, look at the logs, and update. For fast uploads from a server on a restricted network, it has [reverse tunnels](https://github.com/net2share/dnstm/blob/main/docs/REVERSE.md). They might also help if that server cannot reach any DNS resolver.
+The [documentation of DNSTM](https://github.com/net2share/dnstm#readme) says how to run several tunnels at once, look at the logs, and update. For fast uploads from a server on a restricted network, it has [reverse tunnels](https://net2share.com/dnstm/reverse/). They might also help if that server cannot reach any DNS resolver.
 
 ## Browsing
 
@@ -91,7 +91,7 @@ Where these pages name a flag of the server, such as `-mtu` or `-kcp-window-size
    sudo dnstm config export -o c.json
    ```
 
-2. Change, add or remove values in the part `vaydns` of your tunnel, for example `"mtu": 512`. The names are in the [configuration](https://github.com/net2share/dnstm/blob/main/docs/CONFIGURATION.md#vaydns) of DNSTM.
+2. Change, add or remove values in the part `vaydns` of your tunnel, for example `"mtu": 512`. The names are in the [configuration](https://net2share.com/dnstm/configuration/#vaydns) of DNSTM.
 3. Load it. This restarts the tunnels.
 
    ```sh

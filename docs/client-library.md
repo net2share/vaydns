@@ -25,6 +25,8 @@ Keep the version of `github.com/xtaci/kcp-go/v5` that our `go.mod` has. `go get 
 
 A `Tunnel` works like an `http.Server`: set its fields, then call a method. All of them connect by themselves. They can be used together and from several goroutines, and share one session. Call `Close` when you do not need the tunnel any more.
 
+The tunnel carries connections like those of TCP, to the one program behind the server. It is no SOCKS or HTTP proxy, does not look up names for your app, and carries no UDP. The library also reads no `dnst://` links: your app fills in the fields.
+
 ## Dial: connections inside your program
 
 This program gets a web page through a SOCKS5 proxy behind the server. `proxy` is the package `golang.org/x/net/proxy`:
@@ -142,7 +144,9 @@ if err != nil && ctx.Err() == nil {
 - Connections that arrive during an outage wait until it is over. Those that programs give up in the meantime are dropped.
 - The pause between two attempts grows from `ReconnectMinDelay` (1 s) to `ReconnectMaxDelay` (30 s). While a connection waits, it is at most 5 seconds. A new call of `Serve` does not take over a long pause: it connects at once, or, if the last attempt has just failed, `ReconnectMinDelay` after that began.
 - With `MaxStreams`, more connections wait until one of the others ends. The log says so.
-- When the session is lost during a transfer, or the tunnel is closed, the program gets what has arrived and then an error, `connection reset by peer`. So it does not take a part of a download for all of it. This is only so over TCP: a Unix socket just ends.
+- When the session is lost during a transfer, or the tunnel is closed, the program gets what has arrived and then an error, `connection reset by peer`. So it does not take a part of a download for all of it. This is only so over TCP: a Unix socket just ends. If you wrap the connections of your listener, for example to count bytes, give them the methods `NetConn() net.Conn`, which returns the TCP connection, `CloseRead` and `CloseWrite`. Without `NetConn`, the program cannot tell a lost session from the end of a download.
+
+Every program on the device can connect to this port. If only your app should use the tunnel, use [`Dial`](#dial-connections-inside-your-program), which needs no port, or ask for a login at the proxy behind the server.
 
 `tunnel.ListenAndServe("127.0.0.1:7000")` does the same with a port of its own, until `Close`. The address must not be empty; `:7000` listens on all networks. It is older than `Serve`: without a `Logger`, it logs with [logrus](https://github.com/sirupsen/logrus).
 
@@ -181,7 +185,17 @@ func testResolver(server client.TunnelServer, addr string) error {
 
 If the tunnel works, go on using it with `Dial` or `Serve` instead of closing it: `Connect` has already opened the session. Without `Close`, it stays open.
 
+`nil` means that the handshake got through. It says nothing about the speed, about limits that a resolver has only under load, or about the program behind the server. To know that, load something with `Dial`.
+
 Every call makes an attempt. The pause of `Dial` after a failure does not count here, so wait a bit yourself before you call `Connect` again.
+
+**For tests without a domain of your own,** run the server on your computer, with a program of your own after `-upstream`:
+
+```sh
+vaydns-server -udp 127.0.0.1:5300 -domain t.example.com -upstream 127.0.0.1:8000
+```
+
+Use `ResolverTypeUDP` with `127.0.0.1:5300`, the same domain, and the public key from the line `pubkey` in its log. Without a key file, it is another one at each start. Failures are easy to get as well: a wrong key, or a port in `ResolverAddr` on which nothing listens.
 
 ## Errors
 
@@ -256,6 +270,8 @@ func waits(err error) (until time.Time, ok bool) {
 
 `Since` is when the last answer came, and `Until` when the session ends if none comes, 2 minutes later with the default settings. `Err` has a `*client.ConnectError` with what the resolver says, as after a failed attempt. `OnState` gets this error again after each further `HandshakeTimeout`. With an `IdleTimeout` of 1 minute or more, as with `DnsttCompat`, the session does not wait any longer than twice that, so there is no such error.
 
+In `OnState`, look for the `*client.SilentError` first. It contains a `*client.ConnectError`, so `errors.As` finds that one in it, too, and a silence would look like a failed attempt.
+
 The next call without a `*client.SilentError` says how it has ended: `StateConnected` when the server answers again and the same session goes on, or `StateDisconnected` with the reason when the session is lost.
 
 This tunnel asks the app for other resolvers after three failures. With a resolver that does not answer, each takes as long as `HandshakeTimeout` (15 s), so a shorter one makes the change faster:
@@ -283,6 +299,7 @@ fmt.Println(tunnel.ListenAndServe("127.0.0.1:7000"))
 - The calls come one after another and in the right order, from a goroutine of their own. So the function may take long, and it may use the tunnel, also `Close`.
 - `Dial` and `Connect` connect only when they are called. So after `disconnected` without a `*client.SilentError`, nothing happens until the next call. Only after [`Reset`](#a-changed-network), the tunnel connects once by itself. `Serve` and `ListenAndServe` always try again.
 - When the last `Serve` returns, the session ends, and `OnState` gets the reason. After the end of a context, that is its cause.
+- There is no method that returns the state, so keep the last one. Nothing is reported when an attempt begins: until the first call, show "connecting" yourself. The library does not count bytes either.
 - `Close` is not reported. One call can still be running when it returns, and then no more follow.
 
 ## A changed network
@@ -667,8 +684,8 @@ resolver := client.Resolver{
 
 - `WriteTo` gets a DNS query. It should send it to a resolver and return without waiting for the answer. `ReadFrom` returns the next answer, in any order. Neither address means anything, so ignore the one of `WriteTo`. The tunnel does not use deadlines. This also means that a plain socket is not enough: wrap one from `net.ListenPacket` so that `WriteTo` sends to your resolver, and one from `net.DialUDP` so that it calls `Write`.
 - Lost messages are sent again. Pass on all answers: the tunnel ignores those with an error, and those that are not from its server, and waits for the right one.
-- `Open` is called for every attempt to connect, after `Reset`, and again and again while the server is silent. With several resolvers, it is also called each time this one gets a rest because it does not answer. Calls can overlap, for example if one takes long while the server is silent. Return a new connection each time, because the tunnel closes the old one: after `Reset` at least 3 seconds later, because answers may still arrive with it. `Close` must end a `ReadFrom` that waits.
-- An error of `ReadFrom` or `WriteTo` ends the session, and the tunnel then opens a new one, as after any other loss. An error that can pass only costs the message: a timeout, or a `syscall.Errno` such as `ENETUNREACH`. A core that has other errors for this should not return them.
+- `Open` is called for every attempt to connect, after `Reset`, and again and again while the server is silent. With several resolvers, it is also called each time this one gets a rest because it does not answer. Calls can overlap, for example if one takes long while the server is silent, or if two entries of `Resolvers` have the same function. Return a new connection each time, because the tunnel closes the old one: after `Reset` at least 3 seconds later, because answers may still arrive with it. `Close` must end a `ReadFrom` that waits.
+- After an error of `ReadFrom` or `WriteTo`, it depends on the field. With `Resolver`, the session normally ends, and the tunnel opens a new one, as after any other loss. With `Resolvers`, also with a single entry, the tunnel calls `Open` of this entry again, and the session goes on. An error that can pass only costs the message: a timeout, or a `syscall.Errno` such as `ENETUNREACH`. A core that has other errors for this should not return them.
 - `ctx` ends when the tunnel has closed the connection, or when the tunnel is closed. `Open` must return then: a call of `Serve` or `ListenAndServe` that ends waits for it. Unlike that of `DialContext`, it does not end when `Open` returns, so you can keep it to open a replacement later.
 
 ### PacketConn: our transports in yours
@@ -699,7 +716,7 @@ It returns an error for a TCP or DoT resolver that cannot be reached, so try aga
 
 ## Phone apps with gomobile
 
-gomobile can bind only functions with simple types, so an app needs a small wrapper. This one is complete:
+gomobile can bind only functions with simple types, so an app needs a small wrapper, in a package of its own. This one is complete, except for the line `package` and the imports: `context`, `errors`, `log/slog`, `net`, `sync`, `syscall` and `github.com/net2share/vaydns/client`.
 
 ```go
 // Phone is a wrapper for apps that use gomobile.
@@ -807,6 +824,10 @@ func (l logLines) Write(p []byte) (int, error) {
 }
 ```
 
+### What State means
+
+`connected` is also false while the server is only silent, and then the tunnel goes on by itself when it answers again. So do not call `Start` again for that, because it would end all connections. Only when the system has taken the port away, `Serve` ends, and `Start` is needed again. This example does not tell the app which of the cases it is: give `State` one more value for that, and set it where `Serve` returns. After a new `Start`, the port is another one.
+
 ### When to call NetworkChanged
 
 An app has to say when the network has changed, or connections stay dead for a while (see [A changed network](#a-changed-network)). It should call `NetworkChanged` for every report of the system:
@@ -829,7 +850,11 @@ The only connections are those to the resolver, and `Protect` keeps them out of 
 
 **UDP workers.** Over UDP, a worker waits for the answer to its query before it sends the next one, so `UDPWorkers` limits the speed. More of them can make a tunnel faster when the resolver is far away, but public resolvers limit the number of queries, and may then stop answering for a while. In our tests, Google (`8.8.8.8`) went silent for a domain for about 15 minutes after about a minute with around 1,000 queries per second, from all users of the domain together. With `TunnelServer.RPS = 700` and one client, it kept answering in a test of 4 minutes. Both `RPS` count for each tunnel, so several busy ones need a smaller number.
 
-**An idle tunnel.** With the defaults, an open tunnel that nobody uses needs about 70 MB a day over UDP. With a `KeepAlive` of 5 s on both sides (`-keepalive 5s` on the server), it is about 30 MB. In return, messages that the server sends by itself arrive later.
+**An idle tunnel.** With the defaults, an open tunnel that nobody uses needs about 70 MB a day over UDP. With a `KeepAlive` of 5 s on both sides (`-keepalive 5s` on the server), it is about 30 MB. In return, messages that the server sends by itself arrive later. There is no way to pause a tunnel. To save the battery of a phone when nobody needs it, call `Close`, and make a new `Tunnel` later.
+
+**Open files.** Over UDP, each resolver has up to `UDPWorkers` sockets (100) in use, and up to three times as many that wait for late answers. When the limit of open files is reached, `Serve` lets new connections wait, and the log says so. Where the limit is low, use fewer workers.
+
+**Several tunnels.** Each `Tunnel` has a session, buffers and UDP workers of its own, so what stands here counts for each of them.
 
 **Paused downloads.** When a program stops reading, for example because the user has paused a video, what is on its way waits in the memory of your app: up to `MaxStreamBuffer` for each connection and `MaxSessionBuffer` for all together. When that is full, every connection has to wait, also new ones, until one of the paused goes on or is closed. A VPN app on a phone often has little memory. There, set `MaxSessionBuffer = 4 << 20` (4 MB); `MaxStreamBuffer` is then smaller, too:
 

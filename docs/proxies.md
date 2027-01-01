@@ -26,7 +26,7 @@ ssh -N -D 127.0.0.1:8000 -o NoHostAuthenticationForLocalhost=yes 127.0.0.1
 curl --proxy socks5h://127.0.0.1:7000/ https://wtfismyip.com/text
 ```
 
-Client-side SOCKS (private, SSH through the tunnel). To give SSH to other people, use [sshtun-user](https://github.com/net2share/sshtun-user#readme): its users can only open tunnels, so they need `ssh -N` as below. Ensure `AllowTcpForwarding yes` (default) is set in sshd_config. The `HostKeyAlias` option lets SSH verify the host key when connecting through the tunnel:
+Client-side SOCKS (private, SSH through the tunnel). To give SSH to other people, use [SSH Tunnel Users](https://github.com/net2share/sshtun-user#readme): its users can only open tunnels, so they need `ssh -N` as below. Ensure `AllowTcpForwarding yes` (default) is set in sshd_config. The `HostKeyAlias` option lets SSH verify the host key when connecting through the tunnel:
 
 ```sh
 # Server — forward directly to SSH
@@ -57,6 +57,10 @@ Bridge 127.0.0.1:7000 FINGERPRINT
 ```
 
 System tor SOCKS port: `127.0.0.1:9050`. Tor Browser: `127.0.0.1:9150`.
+
+## Xray, sing-box and other programs
+
+Every program that takes TCP connections can be behind the server: put its address after `-upstream`. On the other side, its client connects to the address after `-listen`, as if that were the server. What uses UDP, such as QUIC or mKCP, does not work. `-mtu` is the size of the DNS answers, and has nothing to do with TCP settings of that program, such as `tcpMaxSeg`.
 
 ## Unix socket as the upstream
 

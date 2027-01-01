@@ -15,6 +15,10 @@ Choose one of these, or [several](resolvers.md#several-resolvers):
 
 **With `-udp` or `-tcp`, everybody on the way can see the tunnel domain.** That is also so if you use [several resolvers](resolvers.md#several-resolvers) and others in the list are encrypted. If you want to hide the domain on the way, use only `-doh` and `-dot`.
 
+**A name instead of an address,** such as `dns.google` after `-doh` or `-dot`, is looked up with the DNS of your system. If the network blocks or forges that, give the address, such as `-doh https://8.8.8.8/dns-query` or `-dot 8.8.8.8:853`. That works if the certificate of the resolver has the address in it, as those of Google and Cloudflare do.
+
+`-tcp` is only about the way to the resolver. The resolver chooses how it asks the server, mostly over UDP. So the server always needs UDP.
+
 `-tcp` is no protection from a censor: the queries can be read and recognised as easily as with `-udp`. It only helps where a network treats TCP differently. Not all resolvers offer DNS over TCP; the log says if there is no answer. In some networks, a TCP connection to port 53 opens, but no data gets through. Then use `-dot`, `-doh` or `-udp`.
 
 With `-tcp` and `-dot`, the client normally uses one connection. Some resolvers and networks allow only a few queries on each: Cloudflare may answer only about 20 per second, and some home routers break a connection to port 53 when there is more than one query at a time. When the client notices that, it uses more connections, up to 16 with `-tcp` and 8 with `-dot`. It also tries a second one when a transfer takes more than a few seconds, and uses more if that is clearly faster. With `-tcp`, some resolvers end each connection after a number of queries, Google after 64, or at any time, as OpenDNS does. Then the client opens the next one, in time if it can.

@@ -29,6 +29,10 @@ If DNSTM runs your server, it sets these flags, see [Change settings with DNSTM]
 | `-check`             | Check the settings and files, print the values in effect as JSON, and exit without opening a port, see [Checking the settings](#checking-the-settings) | —          |
 | `-v`                 | Print the version and exit                                        | —          |
 
+## Watching the server
+
+The server has no status command and does not count users. It writes its log to standard error. `session … ready` stands there for each new session, without saying who it is. With `-log-level debug`, you also see when sessions and connections end.
+
 ## Connections of a session
 
 A session has at most 2048 connections at a time. One that the client has closed counts until the program behind the server has closed it too, at most about a minute. Only if the program has stopped reading in the middle of a large upload (about 4 MB with TCP, 0.4 MB with a Unix socket), it counts until the session ends. More are closed at once, the others go on, and the log says so.

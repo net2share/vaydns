@@ -21,7 +21,7 @@ Update the servers first, and then the clients as well, because only both togeth
 | a server with many clients and little memory | After an outage, it can need more memory for up to 2 minutes. Normally, there is nothing to set, see [Memory](server-flags.md#memory). |
 | scripts that look at the exit code | Wrong settings end with [78](server-flags.md#exit-codes) now, not with 1 or 2. |
 | a program with the client library | After 20 seconds of silence, `OnState` gets `StateDisconnected` with a [`*client.SilentError`](client-library.md#states). The session still waits then: do not close its connections. |
-| a server that DNSTM runs | Wait for the DNSTM release that brings v0.4.1. You can update the clients before. |
+| a server that DNSTM runs | Wait for [DNSTM](https://github.com/net2share/dnstm/releases) v0.9.3, which brings v0.4.1, and then run `sudo dnstm update --force` on the server. Update the clients after that. |
 
 Before you replace the server, you can run the new `vaydns-server` with `-check` and your flags. It says whether your settings are right, and the old server can go on running, see [Checking the settings](server-flags.md#checking-the-settings).
 

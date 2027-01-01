@@ -2,6 +2,12 @@
 
 The defaults suit most networks. This page is for those where something is slow, or where a router or resolver has a limit. If DNSTM runs your server, see [Change settings with DNSTM](run-a-server.md#change-settings-with-dnstm) for the flags of the server.
 
+To compare settings, download the same file several times with each, for example through a SOCKS5 proxy. This prints the bytes per second:
+
+```sh
+curl --proxy socks5h://127.0.0.1:7000/ -o /dev/null -s -w '%{speed_download}\n' URL
+```
+
 ## Websites load slowly beside a download
 
 First update the server to v0.4.1 or later. It prepares only as much of a download as can leave soon, so that small requests get in between, with clients of all versions. Update the clients as well: with few queries per second, their acknowledgements then no longer keep a new request waiting. In our tests, with a server 100 ms away, one download running, and the same clients, old and new, for both versions of the server:
