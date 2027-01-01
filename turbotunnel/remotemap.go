@@ -46,12 +46,12 @@ type RemoteMap struct {
 // If the timeout is 0, peers never expire. Past maxRemotes peers, the oldest
 // is removed before its timeout.
 //
-// Nobody is told when a peer is removed, and all packets in its send queue and
-// its stash are lost. So whoever remembers what waits there has to compare the
-// channels, as the server does for each session: the next use makes new ones.
-// This happens also while a session goes on, because the timeout can be shorter
-// than its life. KCP sends the lost packets again, but on a slow path, that can
-// take half a minute.
+// When a peer is removed, its send queue is closed, and the next use makes a new
+// one and a new stash. What was in the old ones gets lost, unless somebody still
+// has these channels. This happens also while a session goes on, because the
+// timeout can be shorter than its life. So whoever remembers what waits has to
+// compare the channels, as the server does for each session. KCP sends lost
+// packets again, but on a slow path, that can take a minute.
 func NewRemoteMap(timeout time.Duration, queueSize int) *RemoteMap {
 	if queueSize <= 0 {
 		queueSize = QueueSize

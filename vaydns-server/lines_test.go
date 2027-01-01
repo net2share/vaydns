@@ -156,9 +156,9 @@ func TestQueueStaysInOutage(t *testing.T) {
 	}
 }
 
-// The queue of a silent client can be thrown away while its session goes on. Then KCP's next copies of what was in it have to wait again, also
-// if a lost packet still waits before the queue, and another session of the client has used the new one first. As long as the queue is there,
-// the copies are not needed.
+// The queue of a silent client can be thrown away while its session goes on, and the stash with it. Then KCP's next copies of what was in the
+// queue have to wait again, whatever waits before it, and also if another session of the client has used the new one first. What was in the
+// stash or still waits before the queue needs no copies.
 func TestQueueIsThrownAway(t *testing.T) {
 	for _, test := range []struct {
 		name    string
@@ -172,46 +172,57 @@ func TestQueueIsThrownAway(t *testing.T) {
 			}
 		}},
 	} {
-		t.Run(test.name, func(t *testing.T) {
-			addr, other := sessionAddr{"client", 7}, sessionAddr{"client", 8}
-			c, _ := sessionsOf(t, addr, other)
-			c.QueuePacketConn = turbotunnel.NewQueuePacketConn(turbotunnel.DummyAddr{}, test.timeout, 0, "")
-			defer c.Close()
-			write := func() {
-				for sn := range uint32(8) {
-					c.WriteTo(kcpSegment(7, kcp.IKCP_CMD_PUSH, sn, 0, 100), addr)
+		for _, before := range []string{"nothing", "a lost packet", "an acknowledgement", "a lost packet of another session"} {
+			t.Run(test.name+", before the queue is "+before, func(t *testing.T) {
+				addr, other := sessionAddr{"client", 7}, sessionAddr{"client", 8}
+				c, _ := sessionsOf(t, addr, other)
+				c.QueuePacketConn = turbotunnel.NewQueuePacketConn(turbotunnel.DummyAddr{}, test.timeout, 0, "")
+				defer c.Close()
+				write := func() {
+					for sn := range uint32(8) {
+						c.WriteTo(kcpSegment(7, kcp.IKCP_CMD_PUSH, sn, 0, 100), addr)
+					}
 				}
-			}
-			expect := func(when string, waiting, before int) {
-				t.Helper()
-				if n, lost := len(c.OutgoingQueue(addr.clientID)), len(c.sessions.lostOnes(addr.clientID)); n != waiting || lost != before {
-					t.Errorf("%s: %d packets wait and %d before them, expected %d and %d", when, n, lost, waiting, before)
-				}
-			}
-			write()
-			queue, l := c.OutgoingQueue(addr.clientID), c.sessions.line(addr)
-			first, second := <-queue, <-queue
-			for _, p := range [][]byte{first, second} { // both leave, and get lost
-				c.sessions.leaves(p, addr.clientID, &net.UDPAddr{IP: net.IPv4(192, 0, 2, 1)})
-				if !l.ToFront(p) {
-					t.Fatal("it does not count as lost")
-				}
-			}
-			c.Stash(first, addr.clientID) // it has found no room in an answer
-			l.lost <- second
-			write()
-			expect("before", 6, 1)
-			time.Sleep(300 * time.Millisecond) // longer than KCP's timeout, or the copy of the first one is held back later
-			test.throw(c)
-			c.WriteTo(kcpSegment(8, kcp.IKCP_CMD_PUSH, 0, 0, 100), other)
-			if queue == c.OutgoingQueue(addr.clientID) {
-				t.Fatal("the queue is still there")
-			}
-			for range 2 { // the second copies are not needed any more
 				write()
-				expect("after", 1+6, 2)
-			}
-		})
+				queue, l := c.OutgoingQueue(addr.clientID), c.sessions.line(addr)
+				lose := func() []byte {
+					p := <-queue
+					c.sessions.leaves(p, addr.clientID, &net.UDPAddr{IP: net.IPv4(192, 0, 2, 1)})
+					if !l.ToFront(p) {
+						t.Fatal("it does not count as lost")
+					}
+					return p
+				}
+				c.Stash(lose(), addr.clientID) // it has found no room in an answer
+				switch before {
+				case "a lost packet":
+					l.lost <- lose()
+				case "an acknowledgement":
+					c.WriteTo(kcpSegment(7, kcp.IKCP_CMD_ACK, 0, 0, 0), addr)
+				case "a lost packet of another session":
+					l.lost <- kcpSegment(8, kcp.IKCP_CMD_PUSH, 1, 0, 100)
+				}
+				time.Sleep(300 * time.Millisecond) // longer than KCP's timeout, or copies are held back later
+				test.throw(c)
+				c.WriteTo(kcpSegment(8, kcp.IKCP_CMD_PUSH, 0, 0, 100), other)
+				if queue == c.OutgoingQueue(addr.clientID) {
+					t.Fatal("the queue is still there")
+				}
+				write()
+				write() // not needed any more
+				var waiting []uint32
+				for _, channel := range []<-chan []byte{c.Unstash(addr.clientID), l.lost, c.OutgoingQueue(addr.clientID)} {
+					for range len(channel) {
+						if p := <-channel; p[0] == 7 && p[4] == kcp.IKCP_CMD_PUSH {
+							waiting = append(waiting, binary.LittleEndian.Uint32(p[kcp.IKCP_SN_OFFSET:]))
+						}
+					}
+				}
+				if !slices.Equal(waiting, []uint32{0, 1, 2, 3, 4, 5, 6, 7}) {
+					t.Errorf("the segments %v wait, expected each from 0 to 7 once", waiting)
+				}
+			})
+		}
 	}
 }
 

@@ -333,12 +333,12 @@ func (l *Line) Check(p []byte, now time.Time, timeout time.Duration, isEmpty boo
 	return wait, false
 }
 
-// QueueIsGone is for when the queue was thrown away, with all packets in it. They count as lost then, so their next copies go. What goes before
-// the line has a queue of its own, which still holds front packets, some perhaps of other sessions. Older ones are not there any more.
-func (l *Line) QueueIsGone(front int) {
+// QueueIsGone is for when the queue was thrown away, with all packets in it. They count as lost then, so their next copies go. Those of ToFront
+// do not wait there, and have to stay.
+func (l *Line) QueueIsGone() {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	l.gone, l.frontGone = l.places, max(l.frontGone, l.fronts-int64(front))
+	l.gone = l.places
 }
 
 // Repeats returns whether KCP has passed on a segment of p before.
