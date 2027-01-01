@@ -195,7 +195,7 @@ Every call makes an attempt. The pause of `Dial` after a failure does not count 
 vaydns-server -udp 127.0.0.1:5300 -domain t.example.com -upstream 127.0.0.1:8000
 ```
 
-Use `ResolverTypeUDP` with `127.0.0.1:5300`, the same domain, and the public key from the line `pubkey` in its log. Without a key file, it is another one at each start. Failures are easy to get as well: a wrong key, or a port on which nothing listens.
+Use `ResolverTypeUDP` with `127.0.0.1:5300`, the same domain, and the public key from the line `pubkey` in its log. Without a key file, it is another one at each start. Failures are easy to get as well: a wrong key, or a port in `ResolverAddr` on which nothing listens.
 
 ## Errors
 

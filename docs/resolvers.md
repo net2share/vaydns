@@ -2,7 +2,7 @@
 
 The client reaches the server through a DNS resolver. Resolvers differ in what they let through, and some networks filter as well. This page says what is known about them, and which settings help.
 
-The client does not look for resolvers, a record type, a length of names or a limit of queries by itself: you set them. **To test a resolver,** start the client with only this one. `session … ready` in the log means that it reaches the server. Then load a few pages through the tunnel, because some resolvers connect, but lose large answers or stop after many queries.
+The client does not look for resolvers, a record type or a length of names by itself: you set them. It also does not know beforehand how many queries a resolver takes, see [Limits of public resolvers](#limits-of-public-resolvers). **To test a resolver,** start the client with only this one. `session … ready` in the log means that it reaches the server. Then load a few pages through the tunnel, because some resolvers connect, but lose large answers or stop after many queries.
 
 ## Several resolvers
 
