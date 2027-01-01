@@ -882,9 +882,10 @@ Everything that a program for v0.2.9 uses still works, but these functions and f
 | `Outbound` | `Tunnel` |
 | `UTLSClientHelloID`, `SampleUTLSDistribution`, `UTLSLookup`, `UTLSClientHelloIDMap`, `UTLSDialContext`, `NewUTLSRoundTripper` | [`Resolver.Fingerprints`](#tls-fingerprint), `FingerprintNames` |
 | `NewDNSPacketConn`, `DNSPacketConn`, `turbotunnel.WireConfig` | `Tunnel`, with [`Resolver.Open`](#vpn-apps-and-other-cores) for a transport of your own |
+| `noise.NewClient`, `noise.NewServer`, `turbotunnel.ClientID`, `turbotunnel.NewClientID` | `Tunnel`, which does this itself. v0.5 has another handshake and other client IDs |
 | `NewUDPPacketConn`, `NewTLSPacketConn`, `NewHTTPPacketConn`, their types, `ForgedStats` | [`Resolver.PacketConn`](#packetconn-our-transports-in-yours) |
 | `NewRateLimiter`, `RateLimiter` | `TunnelServer.RPS`, `Resolver.RPS` |
-| `DNSNameCapacity`, and in the package `dns` the functions for the data in `A` and `AAAA` records, `MultiRRCapacity`, `UnnumberedMultiRR` | nothing; only the old message format needs them |
+| `DNSNameCapacity`, and in the package `dns` the functions for the data in `A`, `AAAA`, `CNAME`, `NS`, `MX` and `SRV` records, `MultiRRCapacity`, `UnnumberedMultiRR` | nothing; only the old message format needs them |
 | `DnsttCompat`, `DnsttIdleTimeout`, `DnsttKeepAlive` | nothing; for a dnstt server, use a dnstt client |
 | `ClientIDSize`, `DefaultClientIDSize` | v0.5 needs no setting for it; in v0.4, it works as before |
 
