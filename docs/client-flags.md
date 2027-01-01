@@ -15,6 +15,10 @@ Choose one of these, or [several](resolvers.md#several-resolvers):
 
 **With `-udp` or `-tcp`, everybody on the way can see the tunnel domain.** That is also so if you use [several resolvers](resolvers.md#several-resolvers) and others in the list are encrypted. If you want to hide the domain on the way, use only `-doh` and `-dot`.
 
+**A name instead of an address,** such as `dns.google` after `-doh` or `-dot`, is looked up with the DNS of your system. If the network blocks or forges that, give the address, such as `-doh https://8.8.8.8/dns-query` or `-dot 8.8.8.8:853`. That works if the certificate of the resolver has the address in it, as those of Google and Cloudflare do.
+
+`-tcp` is only about the way to the resolver. The resolver chooses how it asks the server, mostly over UDP. So the server always needs UDP.
+
 `-tcp` is no protection from a censor: the queries can be read and recognised as easily as with `-udp`. It only helps where a network treats TCP differently. Not all resolvers offer DNS over TCP; the log says if there is no answer. In some networks, a TCP connection to port 53 opens, but no data gets through. Then use `-dot`, `-doh` or `-udp`.
 
 With `-tcp` and `-dot`, the client normally uses one connection. Some resolvers and networks allow only a few queries on each: Cloudflare may answer only about 20 per second, and some home routers break a connection to port 53 when there is more than one query at a time. When the client notices that, it uses more connections, up to 16 with `-tcp` and 8 with `-dot`. It also tries a second one when a transfer takes more than a few seconds, and uses more if that is clearly faster. With `-tcp`, some resolvers end each connection after a number of queries, Google after 64, or at any time, as OpenDNS does. Then the client opens the next one, in time if it can.
@@ -91,9 +95,9 @@ These flags apply to all transports (UDP, TCP, DoH, DoT) on the client side. The
 
 | Flag                   | Description                                                        | Default |
 | ---------------------- | ------------------------------------------------------------------ | ------- |
-| `-queue-size N`        | Packet queue size for transport and DNS layers                     | `512`   |
-| `-kcp-window-size N`   | KCP send/receive window size in packets (0 = queue-size/2). Must be <= queue-size, and is at most 65535. | `0`     |
-| `-queue-overflow MODE` | Queue overflow behavior: `drop` (silent discard, KCP retransmits) or `block` (backpressure). | `drop`  |
+| `-queue-size N`        | [Deprecated](upgrading.md#moving-to-v05), but works as before in v0.4. Packet queue size for transport and DNS layers. Leave it out: half of it is the window of KCP, so a smaller one makes downloads slower. | `512`   |
+| `-kcp-window-size N`   | [Deprecated](upgrading.md#moving-to-v05), but works as before in v0.4. KCP send/receive window size in packets (0 = queue-size/2). Must be <= queue-size, and is at most 65535. Leave it out, see [Websites load slowly beside a download](tuning.md#websites-load-slowly-beside-a-download). | `0`     |
+| `-queue-overflow MODE` | [Deprecated](upgrading.md#moving-to-v05), but works as before in v0.4. Queue overflow behavior: `drop` (silent discard, KCP retransmits) or `block` (backpressure). | `drop`  |
 
 > **Note:** Keep the default, `drop`: KCP sends lost packets again. With the default sizes, a queue hardly ever overflows. The client and the server can use different modes.
 
@@ -101,7 +105,7 @@ These flags apply to all transports (UDP, TCP, DoH, DoT) on the client side. The
 
 | Flag                | Description                                                                 | Default |
 | ------------------- | --------------------------------------------------------------------------- | ------- |
-| `-max-qname-len N`  | Max total QNAME length in wire format (0 = default)                         | `101`   |
+| `-max-qname-len N`  | Max total QNAME length in wire format (0 = default). v0.5 has [`-max-name-length`](upgrading.md#moving-to-v05) instead. | `101`   |
 | `-max-num-labels N` | Max data labels before the tunnel domain (0 = unlimited, 1 = most DNS-like) | `0`     |
 
 Lower values make uploads slower, but work with more resolvers, see [Resolvers that take only short names](resolvers.md#resolvers-that-take-only-short-names). `253` makes them several times as fast where such names get through, see [Faster uploads with long names](resolvers.md#faster-uploads-with-long-names). The size of the answers is set on the server, with [`-mtu`](tuning.md#payload-sizes).

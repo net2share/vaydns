@@ -14,9 +14,11 @@ Download `vaydns-server` for the server and `vaydns-client` for your computer fr
 | `armv7` | 32-bit ARM from version 7 on, with a floating point unit |
 | `mips`, `mipsle` | routers, see [Files for OpenWrt](#files-for-openwrt) |
 
+There is no app for phones.
+
 You can [check the download](#check-the-download) now, before you rename the files. Then rename them to `vaydns-server` and `vaydns-client`, and make them executable (`chmod +x`).
 
-On macOS, the programs need version 13 or later. Run the commands below in the directory of the programs. On Windows, write each command in one line.
+On macOS, the programs need version 13 or later. If macOS refuses to open a file that a browser has downloaded: `xattr -d com.apple.quarantine vaydns-client`. Run the commands below in the directory of the programs. On Windows, write each command in one line.
 
 ### Check the download
 
@@ -48,6 +50,8 @@ cd vaydns
 go build -o bin/ ./vaydns-server ./vaydns-client
 cd bin
 ```
+
+Or let Go do all of this: `go install github.com/net2share/vaydns/vaydns-client@latest`, and the same with `vaydns-server`. The programs are then in `~/go/bin`.
 
 ## 2. Generate keys
 
@@ -107,6 +111,10 @@ ncat -v 127.0.0.1 7000
 What you type here appears at the Ncat listener on the server, and the other way round. For browsing, put a [proxy](proxies.md) in the place of the listener.
 
 If it does not work, see [Troubleshooting](troubleshooting.md).
+
+**To run the client as a service** with systemd, use `Restart=always` and `RestartSec=5` in the section `[Service]`, but not `Type=notify`: unlike the server, the client does not tell systemd when it is ready. It connects again by itself after an outage.
+
+**To remove everything,** stop both programs, delete them and the key files, and take away the DNS records and the rules for [port 53](dns-setup.md#port-53).
 
 ## If you have a dnst:// link
 

@@ -38,10 +38,7 @@ func ExampleResolver_dialerControl() {
 			return nil
 		},
 	}
-	tunnel, err := client.NewTunnel(resolver, server)
-	if err != nil {
-		return
-	}
+	tunnel := &client.Tunnel{Resolver: resolver, TunnelServer: server}
 	tunnel.ListenAndServe(listenAddr)
 }
 
@@ -59,10 +56,7 @@ func ExampleResolver_dialContext() {
 			return core.DialContext(ctx, network, address)
 		},
 	}
-	tunnel, err := client.NewTunnel(resolver, server)
-	if err != nil {
-		return
-	}
+	tunnel := &client.Tunnel{Resolver: resolver, TunnelServer: server}
 	tunnel.ListenAndServe(listenAddr)
 }
 
@@ -75,10 +69,7 @@ func ExampleResolver_open() {
 			return newPool(ctx) // your code
 		},
 	}
-	tunnel, err := client.NewTunnel(resolver, server)
-	if err != nil {
-		return
-	}
+	tunnel := &client.Tunnel{Resolver: resolver, TunnelServer: server}
 	tunnel.ListenAndServe(listenAddr)
 }
 
@@ -93,10 +84,7 @@ func ExampleResolver_PacketConn() {
 			return &countingConn{PacketConn: conn}, nil
 		},
 	}
-	tunnel, err := client.NewTunnel(resolver, server)
-	if err != nil {
-		return
-	}
+	tunnel := &client.Tunnel{Resolver: resolver, TunnelServer: server}
 	tunnel.ListenAndServe(listenAddr)
 }
 

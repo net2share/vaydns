@@ -34,6 +34,13 @@ You can also use the keys as text. Other users of the machine can see the privat
 
 If no key is provided, the server generates a temporary keypair on each start.
 
+### Taking access away
+
+The tunnel does not know who its clients are, so it cannot shut out one person. There are two ways:
+
+- **The proxy or SSH behind the server has a login for each person:** delete that login, and end the connections of this person that are still open. The others notice nothing.
+- **Otherwise, make a new key,** with `-gen-key -force` and the names of both files, restart the server, and give the new public key to everybody else. Until the restart, the server uses the old key. After it, clients with the old public key cannot connect any more. If they should not even reach the server any more, also change the domain.
+
 ## Covertness
 
 DoH/DoT hides tunnel traffic from local network observers — they can see you're connecting to a resolver but not the tunnel destination or contents. An observer can likely infer from traffic volume that a tunnel is being used, but cannot determine the remote endpoint or read the contents. Without DoH/DoT (plaintext UDP or TCP), the tunnel is visible to anyone on the path, including its destination.

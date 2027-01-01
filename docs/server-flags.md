@@ -21,13 +21,17 @@ If DNSTM runs your server, it sets these flags, see [Change settings with DNSTM]
 | `-fallback ADDR`     | UDP endpoint to forward non-DNS packets to (e.g. `127.0.0.1:8888`), for at most 4096 senders at a time: when one more comes, the one that has been silent the longest is dropped | —          |
 | `-dnstt-compat`      | [Deprecated](upgrading.md#moving-to-v05). Use original dnstt wire format (8-byte ClientID, padding prefixes). Also changes some defaults, see [dnstt compatibility](upgrading.md#what--dnstt-compat-changes). | `false`    |
 | `-clientid-size N`   | [Deprecated](upgrading.md#moving-to-v05), but works as before in v0.4. Accept only clients with this ClientID size in bytes. Normally, leave it out. With many users, set `4`, see [Client IDs](upgrading.md#client-ids). No effect with `-dnstt-compat`. | `4` and `2` |
-| `-record-type TYPE`  | [Deprecated](resolvers.md#record-types): leave it out, then the server answers all record types, each client with its own. With it, the server answers only this one, and the clients must use the same. With `-dnstt-compat`, it is always `txt`. | all types  |
-| `-queue-size N`      | Packet queue size of the tunnel transport, at least 32. Lost packets and acknowledgements go first, and have a queue of their own for up to 256 packets per client. | `512`      |
-| `-kcp-window-size N` | KCP send/receive window size in packets (0 = queue-size/2). Must be <= queue-size, and is at most 65535. Keep the default: since v0.4.1, a smaller one no longer helps small requests beside downloads when there are few queries per second, and it makes fast downloads and uploads slower, see [Websites load slowly beside a download](tuning.md#websites-load-slowly-beside-a-download). | `0`        |
-| `-queue-overflow MODE` | Queue overflow behavior: `drop` (silent discard) or `block` (backpressure) | `drop`     |
+| `-record-type TYPE`  | [Deprecated](resolvers.md#record-types), goes away in v0.5: leave it out, then the server answers all record types, each client with its own. With it, the server answers only this one, and the clients must use the same. With `-dnstt-compat`, it is always `txt`. | all types  |
+| `-queue-size N`      | [Deprecated](upgrading.md#moving-to-v05), but works as before in v0.4. Packet queue size of the tunnel transport, at least 32. Lost packets and acknowledgements go first, and have a queue of their own for up to 256 packets per client. Leave it out: half of it is the window of KCP, so a smaller one makes downloads slower. | `512`      |
+| `-kcp-window-size N` | [Deprecated](upgrading.md#moving-to-v05), but works as before in v0.4. KCP send/receive window size in packets (0 = queue-size/2). Must be <= queue-size, and is at most 65535. Leave it out: since v0.4.1, a smaller one no longer helps small requests beside downloads when there are few queries per second, and it makes fast downloads and uploads slower, see [Websites load slowly beside a download](tuning.md#websites-load-slowly-beside-a-download). | `0`        |
+| `-queue-overflow MODE` | [Deprecated](upgrading.md#moving-to-v05), but works as before in v0.4. Queue overflow behavior: `drop` (silent discard) or `block` (backpressure) | `drop`     |
 | `-log-level LEVEL`   | Log level: debug, info, warning, error                            | `info`     |
 | `-check`             | Check the settings and files, print the values in effect as JSON, and exit without opening a port, see [Checking the settings](#checking-the-settings) | —          |
 | `-v`                 | Print the version and exit                                        | —          |
+
+## Watching the server
+
+The server has no status command and does not count users. It writes its log to standard error. `session … ready` stands there for each new session, without saying who it is. With `-log-level debug`, you also see when sessions and connections end.
 
 ## Connections of a session
 
@@ -51,7 +55,7 @@ With `-check` and otherwise the same flags, the server reads all settings and fi
 vaydns-server -check -udp :53 -privkey-file server.key -domain t.example.com -upstream 127.0.0.1:8000
 ```
 
-- **If everything is right,** it prints all that it knows as JSON and ends with `0`. Apart from `deprecated`, the names stay the same in later versions, but there can be more, so programs should ignore those that they do not know.
+- **If everything is right,** it prints all that it knows as JSON and ends with `0`. Apart from `deprecated`, `query_bytes`, `answer_bytes` and the names of settings that [go away](upgrading.md#moving-to-v05), the names stay the same in later versions, but there can be more, so programs should ignore those that they do not know.
 - **If something is wrong,** it prints no JSON. As with a real start, the message is on standard error, and in some cases the help text follows, see [Exit codes](#exit-codes). The [exit code](#exit-codes) is that of a real start as well: `78`, or `1` if it could not read a file. The first flag in the message is the one that it is about. Only the message about an argument too many has no flag, and together with `-gen-key` there is only the help text.
 
 ```json
@@ -127,7 +131,7 @@ vaydns-server -check -udp :53 -privkey-file server.key -domain t.example.com -up
 | `public_key`, `key_source` | The key for the clients, and where the private key comes from: `file`, `flag`, or `new` if the server would make a new one at each start. Then `public_key` is empty. The private key is not in the output. |
 | `domains`, `domain_count` | The domains without repetitions. They are all from `domain_file`, if it is not empty. |
 | `shortest_domain`, `longest_domain` | What one of the domains allows if it is the only one: a longer domain leaves less room. With several of the same length, it is the first one. |
-| `query_bytes`, `answer_bytes` | The largest packet that fits into one query and into one answer, for clients with the default settings. 24 bytes of it are the header of KCP. `query_bytes` is `0` if they cannot use the domain. A record type is missing if they cannot use it with this `-mtu`, or because the domain is too long for it. The `answer_bytes` outside of the two domains is what is in effect: clients can use all domains, so the one with the least room counts, of those that can use the type. |
+| `query_bytes`, `answer_bytes` | The largest packet that fits into one query and into one answer, for clients with the default settings. 24 bytes of it are the header of KCP. v0.5 has `query_data_bytes` and `answer_data_bytes` instead, without these 24 bytes. `query_bytes` is `0` if they cannot use the domain. A record type is missing if they cannot use it with this `-mtu`, or because the domain is too long for it. The `answer_bytes` outside of the two domains is what is in effect: clients can use all domains, so the one with the least room counts, of those that can use the type. |
 | `session_timeout`, `outage_timeout` | A session ends after `session_timeout` without any packet from the client. With an open connection, or one that closed less than a minute before the silence, it has `outage_timeout`, because the network or a resolver may have failed. With `-max-silent-memory none`, both are the same. While 4 MB of its data wait for the upstream, it always has at least 5 minutes. |
 | `min_mtu`, `min_mtu_by_type` | With a smaller `-mtu`, the server does not start, or clients cannot use this type. For the types that are missing, `-mtu` does not matter. A number below `min_mtu`, as for `null` and `private`, counts only with `-record-type`: without it, the server needs room for `txt` as well. |
 | `max_mtu`, `max_kcp_window_size` | With a larger `-mtu` or `-kcp-window-size`, the server uses this value |
@@ -141,7 +145,7 @@ vaydns-server -check -udp :53 -privkey-file server.key -domain t.example.com -up
 | `answer_ttl` | How long a resolver may keep an answer. The client puts random bytes into its empty queries, so that it gets no old answers. |
 | `max_pending_sessions`, `max_tcp_connections`, `max_fallback_senders` | Clients in their handshake, connections of resolvers, and senders of other packets at the same time. If there are more, an old one makes room. |
 | `udp_read_buffer_bytes` | What the server asks the system for. The system may allow less. |
-| `deprecated` | Three [deprecated](upgrading.md#moving-to-v05) flags. These names go away with v0.5, which ignores `-clientid-size`. `clientid_size` has all sizes that the server accepts, and `record_type` is `all` without the flag (with `-dnstt-compat`, `txt`). |
+| `deprecated` | Three of the six [deprecated](upgrading.md#moving-to-v05) flags. The other three are above, as `queue_size`, `kcp_window_size` and `queue_overflow`. All these names go away with v0.5, also `min_queue_size` and `max_kcp_window_size`. `clientid_size` has all sizes that the server accepts, and `record_type` is `all` without the flag (with `-dnstt-compat`, `txt`). |
 | `warnings` | What a start would log as a warning, except for what only opening a port or looking up a name shows. There are also hints about addresses that cannot be right. The texts can change. |
 
 - **Run it as the user of the server,** for example with `sudo -u vaydns`. As root, it can read every file, also those that the server cannot.

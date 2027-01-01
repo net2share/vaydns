@@ -54,6 +54,7 @@ type idCounter struct {
 	blind atomic.Bool    // whether the answers to packets come from empty, and polls get none
 	calm  bool           // whether empty is only for blind
 	empty string         // a server whose answers are always empty, or "": three of ten answers are from there
+	polls atomic.Int64   // while it is blind. The client sends two at once after an empty answer, and without one only after long pauses
 }
 
 func (c *idCounter) start(t *testing.T, server string) (addr string) {
@@ -83,6 +84,7 @@ func (c *idCounter) start(t *testing.T, server string) (addr string) {
 		}
 		if c.blind.Load() {
 			if !hasPacketAt(payload, oldIDSize) {
+				c.polls.Add(1)
 				return 0, nil
 			}
 			return 0, []string{c.empty}
@@ -315,6 +317,7 @@ func TestShortIDAfterOutage(t *testing.T) {
 func TestShortIDEndedAttempt(t *testing.T) {
 	privkey, pubkey := newKey(t)
 	server, nobody := newSizedServer(t, privkey, 0), newSizedServer(t, privkey, 8)
+	alone := newSizedServer(t, privkey, 0) // at server, the queries of others can end the wait for an acknowledgement
 	for _, test := range []struct {
 		what  string
 		begin func(c *idCounter) // what the resolver does during the first attempt
@@ -332,7 +335,10 @@ func TestShortIDEndedAttempt(t *testing.T) {
 			}
 			t.Run(test.what+", "+call, func(t *testing.T) {
 				t.Parallel()
-				counter := idCounter{}
+				counter, server := idCounter{}, server
+				if !test.isNow {
+					server = alone
+				}
 				addr := counter.start(t, server)
 				tunnel := newClient(t, addr, pubkey)
 				defer tunnel.Close()
@@ -346,7 +352,11 @@ func TestShortIDEndedAttempt(t *testing.T) {
 				if test.isNow {
 					done := make(chan error, 1)
 					go func() { done <- tunnel.Connect(t.Context()) }()
-					time.Sleep(500 * time.Millisecond)
+					if counter.blind.Load() {
+						waitFor(t, "an empty answer", func() bool { return counter.polls.Load() >= 2 })
+					} else {
+						time.Sleep(500 * time.Millisecond)
+					}
 					counter.mu.Lock()
 					last = maps.Clone(counter.convs)
 					counter.mu.Unlock()

@@ -44,7 +44,7 @@ It needs Linux with systemd, root access, and a domain with the records of the [
      https://wtfismyip.com/text
    ```
 
-The [documentation of DNSTM](https://github.com/net2share/dnstm#readme) says how to run several tunnels at once, look at the logs, and update. For fast uploads from a server on a restricted network, it has [reverse tunnels](https://github.com/net2share/dnstm/blob/main/docs/REVERSE.md). They might also help if that server cannot reach any DNS resolver.
+The [documentation of DNSTM](https://github.com/net2share/dnstm#readme) says how to run several tunnels at once, look at the logs, and update. For fast uploads from a server on a restricted network, it has [reverse tunnels](https://net2share.com/dnstm/reverse/). They might also help if that server cannot reach any DNS resolver.
 
 ## Browsing
 
@@ -83,7 +83,7 @@ In the browser, set the SOCKS5 proxy to the address after `-listen`, here `127.0
 
 ## Change settings with DNSTM
 
-Where these pages name a flag of the server, such as `-mtu` or `-kcp-window-size`, use the setting of DNSTM. For a new tunnel, `tunnel add` has flags with two dashes, such as `--mtu` and `--kcp-window-size`. For an existing one:
+Where these pages name a flag of the server, such as `-mtu` or `-idle-timeout`, use the setting of DNSTM. For a new tunnel, `tunnel add` has flags with two dashes, such as `--mtu` and `--idle-timeout`. For an existing one:
 
 1. Write the configuration to a file. Make a new one each time: loading an old one removes the tunnels that you have added since, with their keys.
 
@@ -91,7 +91,7 @@ Where these pages name a flag of the server, such as `-mtu` or `-kcp-window-size
    sudo dnstm config export -o c.json
    ```
 
-2. Change, add or remove values in the part `vaydns` of your tunnel, for example `"mtu": 512`. The names are in the [configuration](https://github.com/net2share/dnstm/blob/main/docs/CONFIGURATION.md#vaydns) of DNSTM.
+2. Change, add or remove values in the part `vaydns` of your tunnel, for example `"mtu": 512`. The names are in the [configuration](https://net2share.com/dnstm/configuration/#vaydns) of DNSTM.
 3. Load it. This restarts the tunnels.
 
    ```sh
@@ -120,7 +120,7 @@ The key and the domain can stay, so your users keep their public key. They are c
 
 5. Compare the public key: `sudo dnstm tunnel status -t my-tunnel`.
 
-If you had set `-idle-timeout`, `-keepalive`, `-clientid-size`, `-dnstt-compat`, `-mtu`, `-fallback` or the sizes of the queues, give `tunnel add` the same values. Leave out `-record-type` if DNSTM refuses it: from v0.4.0 on, the server answers every type without it. With `--backend socks`, the clients need the login of the new proxy. To keep your own proxy instead, for example on port 8000, add it first and use `--backend my-proxy`:
+If you had set `-idle-timeout`, `-keepalive`, `-clientid-size`, `-dnstt-compat`, `-mtu` or `-fallback`, give `tunnel add` the same values. Leave out `-queue-size`, `-kcp-window-size` and `-queue-overflow`: they are [deprecated](upgrading.md#moving-to-v05), and the defaults are best. Leave out `-record-type` if DNSTM refuses it: from v0.4.0 on, the server answers every type without it. With `--backend socks`, the clients need the login of the new proxy. To keep your own proxy instead, for example on port 8000, add it first and use `--backend my-proxy`:
 
 ```sh
 sudo dnstm backend add -t my-proxy --type custom --address 127.0.0.1:8000

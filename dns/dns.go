@@ -760,6 +760,8 @@ func (message *Message) WireFormat() ([]byte, error) {
 // <character-string>s it contains.
 //
 // https://tools.ietf.org/html/rfc1035#section-3.3.14
+//
+// Deprecated: Only the client and the server need it. It goes away in v0.5.
 func DecodeRDataTXT(p []byte) ([]byte, error) {
 	var buf bytes.Buffer
 	for {
@@ -785,6 +787,8 @@ func DecodeRDataTXT(p []byte) ([]byte, error) {
 // here; that must be checked at a higher level.
 //
 // https://tools.ietf.org/html/rfc1035#section-3.3.14
+//
+// Deprecated: Only the client and the server need it. It goes away in v0.5.
 func EncodeRDataTXT(p []byte) []byte {
 	// https://tools.ietf.org/html/rfc1035#section-3.3
 	// https://tools.ietf.org/html/rfc1035#section-3.3.14
@@ -808,15 +812,21 @@ func EncodeRDataTXT(p []byte) []byte {
 // DecodeRDataNULL decodes NULL RDATA as a raw byte slice. It is also for
 // RRTypePRIVATE.
 // https://tools.ietf.org/html/rfc1035#section-3.3.10
+//
+// Deprecated: Only the client and the server need it. It goes away in v0.5.
 func DecodeRDataNULL(p []byte) ([]byte, error) { return p, nil }
 
 // EncodeRDataNULL encodes a slice of bytes as NULL RDATA. It is also for
 // RRTypePRIVATE.
 // https://tools.ietf.org/html/rfc1035#section-3.3.10
+//
+// Deprecated: Only the client and the server need it. It goes away in v0.5.
 func EncodeRDataNULL(p []byte) []byte { return p }
 
 // DecodeRDataCAA decodes CAA RDATA and returns the value portion.
 // https://datatracker.ietf.org/doc/html/rfc8659
+//
+// Deprecated: Only the client and the server need it. It goes away in v0.5.
 func DecodeRDataCAA(p []byte) ([]byte, error) {
 	if len(p) < 2 {
 		return nil, io.ErrUnexpectedEOF
@@ -832,6 +842,8 @@ func DecodeRDataCAA(p []byte) ([]byte, error) {
 // EncodeRDataCAA encodes a slice of bytes as CAA RDATA using a fixed
 // "issue" tag so the payload lives entirely in the value portion.
 // https://datatracker.ietf.org/doc/html/rfc8659
+//
+// Deprecated: Only the client and the server need it. It goes away in v0.5.
 func EncodeRDataCAA(p []byte) []byte {
 	const tag = "issue"
 	rdata := make([]byte, 2+len(tag)+len(p))
@@ -856,6 +868,8 @@ var errNoHTTPSKey = errors.New("the HTTPS record has no payload")
 // The priority is 1, because parameters have no meaning with 0, and the target is the name of the
 // record itself. The payload can have at most 65528 bytes.
 // https://www.rfc-editor.org/rfc/rfc9460#section-2.2
+//
+// Deprecated: Only the client and the server need it. It goes away in v0.5.
 func EncodeRDataHTTPS(p []byte) []byte {
 	rdata := make([]byte, 0, httpsOverhead+len(p))
 	rdata = append(rdata, 0, 1, 0)
@@ -866,6 +880,8 @@ func EncodeRDataHTTPS(p []byte) []byte {
 
 // DecodeRDataHTTPS decodes HTTPS RDATA back to the original payload. The priority, the target and
 // other parameters do not matter.
+//
+// Deprecated: Only the client and the server need it. It goes away in v0.5.
 func DecodeRDataHTTPS(p []byte) ([]byte, error) {
 	if len(p) < 2 {
 		return nil, io.ErrUnexpectedEOF
@@ -955,28 +971,38 @@ func decodePayloadFromName(data []byte, domain Name) ([]byte, error) {
 
 // EncodeRDataCNAME encodes a payload as CNAME RDATA. That of PTR is the same.
 // https://tools.ietf.org/html/rfc1035#section-3.3.1
+//
+// Deprecated: Only the old message format needs it. It goes away in v0.5.
 func EncodeRDataCNAME(p []byte, domain Name) ([]byte, error) {
 	return encodePayloadAsName(p, domain)
 }
 
 // DecodeRDataCNAME decodes CNAME or PTR RDATA back to the original payload.
+//
+// Deprecated: Only the old message format needs it. It goes away in v0.5.
 func DecodeRDataCNAME(data []byte, domain Name) ([]byte, error) {
 	return decodePayloadFromName(data, domain)
 }
 
 // EncodeRDataNS encodes a payload as NS RDATA (identical format to CNAME).
 // https://tools.ietf.org/html/rfc1035#section-3.3.11
+//
+// Deprecated: Only the old message format needs it. It goes away in v0.5.
 func EncodeRDataNS(p []byte, domain Name) ([]byte, error) {
 	return encodePayloadAsName(p, domain)
 }
 
 // DecodeRDataNS decodes NS RDATA back to the original payload.
+//
+// Deprecated: Only the old message format needs it. It goes away in v0.5.
 func DecodeRDataNS(data []byte, domain Name) ([]byte, error) {
 	return decodePayloadFromName(data, domain)
 }
 
 // EncodeRDataMX encodes a payload as MX RDATA: [preference:2][exchange:name].
 // https://tools.ietf.org/html/rfc1035#section-3.3.9
+//
+// Deprecated: Only the old message format needs it. It goes away in v0.5.
 func EncodeRDataMX(p []byte, domain Name) ([]byte, error) {
 	nameWire, err := encodePayloadAsName(p, domain)
 	if err != nil {
@@ -989,6 +1015,8 @@ func EncodeRDataMX(p []byte, domain Name) ([]byte, error) {
 }
 
 // DecodeRDataMX decodes MX RDATA back to the original payload.
+//
+// Deprecated: Only the old message format needs it. It goes away in v0.5.
 func DecodeRDataMX(data []byte, domain Name) ([]byte, error) {
 	if len(data) < 2 {
 		return nil, io.ErrUnexpectedEOF
@@ -1000,6 +1028,8 @@ func DecodeRDataMX(data []byte, domain Name) ([]byte, error) {
 // EncodeRDataSRV encodes a payload as SRV RDATA:
 // [priority:2][weight:2][port:2][target:name].
 // https://tools.ietf.org/html/rfc2782
+//
+// Deprecated: Only the old message format needs it. It goes away in v0.5.
 func EncodeRDataSRV(p []byte, domain Name) ([]byte, error) {
 	nameWire, err := encodePayloadAsName(p, domain)
 	if err != nil {
@@ -1012,6 +1042,8 @@ func EncodeRDataSRV(p []byte, domain Name) ([]byte, error) {
 }
 
 // DecodeRDataSRV decodes SRV RDATA back to the original payload.
+//
+// Deprecated: Only the old message format needs it. It goes away in v0.5.
 func DecodeRDataSRV(data []byte, domain Name) ([]byte, error) {
 	if len(data) < 6 {
 		return nil, io.ErrUnexpectedEOF

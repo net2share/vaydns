@@ -374,10 +374,10 @@ func ExampleTunnel_settings() {
 	// Tunnel server options
 	ts.DnsttCompat = true   // deprecated: original dnstt wire format; the record type is then always txt
 	ts.ClientIDSize = 3     // deprecated, but works as before in v0.4: must be the same as on the server; leave it 0 (the default) unless the server uses another size than 4, or 2 as before v0.3.0: the client finds out which of these two it is, and prefers 2 if a query has almost no room for data
-	ts.MaxQnameLen = 80     // QNAME length constraint, for resolvers that need shorter names than the default
+	ts.MaxQnameLen = 80     // QNAME length constraint, for resolvers that need shorter names than the default; v0.5 has MaxNameLength instead
 	ts.MaxNumLabels = 2     // label count constraint
 	ts.RPS = 200            // limit of queries/second, for all resolvers together
-	ts.MTU = 40             // most data in a query, if less than fits (at least 25)
+	ts.MTU = 40             // deprecated: most data in a query (at least 25); leave it 0 (as much as fits), and use MaxQnameLen for shorter queries
 	ts.RecordType = "cname" // DNS record type for downstream data: txt, null, cname, a, aaaa, mx, ns, srv, caa, private, https, ptr, or 65280 to 65534 (default: "txt")
 
 	// Session options
@@ -388,15 +388,15 @@ func ExampleTunnel_settings() {
 	t.MaxStreams = 256                              // open at the same time; more have to wait
 	t.ReconnectMinDelay = 1 * time.Second           // the pause after the first failure
 	t.ReconnectMaxDelay = 30 * time.Second          // the longest pause, at least ReconnectMinDelay
-	t.SessionCheckInterval = 500 * time.Millisecond // the pause of Serve after a temporary error of the listener
+	t.SessionCheckInterval = 500 * time.Millisecond // deprecated: leave it 0; the pause of Serve after a temporary error of the listener
 	t.OnState = stateFunc                           // see "States"
 	t.OnResolverState = resolverFunc                // see "Several resolvers"
 	t.Logger = logger                               // see "Logging"
 
 	// Transport queue options
-	t.PacketQueueSize = 512                             // queue capacity
-	t.KCPWindowSize = 256                               // KCP window, at most PacketQueueSize (0 = half of it) and 65535
-	t.QueueOverflowMode = turbotunnel.QueueOverflowDrop // "drop" or "block"
+	t.PacketQueueSize = 512                             // deprecated: leave it 0 (512), the default is best
+	t.KCPWindowSize = 256                               // deprecated: leave it 0 (half of PacketQueueSize), the default is best
+	t.QueueOverflowMode = turbotunnel.QueueOverflowDrop // deprecated: leave it empty ("drop"), the default is best
 
 	// Memory for programs that do not read, see "Speed, traffic and memory"
 	t.MaxSessionBuffer = 4 << 20  // bytes of all connections together

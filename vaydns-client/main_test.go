@@ -180,14 +180,25 @@ func TestStart(t *testing.T) {
 }
 
 // The log warns once of a flag that goes away, and only if it is used. With -dnstt-compat,
-// -clientid-size has no effect, so the log says nothing about it.
+// -clientid-size has no effect, so the log says nothing about it. There is no warning for
+// -max-qname-len, because v0.4 has nothing else for it.
 func TestDeprecatedFlags(t *testing.T) {
 	const dnstt, idSize = `level=warning msg="-dnstt-compat is deprecated`, `level=warning msg="-clientid-size is deprecated`
+	const window, queue = `level=warning msg="-kcp-window-size is deprecated`, `level=warning msg="-queue-size is deprecated`
+	const overflow, pause = `level=warning msg="-queue-overflow is deprecated`, `level=warning msg="-session-check-interval is deprecated`
 	for args, expected := range map[string]string{"": "", "-dnstt-compat=false": "", "-dnstt-compat": dnstt,
-		"-clientid-size 4": idSize, "-clientid-size 2 -dnstt-compat": dnstt} {
+		"-clientid-size 4": idSize, "-clientid-size 2 -dnstt-compat": dnstt, "-kcp-window-size 128": window,
+		"-queue-size 256": queue, "-queue-size 512": queue, "-queue-overflow block": overflow, "-queue-overflow drop": overflow,
+		"-record-type a": "", "-max-qname-len 80": "", "-session-check-interval 1s": pause} {
 		output, _ := runUntil(t, listening, strings.Fields(args)...)
 		if n := strings.Count(output, "deprecated"); n != min(len(expected), 1) || !strings.Contains(output, expected) {
 			t.Errorf("%q: expected only %q, got:\n%s", args, expected, output)
+		}
+	}
+	output, _ := runUntil(t, listening, "-queue-overflow=block", "-kcp-window-size=128", "-queue-size=256")
+	for _, expected := range []string{queue, window, overflow} {
+		if strings.Count(output, expected) != 1 || strings.Count(output, "deprecated") != 3 {
+			t.Errorf("expected %q once, got:\n%s", expected, output)
 		}
 	}
 }
@@ -507,30 +518,40 @@ func TestAnotherFingerprint(t *testing.T) {
 
 // By default a source port is used for 5 queries.
 func TestQueriesPerSocket(t *testing.T) {
-	for args, ports := range map[string]int{"": 2, "-udp-queries-per-socket 1": 6, "-udp-queries-per-socket 100": 1, "-udp-queries-per-socket -1": 1} {
+	for args, want := range map[string]int{"": 2, "-udp-queries-per-socket 1": 6, "-udp-queries-per-socket 100": 1, "-udp-queries-per-socket -1": 1} {
 		t.Run(args, func(t *testing.T) {
-			resolver, err := net.ListenPacket("udp", "127.0.0.1:0")
-			if err != nil {
-				t.Fatal(err)
+			got := portsOfSixQueries(t, args)
+			// The system can give a new socket the port of a closed one, so it may take another try.
+			for try := 1; got < want && try < 4; try++ {
+				got = portsOfSixQueries(t, args)
 			}
-			defer resolver.Close()
-			startClient(t, resolver.LocalAddr().String(), append([]string{"-udp-workers", "1"}, strings.Fields(args)...)...)
-			resolver.SetReadDeadline(time.Now().Add(20 * time.Second))
-			seen := map[string]bool{}
-			for range 6 {
-				var buf [4096]byte
-				n, addr, err := resolver.ReadFrom(buf[:])
-				if err != nil {
-					t.Fatal(err)
-				}
-				seen[addr.String()] = true
-				resolver.WriteTo(answerWithData(t, buf[:n]), addr)
-			}
-			if len(seen) != ports {
-				t.Errorf("six queries came from %d ports, expected %d", len(seen), ports)
+			if got != want {
+				t.Errorf("six queries came from %d ports, expected %d", got, want)
 			}
 		})
 	}
+}
+
+// portsOfSixQueries returns from how many ports the first six queries of a client with args come.
+func portsOfSixQueries(t *testing.T, args string) int {
+	resolver, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resolver.Close()
+	startClient(t, resolver.LocalAddr().String(), append([]string{"-udp-workers", "1"}, strings.Fields(args)...)...)
+	resolver.SetReadDeadline(time.Now().Add(20 * time.Second))
+	seen := map[string]bool{}
+	for range 6 {
+		var buf [4096]byte
+		n, addr, err := resolver.ReadFrom(buf[:])
+		if err != nil {
+			t.Fatal(err)
+		}
+		seen[addr.String()] = true
+		resolver.WriteTo(answerWithData(t, buf[:n]), addr)
+	}
+	return len(seen)
 }
 
 // answerWithData answers query with a packet, so that the client sends the next query at

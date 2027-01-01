@@ -2,6 +2,12 @@
 
 The defaults suit most networks. This page is for those where something is slow, or where a router or resolver has a limit. If DNSTM runs your server, see [Change settings with DNSTM](run-a-server.md#change-settings-with-dnstm) for the flags of the server.
 
+To compare settings, download the same file several times with each, for example through a SOCKS5 proxy. This prints the bytes per second:
+
+```sh
+curl --proxy socks5h://127.0.0.1:7000/ -o /dev/null -s -w '%{speed_download}\n' URL
+```
+
 ## Websites load slowly beside a download
 
 First update the server to v0.4.1 or later. It prepares only as much of a download as can leave soon, so that small requests get in between, with clients of all versions. Update the clients as well: with few queries per second, their acknowledgements then no longer keep a new request waiting. In our tests, with a server 100 ms away, one download running, and the same clients, old and new, for both versions of the server:
@@ -14,7 +20,9 @@ First update the server to v0.4.1 or later. It prepares only as much of a downlo
 
 With a low `-rps` in the client, update the client to v0.4.1 as well. With older clients, small requests are faster only for about the first minute of a download. After that, small requests wait in the client, behind its acknowledgements for the download.
 
-Keep the default of `-kcp-window-size` **on the server**. If you have set `64` or `128` there because small requests were slow with an older version, take it out again. With v0.4.1, a smaller window does not make them faster when there are few queries per second. On a fast path, `64` halves the speed of downloads, and uploads take about 60 % longer. With `128`, a small request there takes 0.1 seconds less, but downloads are 9 to 16 % slower, and uploads with many losses take about a quarter longer.
+Leave out `-kcp-window-size`, on the server and on the client. It is [deprecated](upgrading.md#moving-to-v05), and the default is best. If you have set `64` or `128` on the server because small requests were slow with an older version, take it out again. With v0.4.1, a smaller window does not make them faster when there are few queries per second. On a fast path, `64` halves the speed of downloads, and uploads take about 60 % longer. With `128`, a small request there takes 0.1 seconds less, but downloads are 9 to 16 % slower, and uploads with many losses take about a quarter longer.
+
+A larger window does not make downloads faster. Uploads through overloaded resolvers can be faster with it. But if the connection breaks during an upload, other requests wait longer afterwards, because all data that was already on its way has to be sent first: with 50 queries per second and a break of 12 seconds, a small request took 8 seconds with the default of 256, and 20 seconds with `1024` (simulated).
 
 ## Payload sizes
 

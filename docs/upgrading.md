@@ -21,7 +21,7 @@ Update the servers first, and then the clients as well, because only both togeth
 | a server with many clients and little memory | After an outage, it can need more memory for up to 2 minutes. Normally, there is nothing to set, see [Memory](server-flags.md#memory). |
 | scripts that look at the exit code | Wrong settings end with [78](server-flags.md#exit-codes) now, not with 1 or 2. |
 | a program with the client library | After 20 seconds of silence, `OnState` gets `StateDisconnected` with a [`*client.SilentError`](client-library.md#states). The session still waits then: do not close its connections. |
-| a server that DNSTM runs | Wait for the DNSTM release that brings v0.4.1. You can update the clients before. |
+| a server that DNSTM runs | Wait for [DNSTM](https://github.com/net2share/dnstm/releases) v0.9.3, which brings v0.4.1, and then run `sudo dnstm update --force` on the server. Update the clients after that. |
 
 Before you replace the server, you can run the new `vaydns-server` with `-check` and your flags. It says whether your settings are right, and the old server can go on running, see [Checking the settings](server-flags.md#checking-the-settings).
 
@@ -77,20 +77,29 @@ done
 
 Add these rules after those for the old server, because they have to stand above them. They are for IPv4 only, so leave out the AAAA record of the new domain.
 
-These still work, but are deprecated. v0.5 does not have them any more, or ignores them:
+These still work in v0.4, but v0.5 does not have them any more. **Take the flags out before you move to v0.5:** its programs do not start with a flag that they do not know. Apps that read [`dnst://` links](getting-started.md#if-you-have-a-dnst-link) have to leave out `clientid-size` and `dnstt-compat` for a client with v0.5. Many links have `clientid-size`, although nobody has set it.
 
 | What | Instead |
 | --- | --- |
 | `-dnstt-compat` | If both sides are VayDNS, leave it out on both sides at the same time. With `-max-qname-len 253` on the client, queries stay as large as before. For dnstt clients, use the original `dnstt-server`, with the same key file. For a dnstt server, use the original `dnstt-client`. |
-| `-clientid-size` | In v0.4, it works as before, so keep it where you [need it](#client-ids). v0.5 works without it, and ignores the flag. |
+| `-clientid-size` | In v0.4, it works as before, so keep it where you [need it](#client-ids) until you move. v0.5 needs no setting for it. |
 | `-record-type` on the server | Leave it out, each client then uses the type that works for it. On the client, the flag stays. |
-| old functions of the client library | [New ones](client-library.md#from-the-old-functions-to-the-new-ones) |
+| `-kcp-window-size` | Leave it out on both sides. In v0.4, it works as before. In v0.5, the window is always 256, as it is now with the default settings. |
+| `-queue-size`, `-queue-overflow` | Leave them out on both sides. In v0.4, they work as before, and half of `-queue-size` is also the window of KCP. In v0.5, the sizes are fixed. |
+| `-max-qname-len` on the client | Keep it until you move. v0.5 has `-max-name-length` instead, which counts the characters of a name. So for the same length, the new number is one less: `60` instead of `61`, and `79` instead of `80`. v0.4 does not know the new flag. |
+| `-session-check-interval` on the client | Leave it out. `-help` has not shown it since v0.2.7. |
+| an empty `-udp=`, `-tcp=`, `-dot=` or `-doh=` on the client, which takes back the same flag before it | Take out the empty flag, and the same flag wherever it stands before it. Other flags stay. In v0.5, an empty one is an error. |
+| `-upstream unix:8000` for port 8000 of a host with the name `unix` | Use the IP address of the host, or another name for it. In v0.5, `unix:` always means a [Unix socket](proxies.md#unix-socket-as-the-upstream). |
+| `query_bytes` and `answer_bytes` in the output of [`-check`](server-flags.md#checking-the-settings) | In v0.5, `query_data_bytes` and `answer_data_bytes`, which count only the data, without the header of KCP |
+| `queue_size`, `queue_overflow`, `kcp_window_size`, `min_queue_size` and `max_kcp_window_size` in the same output | Nothing. They go away with the flags. |
+| `effective MTU` in the log | In v0.5, it counts only the data, without the header of KCP |
+| old functions and fields of the client library | [New ones](client-library.md#from-the-old-functions-to-the-new-ones), and [what else changes](client-library.md#what-else-changes-in-v05) |
 
 If your program speaks our message format itself: the description of the new one, with examples in bytes, comes with or before v0.5.
 
 ## Client IDs
 
-> **Deprecated:** `-clientid-size` works as before in v0.4. v0.5 works without it, see [Moving to v0.5](#moving-to-v05).
+> **Deprecated:** `-clientid-size` works as before in v0.4, and goes away in v0.5, which needs no setting for it. Take it out before you [move to v0.5](#moving-to-v05).
 
 Each client draws a random ClientID when it connects. It has 4 bytes since v0.3.0 and had 2 before. It still has 2 if a query has [little room](#queries-with-little-room). Normally, there is nothing to set: servers accept both sizes, and clients find out which one the server uses.
 

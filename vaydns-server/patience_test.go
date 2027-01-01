@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"maps"
 	"net"
 	"os"
 	"os/exec"
@@ -15,10 +16,12 @@ import (
 	"strconv"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/net2share/vaydns/client"
 	"github.com/net2share/vaydns/turbotunnel"
+	"github.com/xtaci/kcp-go/v5"
 )
 
 // These tests are about outages that are longer than the time after which a session ends otherwise.
@@ -533,6 +536,145 @@ func TestServerQueuesInOutage(t *testing.T) {
 				t.Errorf("%d packets wait for the client", n)
 			}
 		})
+	}
+}
+
+// An unused queue goes after twice the idle timeout. In an outage, the server asks for the one of a client that has not got all data more often
+// than that, for as long as the session waits, and not for those of others.
+func TestQueueOfSilentSession(t *testing.T) {
+	const outage = 2 * time.Minute // for which the session waits with each of these idle timeouts
+	for _, test := range []struct {
+		name          string
+		hasData, back bool
+		others        int           // sessions
+		idleTimeout   time.Duration // after twice that, it asks for the first time
+		to            time.Duration // the last time
+	}{
+		{"with data", true, false, maxKept - 1, 10 * time.Second, outage},
+		{"without data", false, false, 0, 10 * time.Second, 20 * time.Second}, // it looks how much memory the session holds
+		{"client comes back", true, true, 0, 10 * time.Second, outage / 2},
+		{"too many sessions", true, false, maxKept, 10 * time.Second, 20 * time.Second},
+		{"with a longer idle timeout", true, false, 0, 25 * time.Second, outage},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			addr := sessionAddr{"client", 7}
+			conn := newTestSession(t, addr)
+			synctest.Test(t, func(t *testing.T) {
+				c := sessionPacketConn{turbotunnel.NewQueuePacketConn(turbotunnel.DummyAddr{}, 0, 0, ""), newSessionTable(test.idleTimeout)}
+				defer c.Close()
+				var start, ended time.Time
+				var asked []time.Duration
+				c.sessions.queued = func(turbotunnel.ClientID) int {
+					asked = append(asked, time.Since(start))
+					return 0
+				}
+				c.sessions.add(conn)
+				if err := c.sessions.accept(conn); err != nil {
+					t.Fatal(err)
+				}
+				c.sessions.serve(conn, closing{openStreams(1), func() { c.sessions.remove(conn); ended = time.Now() }})
+				c.sessions.establish(conn)
+				p := kcpSegment(7, kcp.IKCP_CMD_PUSH, 0, 0, 100)
+				c.WriteTo(p, addr)
+				c.sessions.leaves(p, addr.clientID, &net.UDPAddr{IP: net.IPv4(192, 0, 2, 1)})
+				if !test.hasData {
+					c.QueueIncoming(kcpSegment(7, kcp.IKCP_CMD_ACK, 0, 1, 0), addr)
+					c.ReadFrom(make([]byte, 1000))
+				}
+				for i := range test.others {
+					c.sessions.open[sessionAddr{"other", uint32(i)}] = nil
+				}
+				start = time.Now()
+				c.sessions.wait(conn, true)
+				if test.back {
+					time.Sleep(outage/2 + time.Second)
+					c.sessions.wait(conn, false) // data has arrived
+				}
+				time.Sleep(outage + time.Second)
+				synctest.Wait()
+				if !test.back && ended.Sub(start) != outage {
+					t.Errorf("the session ends after %v", ended.Sub(start))
+				}
+				if len(asked) == 0 || asked[0] != 2*test.idleTimeout || asked[len(asked)-1] > test.to || test.to-asked[len(asked)-1] >= 2*test.idleTimeout {
+					t.Fatalf("the server has asked at %v, expected from %v to %v", asked, 2*test.idleTimeout, test.to)
+				}
+				for i := range asked[1:] {
+					if asked[i+1]-asked[i] >= 2*test.idleTimeout {
+						t.Errorf("the server has asked at %v", asked)
+					}
+				}
+			})
+		})
+	}
+}
+
+// Many other clients can push out the queues of silent ones. Then what KCP repeats in the outage waits for them again, and a download goes on
+// as soon as its client is back.
+func TestPushedOutInOutage(t *testing.T) {
+	t.Parallel()
+	upstream, upstreamAddr := listenUpstream(t)
+	go func() {
+		for {
+			c, err := upstream.Accept()
+			if err != nil {
+				return
+			}
+			go func() {
+				defer c.Close()
+				c.Read(make([]byte, 1)) // or Windows throws the data away when this closes
+				c.Write(make([]byte, 20_000_000))
+				<-t.Context().Done()
+			}()
+		}
+	}()
+	privkey, pubkey := newKey(t)
+	dnsConn, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	table := make(chan *sessionTable, 1)
+	goRun(t, dnsConn, func() {
+		run(privkey, oneDomain(mustParseNames(t, "t.example.com")[0]), upstreamAddr, dnsConn, nil, nil, 3*time.Second, 600*time.Millisecond, 512, 256, "", turbotunnel.WireConfig{}, func(s *sessionTable) { table <- s })
+	})
+	sessions := <-table
+	p := newPath(t, "UDP", dnsConn.LocalAddr().String(), pubkey)
+	conns := make([]net.Conn, 8) // not each of them has a packet before its queue
+	for i := range conns {
+		conns[i] = mustDial(t, p.newTunnel(t))
+		conns[i].Write([]byte("x"))
+		if _, err := io.ReadFull(conns[i], make([]byte, 50_000)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	p.silent.Store(true)
+	time.Sleep(time.Second) // until what was on its way counts as lost
+	sessions.mu.Lock()
+	ids := slices.Collect(maps.Keys(sessions.established))
+	sessions.mu.Unlock()
+	for i := range 3 * 4096 { // KCP uses some of the queues meanwhile
+		sessions.queued(turbotunnel.ClientID(strconv.Itoa(i)))
+	}
+	empty := 0
+	for start := time.Now(); time.Since(start) < 15*time.Second; time.Sleep(50 * time.Millisecond) { // the sessions wait for 36
+		empty = 0
+		for _, id := range ids {
+			if sessions.queued(id) == 0 {
+				empty++
+			}
+		}
+		if empty == 0 {
+			break
+		}
+	}
+	if len(ids) != len(conns) || empty > 0 {
+		t.Fatalf("of %d sessions, %d are left, and nothing waits for %d clients", len(conns), len(ids), empty)
+	}
+	p.silent.Store(false)
+	for _, conn := range conns {
+		conn.SetDeadline(time.Now().Add(20 * time.Second))
+		if _, err := io.ReadFull(conn, make([]byte, 1_000_000)); err != nil {
+			t.Error(err)
+		}
 	}
 }
 
