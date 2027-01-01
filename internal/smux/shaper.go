@@ -72,6 +72,7 @@ func (sq *shaperQueue) Push(req *writeRequest) {
 		if r.cancelled() { // if a Write has reached its deadline, the next one takes its place
 			place, req.since = i, r.since
 		} else { // the end of a stream stays behind its data, and counts like it
+			place = len(sq.waiting) // not before this frame, if a cancelled one is in front of it
 			req.since, req.size, req.first = r.since, r.size, r.first
 		}
 	}
