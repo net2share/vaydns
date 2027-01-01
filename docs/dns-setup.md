@@ -21,6 +21,18 @@ The server acts as an authoritative nameserver, so you need a domain with an NS 
 
 Queries for `*.t.example.com` will now be forwarded to your tunnel server.
 
+**One server for each domain.** Two NS records that lead to two servers do not give you a backup: a session is only on one of them, and resolvers send its queries to both. Give a second server a domain of its own.
+
+### Test the zone
+
+Start the server with `-log-level debug`. Then ask a resolver, on another computer, in a network that does not filter DNS:
+
+```sh
+dig @8.8.8.8 abc1.t.example.com TXT
+```
+
+If the log of the server has a new line with `NXDOMAIN`, the query has arrived, and the zone and port 53 are right. If not, ask the server itself with `dig @203.0.113.2 abc1.t.example.com TXT`. If that arrives, the fault is in the zone, and otherwise in [port 53](#port-53) or a firewall.
+
 ## Port 53
 
 The server needs to receive DNS on port 53. Rather than running as root, listen on an unprivileged port and redirect:
@@ -34,7 +46,7 @@ for proto in udp tcp; do
 done
 ```
 
-Replace `eth0` with your network interface. If your hosting provider has a firewall of its own, open port 53 there for UDP and TCP. The rules are gone after a restart of the machine, unless you save them.
+Replace `eth0` with your network interface. If your hosting provider has a firewall of its own, open port 53 there for UDP and TCP. The rules are gone after a restart of the machine, unless you save them, on Debian and Ubuntu for example with the package `iptables-persistent` and `sudo netfilter-persistent save`. Do not install it if you use `ufw`, because the two do not go together.
 
 Most queries come over UDP. Resolvers use TCP for responses that are too large for them over UDP, and some also after timeouts. If TCP does not work then, a resolver such as Knot Resolver may not use the server again for an hour or more.
 

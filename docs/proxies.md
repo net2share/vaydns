@@ -58,6 +58,10 @@ Bridge 127.0.0.1:7000 FINGERPRINT
 
 System tor SOCKS port: `127.0.0.1:9050`. Tor Browser: `127.0.0.1:9150`.
 
+## Xray, sing-box and other programs
+
+Every program that takes TCP connections can be behind the server: put its address after `-upstream`. On the other side, its client connects to the address after `-listen`, as if that were the server. What uses UDP, such as QUIC or mKCP, does not work. `-mtu` is the size of the DNS answers, and has nothing to do with TCP settings of that program, such as `tcpMaxSeg`.
+
 ## Unix socket as the upstream
 
 With `-upstream unix:/run/app/s.sock`, the server forwards to a Unix socket instead of a TCP port, so the program behind it needs no port that others on the machine can use. This does not work on Windows.

@@ -16,7 +16,7 @@ The log of the client says why, as far as it can know:
 | In the log | What to do |
 | --- | --- |
 | `no answer from the resolver` | If the client asks your server directly: is it running, and is its UDP port open in the firewall? Otherwise, try another resolver or another [transport](client-flags.md#transport). If the resolver works otherwise, try `-max-qname-len 80`, and then `61`, see [Resolvers that take only short names](resolvers.md#resolvers-that-take-only-short-names). |
-| `no connection to the resolver: …`, or `the connection to the resolver does not work: …` | The address is wrong, or the network blocks this resolver or this [transport](client-flags.md#transport). Try another one. |
+| `no connection to the resolver: …`, or `the connection to the resolver does not work: …` | The address is wrong, or the network blocks this resolver or this [transport](client-flags.md#transport). Try another one. If the line has `x509` or `certificate`, look at the date and time of this device. A router also needs the package with CA certificates, `ca-bundle` on OpenWrt. `-udp` and `-tcp` need neither. |
 | `the resolver gets no answer from the tunnel server`, or `the DoH resolver gets no answer …` | Check that the server is running, and look at the [DNS zone](dns-setup.md#dns-zone) and at [port 53](dns-setup.md#port-53). |
 | `the domain or the record type is wrong, or the answers are forged` | Check `-domain` on both sides, and `-record-type`: a server that has this flag, or is older than v0.4.0, answers only one type. If both are right, try another resolver, or `-doh` or `-dot`. |
 | `the server does not answer the record type …` | Leave `-record-type` out on the server, or update it to v0.4.0 or later, see [Record types](resolvers.md#record-types). |
@@ -76,6 +76,10 @@ The network may block the resolver, or filter or change DNS messages. Try these 
 
 | In the log | Meaning |
 | --- | --- |
+| `unusable DNS responses …: total=…` (client) | How many answers had an error, or were forged. A few are normal. If nothing gets through, try another resolver. |
+| `cannot forward a connection` (client), `copy stream←upstream` or `copy upstream←stream` (server) | One connection of a program has failed. The tunnel goes on. |
+| `accept streams: noise handshake` (server) | A client probably has another public key. |
+| `opening UDP listener: …` (server) | With `permission denied`, this user may not use port 53, and with `address already in use`, another program has it, see [Port 53](dns-setup.md#port-53). |
 | `using up to 4 connections to the resolver …` (client) | This is no error, see [Transport](client-flags.md#transport). |
 | `operation not permitted` (client) | A firewall rule, or the table of connections of this computer is full, see [When the table of connections is full](tuning.md#when-the-table-of-connections-is-full). |
 | `resolver … does not answer, but others do` (client) | This is no error: the client uses the others, and tries this one again. |
@@ -92,3 +96,7 @@ The network may block the resolver, or filter or change DNS messages. Try these 
 
 - **`nc -N` and similar programs get no answer:** a connection through the tunnel can only be closed as a whole, see [Architecture](../README.md#architecture).
 - **SSH refuses all users of the tunnel for a while:** sshd sees them as one address, see [SOCKS5 proxy (SSH)](proxies.md#socks5-proxy-ssh).
+
+## Report a fault
+
+Open an [issue](https://github.com/net2share/vaydns/issues) with the versions of both programs (`-v`), both commands, and both logs with `-log-level debug`. First take out domains, addresses, keys and passwords: everybody can read an issue.
