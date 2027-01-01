@@ -97,7 +97,8 @@ const (
 	// that it is used only if the others fail. It would be good for uploads, but the server puts its large
 	// answers into any query that waits.
 	manyTooLarge = 5
-	// At the start, a few answers that are only late look the same. So the log says it only if it is still so after this time.
+	// At the start, a few answers that are only late look the same, and with heavy losses, so many large ones can get lost by
+	// accident. So the log and ResolverStatus say it only if it is still so after this time, and less likely than byChance.
 	largeLogTime = 10 * time.Second
 
 	// A resolver rests when it has not answered anything for silentTimeout while others have, and
@@ -178,20 +179,24 @@ type manyConn struct {
 	timer     *time.Timer  // for check
 	checkAt   time.Time    // when it is due, or zero
 	retired   bool
-	isWaiting bool     // whether waitForRoom waits
-	lines     []func() // to log, see unlock
-	warning   rarely   // about errors of the network
+	isWaiting bool      // whether waitForRoom waits
+	lines     []func()  // to log, see unlock
+	unsure    []*ask    // overdue, but nobody has answered since then
+	lookedAt  time.Time // at the states of the resolvers
+	lookAgain time.Time // when one of them will be a new one, or zero
+	warning   rarely    // about errors of the network
 }
 
 // way is one of the resolvers of a manyConn.
 type way struct {
 	*judgement
-	many     *manyConn
-	resolver Resolver
-	name     string
-	cancel   context.CancelFunc
-	err      error // why it is not open, or nil
-	renew    bool  // whether startRest has closed its connection
+	condition *resolverCondition
+	many      *manyConn
+	resolver  Resolver
+	name      string
+	cancel    context.CancelFunc
+	err       error // why it is not open, or nil
+	renew     bool  // whether startRest has closed its connection
 
 	conn     *wayConn // nil while it is not open
 	filtered bool     // whether conn passes on only answers of the server
@@ -227,14 +232,29 @@ type ask struct {
 	w         *way
 	id        uint16
 	number    int64
+	place     int64 // among the results in the condition of w, if it was overdue
 	sent      time.Time
 	lost      bool // whether it is overdue, or was before its answer came
 	denied    bool // whether the resolver has refused it, so that it is no use to repeat it there
 	forged    bool // whether it got a forged answer first
 	inVain    bool // whether the resolver has asked the server for it, but got no answer that it can use
+	isFailure bool // whether that was SERVFAIL
 	overdueAt time.Time
 	isUnseen  bool // see noReactionTime
 	isProof   bool // whether the resolver has answered a short query that it got between the last long one and this one
+}
+
+// miss returns what has come back so far.
+func (a *ask) miss() miss {
+	switch {
+	case a.inVain, a.denied && a.isFailure && a.w.rtt == 0: // before the first answer, nobody knows how long the server takes
+		return missNoServer
+	case a.denied:
+		return missRefused
+	case a.forged:
+		return missForged
+	}
+	return missNothing
 }
 
 // judgement is what a tunnel knows about a resolver for its domain.
@@ -246,11 +266,15 @@ type judgement struct {
 	refused        float64       // the share of refused queries
 	counted        time.Time     // when share changed last
 	takesLong      bool          // whether it has answered a long one
+	onlyShort      bool          // whether it has answered only short ones for so long that this is no accident
 	largest        int           // of its answers, in bytes of data
 	tooLarge       int           // how many larger ones got lost, see manyTooLarge
 	lostSize       int           // the size of the smallest of these; when it passes, tooLarge begins anew
 	tooLargeSince  time.Time     // when tooLarge has begun
-	saidTooLarge   bool          // whether the log has said it since then
+	largeChance    float64       // that so many got lost by accident; those of one bad moment count once
+	largeSent      time.Time     // when the last one that counts in it was sent
+	answeredSince  bool          // whether it has answered a later query since then
+	saidTooLarge   bool          // whether the log has said it since tooLargeSince
 
 	filling    filling   // when its queries are as long as they may be
 	reactions  int64     // answers and refusals, for filling: a limit that refuses is no reason for it
@@ -292,6 +316,9 @@ type resolverMemory struct {
 	list       []Resolver
 	conns      []*manyConn
 	judgements map[resolverKey]*judgement
+	conditions []*resolverCondition     // for each of list, or nil if it is there twice
+	report     func(*resolverCondition) // for OnResolverState, or nil
+	domain     dns.Name                 // that they are about, or nil before the first session
 
 	// An outage can last longer than a connection.
 	outage    time.Time // when the first query was overdue after which nobody has answered, or zero
@@ -332,6 +359,7 @@ func (m *resolverMemory) forget() {
 		m.forgetOne(key)
 	}
 	m.outage, m.backSince = time.Time{}, time.Time{}
+	m.forgetConditions()
 }
 
 // forgetOne forgets a judgement. Only the limit of one that went silent after too many queries stays
@@ -360,6 +388,12 @@ func (m *resolverMemory) set(list []Resolver) (conns []*manyConn, wasSet bool) {
 			m.forgetOne(key)
 		}
 	}
+	m.setConditions(list, func(r Resolver) int {
+		if old := find(m.list, r.key("")); r.Open == nil && old >= 0 && sameSettings(r, m.list[old]) {
+			return old
+		}
+		return -1
+	})
 	wasSet = len(m.list) > 0
 	m.list = slices.Clone(list)
 	return slices.Clone(m.conns), wasSet
@@ -829,7 +863,7 @@ func (c *manyConn) due(a *ask) time.Time {
 
 // setTimer makes check run when the next answer is overdue. The caller holds mu.
 func (c *manyConn) setTimer(now time.Time) {
-	var next time.Time
+	next := c.lookAtStates(now)
 	for _, w := range c.ways {
 		if len(w.waiting) > 0 {
 			if due := c.due(w.waiting[0]); next.IsZero() || due.Before(next) {
@@ -895,13 +929,13 @@ func (c *manyConn) check() {
 		if c.retired {
 			continue
 		}
-		if w.tooLarge >= manyTooLarge && !w.saidTooLarge && now.Sub(w.tooLargeSince) >= largeLogTime {
+		if w.tooLarge >= manyTooLarge && !w.saidTooLarge && now.Sub(w.tooLargeSince) >= largeLogTime && w.largeChance < byChance {
 			w.saidTooLarge = true
 			c.say(logger.Warnf, "resolver %s loses all answers with more than %d bytes of data; using it only if the others fail (a smaller -mtu of the server may help)", w.name, w.largest)
 		}
 		if w.longLost > w.silent && w.longChance < byChance && !w.resting {
 			// It has answered short queries in the meantime.
-			w.resting, w.rest = true, maxRest
+			w.resting, w.rest, w.onlyShort = true, maxRest, true
 			if now.Sub(w.shortLoggedAt) >= logPause { // a late answer to a short one ends the rest
 				w.shortLoggedAt = now
 				c.say(logger.Warnf, "resolver %s answers only short queries, which are not enough for the tunnel; not using it for %v", w.name, w.rest)
@@ -938,15 +972,24 @@ func (c *manyConn) overdue(a *ask, now time.Time) *dnsQuery {
 	if a.number > w.newest { // else it was lost before the last answer, but is noticed only now
 		if w.silent++; w.silent == 1 {
 			w.chance, w.isThere = 1, 1
+			if w.condition.silentSince.IsZero() { // else it is from the last session, and one with Open
+				w.condition.silentSince = w.since
+			}
 		}
 		loss := min(max(1-w.before[a.long], usualLoss), mostLoss)
 		if w.chance *= loss; !a.denied && !a.inVain {
 			w.isThere *= loss
 		}
 	}
+	w.condition.misses[a.miss()]++
 	wasThere := c.answered.After(a.sent) // the network
 	if !wasThere && c.memory.outage.IsZero() {
 		c.memory.outage = now
+	}
+	if wasThere {
+		a.place = w.condition.count(false)
+	} else if c.unsure = append(c.unsure, a); len(c.unsure) > maxUnsure {
+		c.unsure = slices.Delete(c.unsure, 0, 1)
 	}
 	switch {
 	case a.denied:
@@ -1097,12 +1140,17 @@ func (c *manyConn) received(w *way, p []byte, isGood bool) {
 	case good:
 		c.gotAnswer(a, size, now)
 	case a.lost && !isForged(p):
+		if kind := a.miss(); kind == missNothing && !c.retired && w.condition.misses[kind] > 0 {
+			w.condition.misses[kind]--
+			w.condition.misses[missNoServer]++
+		}
 		a.inVain = true // it has reached the resolver, whose repeats have failed, too
 	case !a.lost: // The real answer may still follow, if this one was forged.
 		a.forged = isForged(p)
 		// A limit for queries refuses them at once. If an error comes only after the time for asking the server,
 		// that may have data that is too large for this resolver, and waits for a query through another one.
-		a.inVain = p[3]&0xf == dns.RcodeServerFailure && w.rtt > 0 && 4*now.Sub(a.sent) > 3*w.rtt
+		a.isFailure = p[3]&0xf == dns.RcodeServerFailure
+		a.inVain = a.isFailure && w.rtt > 0 && 4*now.Sub(a.sent) > 3*w.rtt
 		a.denied = !a.forged && !a.inVain
 		w.waiting = slices.DeleteFunc(w.waiting, func(other *ask) bool { return other == a })
 		w.waiting = slices.Insert(w.waiting, 0, a)
@@ -1134,8 +1182,8 @@ func (c *manyConn) gotAnswer(a *ask, size int, now time.Time) {
 	} else {
 		w.waiting = remove(w.waiting)
 	}
-	wasKnown := w.rtt > 0
-	switch wasHeld := !a.hasData && c.number-a.number <= laterOnes; {
+	wasKnown, wasHeld := w.rtt > 0, !a.hasData && c.number-a.number <= laterOnes
+	switch {
 	case !wasKnown:
 		w.rtt, w.variation = took, took/2
 		c.say(logger.Infof, "resolver %s works (%v)", w.name, took.Round(time.Millisecond))
@@ -1164,19 +1212,36 @@ func (c *manyConn) gotAnswer(a *ask, size int, now time.Time) {
 		}
 	}
 	c.answered, c.memory.outage = now, time.Time{}
+	if wasHeld {
+		w.condition.answer(a.place, now, 0)
+	} else {
+		w.condition.answer(a.place, now, took)
+	}
+	if state := w.condition.state; state != ResolverInUse && state != ResolverWaiting {
+		c.lookedAt = time.Time{} // so that the state changes together with SilentSince
+	}
+	for _, a := range c.unsure {
+		if !a.answered && now.Sub(a.sent) < unsureTime { // else it was most likely the network
+			a.place = a.w.condition.count(false)
+		}
+	}
+	c.unsure = c.unsure[:0]
 	w.newest = max(w.newest, a.number)
 	w.reactions++
 	w.answerRate = w.answerRate*fading(now.Sub(w.answered), answerRateTime) + 1/answerRateTime.Seconds()
 	w.count(a.long, 1, now)
 	w.unseen -= w.unseen / manyUnit
 	if a.long == 1 {
-		w.takesLong, w.longLost = true, 0
+		w.takesLong, w.onlyShort, w.longLost = true, false, 0
 	} else if !w.takesLong {
 		if i := slices.IndexFunc(w.waiting, func(other *ask) bool { return other.long == 1 && other.number > a.number }); i >= 0 {
 			w.waiting[i].isProof = true
 		} else {
 			w.answersShort = true
 		}
+	}
+	if a.sent.After(w.largeSent) {
+		w.answeredSince = true
 	}
 	if w.largest = max(w.largest, size); size >= w.lostSize {
 		w.tooLarge = 0
@@ -1228,6 +1293,11 @@ func (c *manyConn) compareSize(a *ask) {
 	now := time.Now()
 	if w.tooLarge == 0 {
 		w.lostSize, w.tooLargeSince, w.saidTooLarge = a.size, now, false
+		w.largeChance, w.answeredSince = 1, true
+	}
+	if w.answeredSince && a.sent.After(w.largeSent) {
+		w.largeChance *= min(max(1-w.answers()[a.long], usualLoss), mostLoss)
+		w.largeSent, w.answeredSince = a.sent, false
 	}
 	w.lostSize = min(w.lostSize, a.size)
 	w.tooLarge++
@@ -1359,14 +1429,14 @@ func (c *manyConn) update() {
 	var again []*dnsQuery
 	keep := make(map[*judgement]bool)
 	var added []*way
-	for _, r := range c.memory.list {
+	for i, r := range c.memory.list {
 		j := c.memory.judgement(r, c.domain)
 		if keep[j] {
 			continue // it is there twice
 		}
 		keep[j] = true
 		if !slices.ContainsFunc(c.ways, func(w *way) bool { return w.judgement == j }) {
-			added = append(added, &way{judgement: j, many: c, resolver: r, name: r.name(), asks: make(map[uint16]*ask)})
+			added = append(added, &way{judgement: j, condition: c.memory.conditions[i], many: c, resolver: r, name: r.name(), asks: make(map[uint16]*ask)})
 		}
 	}
 	c.ways = slices.DeleteFunc(c.ways, func(w *way) bool {
@@ -1385,6 +1455,9 @@ func (c *manyConn) update() {
 			var ctx context.Context
 			ctx, w.cancel = context.WithCancel(c.ctx)
 			c.ways = append(c.ways, w)
+			if w.condition.begin(now) {
+				c.reportState(w.condition)
+			}
 			go c.run(ctx, w)
 		}
 	}
@@ -1541,6 +1614,15 @@ func (c *manyConn) use(w *way, conn *wayConn, err error) (hasAnswered bool) {
 			c.say(logger.Warnf, "resolver %s cannot be used: %v; trying it again and again", w.name, err)
 		}
 		w.failed = true
+		now := time.Now()
+		if w.condition.silentSince.IsZero() {
+			w.condition.silentSince = now
+		}
+		if works := c.othersWork(w, now); works && w.condition.brokenSince.IsZero() {
+			w.condition.brokenSince = now
+		} else if !works && c.memory.outage.IsZero() { // without any connection, no query can be overdue
+			c.memory.outage = now
+		}
 	}
 	c.setTimer(time.Now())
 	c.unlock()

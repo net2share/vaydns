@@ -242,7 +242,7 @@ func (l *link) listenAndServe(listenAddr string) error {
 // Connect, Dial, Serve and ListenAndServe that are running, which return an error that
 // matches net.ErrClosed. When it returns, all listeners are closed. Data that a slow program
 // has not taken yet is lost. Close can be called at any time, also from several goroutines
-// and from OnState.
+// and from OnState or OnResolverState.
 //
 // It does not wait for the last goroutines, but they end soon. Until then, Logger can still
 // get some messages, and DialerControl, DialContext and Open some calls. A request to a DoH
@@ -304,8 +304,9 @@ type stateQueue struct {
 
 // stateSource is what a link needs for its states.
 type stateSource struct {
-	onState func(State, error) // or nil
-	log     logger
+	onState         func(State, error)   // or nil
+	onResolverState func(ResolverStatus) // or nil
+	log             logger
 
 	// Protected by the queue.
 	connected bool // whether the last state is StateConnected
@@ -316,6 +317,13 @@ type stateChange struct {
 	from  *stateSource
 	state State
 	err   error
+
+	resolver *resolverChange // for OnResolverState instead, or nil
+}
+
+type resolverChange struct {
+	of     *resolverCondition
+	status ResolverStatus
 }
 
 // maxStates is how many states may wait for OnState before failures of attempts are left out.
@@ -332,11 +340,34 @@ func (q *stateQueue) add(from *stateSource, state State, err error) {
 		return
 	}
 	from.connected = state == StateConnected
-	if n := len(q.waiting); n >= maxStates && state == StateDisconnected && q.waiting[n-1].state == StateDisconnected {
-		q.waiting[n-1] = stateChange{from, state, err}
+	if len(q.waiting) >= maxStates && state == StateDisconnected {
+		last := len(q.waiting) - 1
+		for last >= 0 && q.waiting[last].resolver != nil {
+			last--
+		}
+		if last >= 0 && q.waiting[last].state == StateDisconnected {
+			q.waiting = slices.Delete(q.waiting, last, last+1)
+		}
+	}
+	q.append(stateChange{from: from, state: state, err: err})
+}
+
+// addResolver is add for a new state of a resolver. If too many wait, only the last one of each resolver does.
+func (q *stateQueue) addResolver(from *stateSource, r *resolverCondition, status ResolverStatus) {
+	if from.onResolverState == nil {
 		return
 	}
-	q.append(stateChange{from, state, err})
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if from.closed {
+		return
+	}
+	if len(q.waiting) >= maxStates {
+		if i := slices.IndexFunc(q.waiting, func(change stateChange) bool { return change.resolver != nil && change.resolver.of == r }); i >= 0 {
+			q.waiting = slices.Delete(q.waiting, i, i+1)
+		}
+	}
+	q.append(stateChange{from: from, resolver: &resolverChange{r, status}})
 }
 
 // append is for add and end, which hold q.mu.
@@ -355,7 +386,7 @@ func (q *stateQueue) end(from *stateSource, reason error) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	if from.onState != nil && from.connected && !from.closed {
-		q.append(stateChange{from, StateDisconnected, reason})
+		q.append(stateChange{from: from, state: StateDisconnected, err: reason})
 	}
 	from.closed = true
 }
@@ -377,19 +408,24 @@ func (q *stateQueue) next() (more bool) {
 	q.waiting = q.waiting[1:]
 	q.mu.Unlock()
 
-	returned := false
+	name, returned := "OnState", false
 	defer func() {
 		if returned {
 			return
 		}
 		if v := recover(); v != nil {
-			logPanic(change.from.log, "OnState", v, string(debug.Stack()))
+			logPanic(change.from.log, name, v, string(debug.Stack()))
 			more = true
 		} else { // runtime.Goexit ends this goroutine, as testing.T.FailNow does
 			go q.run()
 		}
 	}()
-	change.from.onState(change.state, change.err)
+	if change.resolver != nil {
+		name = "OnResolverState"
+		change.from.onResolverState(change.resolver.status)
+	} else {
+		change.from.onState(change.state, change.err)
+	}
 	returned = true
 	return true
 }
@@ -537,7 +573,7 @@ func newLink(settings *Tunnel) *link {
 		shortDelay:     max(settings.ReconnectMinDelay, shortReconnectDelay),
 		states:         &tunnel.states,
 		lastAttempt:    &tunnel.lastAttempt,
-		source:         stateSource{onState: settings.OnState, log: settings.logger()},
+		source:         stateSource{onState: settings.OnState, onResolverState: settings.OnResolverState, log: settings.logger()},
 		forwarders:     make(map[*forwarder]bool),
 		wake:           make(chan struct{}, 1),
 		resets:         make(chan struct{}, 1),
@@ -545,6 +581,7 @@ func newLink(settings *Tunnel) *link {
 		transportDelay: settings.ReconnectMinDelay,
 		sessionDelay:   settings.ReconnectMinDelay,
 	}
+	tunnel.memory.reportTo(l.states, &l.source, settings.TunnelServer.Addr)
 	l.mtu, _ = settings.mtu(settings.TunnelServer.Addr, 0)
 	l.ctx, l.cancel = context.WithCancelCause(context.Background())
 	return l
