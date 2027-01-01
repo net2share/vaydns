@@ -36,9 +36,9 @@ func TestReservedFiles(t *testing.T) {
 
 // severalConns returns a manyConn with these connections, and with a resolver that is not open.
 func severalConns(conns ...net.PacketConn) *manyConn {
-	c := &manyConn{mu: new(sync.Mutex), ways: []*way{{}}}
+	c := &manyConn{mu: new(sync.Mutex), entries: []*entry{{}}}
 	for _, conn := range conns {
-		c.ways = append(c.ways, &way{conn: &wayConn{PacketConn: conn}})
+		c.entries = append(c.entries, &entry{conn: &wayConn{PacketConn: conn}})
 	}
 	return c
 }
