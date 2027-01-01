@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"cmp"
 	"encoding/binary"
 	"errors"
 	"io"
@@ -478,21 +479,27 @@ func TestServerFrameSize(t *testing.T) {
 	}
 }
 
-// Only packets of an established session itself keep it, and not for ever. An
-// accepted one has maxSilence to get its first data.
+// Only packets of a session itself keep it, and not for ever without more data. That is also so for an
+// accepted one, which waits for its first data.
 func TestSilence(t *testing.T) {
 	const maxSilence = 500 * time.Millisecond
 	table := newSessionTable(maxSilence / 2)
-	accepted := newTestSession(t, sessionAddr{"ab", 1})
-	table.add(accepted)
-	start := time.Now()
-	if err := table.accept(accepted); err != nil {
-		t.Fatal(err)
+	var start time.Time
+	for _, test := range []struct {
+		addr sessionAddr // from which packets arrive
+		ends time.Duration
+	}{{sessionAddr{"ab", 1}, table.stallTime()}, {sessionAddr{"ab", 9}, maxSilence}} {
+		accepted := newTestSession(t, sessionAddr{"ab", 1})
+		table.add(accepted)
+		start = time.Now()
+		if err := table.accept(accepted); err != nil {
+			t.Fatal(err)
+		}
+		if late := mustEnd(t, accepted, start, test.ends, func() { table.seen(test.addr) }); late > maxSilence/2 {
+			t.Errorf("packets of %v keep an accepted session %v longer", test.addr, late)
+		}
+		table.remove(accepted)
 	}
-	if late := mustEnd(t, accepted, start, maxSilence, func() { table.seen(sessionAddr{"ab", 1}) }); late > maxSilence/2 {
-		t.Errorf("packets keep an accepted session %v longer", late)
-	}
-	table.remove(accepted)
 
 	establish := func(addr sessionAddr) (conn *kcp.UDPSession, client io.Writer, rw io.Reader) {
 		t.Helper()
@@ -690,6 +697,113 @@ func TestPatienceForStreams(t *testing.T) {
 	})
 }
 
+// On a path with heavy losses and few queries, a single record can take minutes, also the first one. The session stays as long as more of it
+// arrives, and ends when packets arrive, but no more data. For the first one, there is also a time for all of it.
+func TestSlowRecord(t *testing.T) {
+	const min, pause = time.Minute, 15 * time.Second
+	inOrder := func(n uint32) (sn, una uint32) { return n, n + 1 }
+	t.Run("the first one", func(t *testing.T) {
+		testSlowRecord(t, slowRecord{confirm: inOrder, pause: pause, more: 5 * min, ends: 7 * min})
+	})
+	t.Run("the first one, without an end", func(t *testing.T) {
+		testSlowRecord(t, slowRecord{confirm: inOrder, pause: pause, more: 20 * min, ends: firstDataTime})
+	})
+	t.Run("the first one, nothing new, long idle timeout", func(t *testing.T) {
+		testSlowRecord(t, slowRecord{idleTimeout: 2 * min, confirm: inOrder, pause: pause, ends: 4 * min})
+	})
+	t.Run("the first one, without an end, longer idle timeout", func(t *testing.T) {
+		testSlowRecord(t, slowRecord{idleTimeout: 7 * min, confirm: inOrder, pause: pause, more: 20 * min, ends: 14 * min})
+	})
+	t.Run("a later one", func(t *testing.T) {
+		testSlowRecord(t, slowRecord{established: true, confirm: inOrder, pause: pause, more: 20 * min, ends: 22 * min})
+	})
+	t.Run("few packets", func(t *testing.T) { // the last one is always old when the time is over, but the session is not silent
+		testSlowRecord(t, slowRecord{established: true, confirm: inOrder, pause: 18 * time.Second, more: 20 * min, ends: 22 * min})
+	})
+	t.Run("one is missing", func(t *testing.T) {
+		testSlowRecord(t, slowRecord{established: true, confirm: func(n uint32) (sn, una uint32) { return 1 + n, 0 }, pause: pause, more: 20 * min, ends: 22 * min})
+	})
+	t.Run("gaps before the last one", func(t *testing.T) {
+		testSlowRecord(t, slowRecord{established: true, confirm: func(n uint32) (sn, una uint32) { return 255 - n, 0 }, pause: pause, more: 20 * min, ends: 22 * min})
+	})
+}
+
+type slowRecord struct {
+	idleTimeout time.Duration                   // or 0 for the default
+	established bool                            // else it is the first one
+	confirm     func(n uint32) (sn, una uint32) // what KCP says about the nth segment
+	pause       time.Duration                   // between two packets
+	more        time.Duration                   // for how long there is more data now and then, before only the last segment comes again
+	ends        time.Duration                   // when the session has to end
+}
+
+// testSlowRecord lets one segment arrive shortly before each time that the session would end.
+func testSlowRecord(t *testing.T, test slowRecord) {
+	const slow = 105 * time.Second
+	addr := sessionAddr{"ab", 1}
+	conn := newTestSession(t, addr) // KCP has goroutines outside of the bubble
+	synctest.Test(t, func(t *testing.T) {
+		table := newSessionTable(cmp.Or(test.idleTimeout, defaultIdleTimeout))
+		toClient := sessionPacketConn{turbotunnel.NewQueuePacketConn(turbotunnel.DummyAddr{}, 0, 512, ""), table}
+		defer toClient.Close()
+		var hasEnded atomic.Bool
+		table.add(conn)
+		if err := table.accept(conn); err != nil {
+			t.Fatal(err)
+		}
+		streams := 0
+		if test.established {
+			streams = 1
+			table.establish(conn)
+		}
+		table.serve(conn, closing{openStreams(streams), func() { hasEnded.Store(true) }})
+		table.wait(conn, true)
+		start := time.Now()
+		for time.Since(start) < time.Hour && !hasEnded.Load() {
+			table.seen(addr)
+			sn, una := test.confirm(uint32(min(time.Since(start), test.more) / slow))
+			toClient.WriteTo(kcpSegment(1, kcp.IKCP_CMD_ACK, sn, una, 0), addr)
+			time.Sleep(test.pause)
+		}
+		earliest := test.ends
+		if test.more > 0 && test.more < test.ends {
+			earliest -= slow // the last segment arrives up to slow before the end of more
+		}
+		if d := time.Since(start); d < earliest || d > test.ends+test.pause {
+			t.Errorf("the session ended after %v, expected %v", d, test.ends)
+		}
+	})
+}
+
+// While the streams of a session do not take their data, smux does not wait for more. Then something new does not shorten the time that the
+// session has.
+func TestNewDataWhileStalled(t *testing.T) {
+	addr := sessionAddr{"ab", 1}
+	conn := newTestSession(t, addr)
+	synctest.Test(t, func(t *testing.T) {
+		table := newSessionTable(defaultIdleTimeout)
+		toClient := sessionPacketConn{turbotunnel.NewQueuePacketConn(turbotunnel.DummyAddr{}, 0, 512, ""), table}
+		defer toClient.Close()
+		table.add(conn)
+		if err := table.accept(conn); err != nil {
+			t.Fatal(err)
+		}
+		table.establish(conn)
+		start := time.Now()
+		var ended time.Duration
+		table.serve(conn, closing{openStreams(1), func() { ended = time.Since(start) }})
+		table.wait(conn, true)
+		table.wait(conn, false)
+		table.seen(addr)
+		toClient.WriteTo(kcpSegment(1, kcp.IKCP_CMD_ACK, 0, 1, 0), addr)
+		time.Sleep(time.Hour)
+		synctest.Wait()
+		if ended != table.maxStalledSilence {
+			t.Errorf("the session ended after %v, expected %v", ended, table.maxStalledSilence)
+		}
+	})
+}
+
 // A silent session counts once, also if smux begins to wait for its data again meanwhile.
 func TestSilentCountsOnce(t *testing.T) {
 	conn := newTestSession(t, sessionAddr{"ab", 1})
@@ -831,12 +945,70 @@ func (c closing) Close() error { c.call(); return nil }
 
 func newTestSession(t *testing.T, addr net.Addr) *kcp.UDPSession {
 	t.Helper()
-	conn, err := kcp.NewConn3(1, addr, nil, 0, 0, turbotunnel.NewQueuePacketConn(turbotunnel.DummyAddr{}, 0, 1, ""))
+	packets := turbotunnel.NewQueuePacketConn(turbotunnel.DummyAddr{}, 0, 1, "")
+	conn, err := kcp.NewConn3(1, addr, nil, 0, 0, packets)
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { conn.Close() })
+	t.Cleanup(func() { conn.Close(); packets.Close() }) // KCP reads from them, and on a server it does not
 	return conn
+}
+
+// When there are too many sessions without their first data, the one makes room that has waited for something new the longest, and not one that
+// gets it slowly. But one that came a moment ago stays: nothing of its client can be there yet.
+func TestWhoMakesRoom(t *testing.T) {
+	var conns []*kcp.UDPSession // KCP has goroutines outside of the bubble
+	for i := range uint32(maxAcceptedSessions + 3) {
+		conns = append(conns, newTestSession(t, sessionAddr{turbotunnel.ClientID(binary.BigEndian.AppendUint32(nil, i)), 1}))
+	}
+	synctest.Test(t, func(t *testing.T) {
+		table := newSessionTable(defaultIdleTimeout)
+		toClient := sessionPacketConn{turbotunnel.NewQueuePacketConn(turbotunnel.DummyAddr{}, 0, 512, ""), table}
+		defer toClient.Close()
+		var added int
+		add := func() {
+			time.Sleep(time.Millisecond)
+			table.add(conns[added])
+			if err := table.accept(conns[added]); err != nil {
+				t.Fatal(err)
+			}
+			added++
+		}
+		arrive := func(segments uint32, except int) { // for the clients of the beginning
+			for i, conn := range conns[:maxAcceptedSessions] {
+				if i != except {
+					time.Sleep(time.Millisecond)
+					toClient.WriteTo(kcpSegment(1, kcp.IKCP_CMD_ACK, 0, segments, 0), conn.RemoteAddr())
+				}
+			}
+		}
+		gone := make(map[int]bool)
+		expect := func(what string, number int) {
+			t.Helper()
+			gone[number] = true
+			for i, conn := range conns[:added] {
+				if isOpen := table.open[conn.RemoteAddr().(sessionAddr)] != nil; isOpen == gone[i] {
+					t.Errorf("%s: session %d is open: %v", what, i, isOpen)
+				}
+			}
+		}
+		for range maxAcceptedSessions {
+			add()
+		}
+		arrive(1, 7)
+		add()
+		expect("all came a moment ago, so the oldest", 0)
+		time.Sleep(table.maxSilence * 3 / 4)
+		for _, conn := range conns {
+			table.seen(conn.RemoteAddr().(sessionAddr))
+		}
+		time.Sleep(table.maxSilence / 2)
+		add()
+		expect("the one without anything new", 7)
+		arrive(2, 1)
+		add()
+		expect("not the new one, although it is the only one without anything new since it came", 1)
+	})
 }
 
 func isClosed(conn *kcp.UDPSession) bool {
