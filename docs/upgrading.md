@@ -2,6 +2,29 @@
 
 **If DNSTM runs your server,** do not replace `vaydns-server` yourself. `sudo dnstm update --force` installs the version that this DNSTM release was made for, which can be older than the newest one. The advice for clients below is for you as well.
 
+## Updating to v0.4.1
+
+Replace the program files and start them again. No setting has to change, and v0.4.1 works with older versions in both directions. If you come from a version before v0.4.0, read the next sections as well.
+
+Update the servers first, and then the clients as well, because only both together bring all of it:
+
+- **The new server** makes downloads faster, and [small requests beside them](tuning.md#websites-load-slowly-beside-a-download), with clients of all versions. In our tests, downloads were 1.5 to 1.8 times as fast.
+- **The new client** makes small requests beside uploads faster. In our tests with both sides updated, they took 4.5 seconds instead of more than 12, with a resolver that takes 100 queries per second.
+- **With both,** open connections survive up to [2 minutes without a resolver](client-flags.md#what-the-client-does-by-itself), instead of about 17 seconds, if the other end waits as well.
+- **A new client with an old server** works too. But on a slow line that loses very many packets (40 % in each direction in our simulation), it loses its connection more often. After an outage, it can take longer until it works again if there are few queries per second.
+
+| You have | Do this |
+| --- | --- |
+| a smaller `-kcp-window-size` on the server, such as `64`, our tip for v0.4.0 | Take it out again. It hardly helps small requests any more, and [makes downloads slower](tuning.md#websites-load-slowly-beside-a-download). |
+| `-udp`, `-tcp`, `-dot` or `-doh` more than once on a client | The client used only the last one. Now it uses [all of them](resolvers.md#several-resolvers). |
+| a server whose TCP port 53 is closed | [Open it](dns-setup.md#port-53). Some large resolvers get larger answers only over TCP. Downloads through them are then much faster, and a session goes on when another resolver of the client fails. |
+| a server with many clients and little memory | After an outage, it can need more memory for up to 2 minutes. Normally, there is nothing to set, see [Memory](server-flags.md#memory). |
+| scripts that look at the exit code | Wrong settings end with [78](server-flags.md#exit-codes) now, not with 1 or 2. |
+| a program with the client library | After 20 seconds of silence, `OnState` gets `StateDisconnected` with a [`*client.SilentError`](client-library.md#states). The session still waits then: do not close its connections. |
+| a server that DNSTM runs | Wait for the DNSTM release that brings v0.4.1. You can update the clients before. |
+
+`vaydns-server -check` of the new version, with your flags, says whether it takes your settings, while the old server still runs, see [Checking the settings](server-flags.md#checking-the-settings).
+
 ## Updating to v0.4.0
 
 Replace the program files and start them again. No setting has to change, and v0.4.0 works with v0.3.0 and older versions in both directions. If you come from a version before v0.3.0, read [the next section](#updating-to-v030) as well.
@@ -30,9 +53,14 @@ Update servers first, then clients. Old and new versions work together, except w
 
 ## Moving to v0.5
 
-With DNSTM, all VayDNS tunnels of a server use the same program, so wait for the DNSTM release that brings v0.5. Do not give your users a client with v0.5 before that: it does not work with older servers.
+**v0.4 is nearly complete.** One more release will bring several domains for one tunnel. After that, it gets no new features, but still security fixes until v0.5 is out.
 
-v0.5 will have one new message format instead of two old ones, ours and that of dnstt. With only one, we can make it harder to filter. The new format does not work with older clients or servers. So update both sides at the same time, or run two servers for a while:
+**v0.5 is a fresh start:** a new message format, a new handshake with a key for each client, and real UDP for calls. It does not understand v0.4, so servers and clients have to be updated together.
+
+- **If your server runs DNSTM 0.x:** stay with v0.4, also on your own device. DNSTM moves to v0.5 with its version 1.0. All VayDNS tunnels of a server use the same program there, so do not give your users a client with v0.5 before that.
+- **If you build on the client library:** everything that is marked as deprecated goes away in v0.5, see [what to use instead](client-library.md#from-the-old-functions-to-the-new-ones).
+
+The new message format takes the place of two old ones, ours and that of dnstt. With only one, we can make it harder to filter. Update both sides at the same time, or run two servers for a while:
 
 1. Start a server with v0.5 on another machine, with a [domain of its own](dns-setup.md#dns-zone). It can use the same key file, so the public key stays the same.
 2. Give your users the new client and the new domain.
@@ -98,7 +126,7 @@ When the server is updated, clients that are already running can keep 2 bytes un
 
 Since v0.4.1, the client begins with 2 bytes if a query has room for less than 6 bytes of data with 4. That is so with [`-max-qname-len 61`](resolvers.md#resolvers-that-take-only-short-names), which some resolvers need, with `80` if the tunnel domain has 23 characters or more, and with the default one if it has 44 or more. Then 2 bytes more make a difference: with a tunnel domain of 10 characters and names of 60, a query has room for 3 bytes of data instead of 1.
 
-If the server accepts only 4 bytes, the client connects again with 4, and stays with them. Mostly, it notices that at once, and the first connection takes about three round trips longer. But with a server since v0.4.0 without a `-record-type` of its own, and another type than `txt` on the client, the first attempt fails after 15 seconds, and the next one uses 4. So the first connection after each start of the client takes about 17 seconds then, but not the later ones. To avoid this, set `-clientid-size 4` on the client. A size that is set is always used.
+If the server accepts only 4 bytes, the client connects again with 4, and stays with them. Mostly, it notices that at once, and the first connection takes about three round trips longer. But with a server since v0.4.0 without a `-record-type` of its own, and another type than `txt` on the client, the first attempt fails after 15 seconds, and the next one uses 4. In a program with the library, the first `Dial` or `Connect` returns this error. So the first connection after each start of the client takes about 17 seconds then, but not the later ones. To avoid this, set `-clientid-size 4` on the client. A size that is set is always used.
 
 An ID of 2 bytes is shared by chance or guessed more easily than one of 4. `-clientid-size 4` on the client keeps 4 if there is room.
 

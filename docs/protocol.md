@@ -25,7 +25,7 @@ The same data always gives the same letters or bytes, and some networks silently
 
 ## Times in data packets
 
-Since v0.4.1, the time (`ts`) in the KCP header of a data packet from the server can be much earlier than when the packet was made. During a download, only as much waits at the server as leaves in about half a second, and at least 16 packets, but the time shows the wait that a full queue would cause. A client sends it back unchanged in the acknowledgement, as KCP does, and the server calculates with the real time. Clients from v0.3.0 on also see from it how long packets wait at the server.
+Since v0.4.1, the time (`ts`) in the KCP header of a data packet from the server can be much earlier than when the packet was made. During a download, only as much waits at the server as leaves in about half a second, or 16 packets if that is more, and more if the queries come in bunches. But the time shows the wait that a full queue would cause. A client sends it back unchanged in the acknowledgement, as KCP does, and the server calculates with the real time. Clients from v0.3.0 on also see from it how long packets wait at the server.
 
 ## Lost sessions
 

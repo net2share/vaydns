@@ -47,7 +47,7 @@ using up to 4 connections to the resolver at 1.1.1.1:53, because it answers only
 
 > **Same values on both sides:** Set `-idle-timeout` and `-keepalive` to the same values on client and server. Otherwise, one side can end a session that the other one still uses. Keep `-keepalive` well below `-idle-timeout`; by default, it is a fifth.
 >
-> **How they relate:** `-keepalive` is how often both sides send a ping to show that the session is alive. `-idle-timeout` is for how long no data (pings included) may arrive before the session counts as dead. The client reconnects after 1.5 times this if the server answers, but has no data for the session. If it does not answer anything at all, the network or the resolver has probably failed. Then both sides wait for 12 times this, at most 2 minutes, but at least twice this. The server does so only for a session with an open connection, or with one that has closed less than a minute before, and ends all others after twice this. If programs behind the server have stopped taking their data, it waits for at least 5 minutes.
+> **How they relate:** `-keepalive` is how often both sides send a ping to show that the session is alive. `-idle-timeout` is for how long no data (pings included) may arrive before the session counts as dead. The client reconnects after 1.5 times this if the server answers, but has no data for the session. If it does not answer anything at all, the network or the resolver has probably failed. Then both sides wait for 12 times this, at most 2 minutes, but at least twice this. The server does so only for a session with an open connection, or with one that closed less than a minute before the silence, and ends all others after twice this. If programs behind the server have stopped taking their data, it waits for at least 5 minutes.
 >
 > **Less traffic:** `-keepalive 5s` on both sides halves the traffic of an idle tunnel, from about 70 to 30 MB a day over UDP. In return, messages that the server sends by itself arrive later.
 
@@ -67,7 +67,7 @@ There is nothing to set for this. The times are those with the default `-idle-ti
 | The server uses client IDs of 2 bytes, as before v0.3.0 | It uses them too, see [Client IDs](upgrading.md#client-ids). |
 | A query has almost no room for data, as with `-max-qname-len 61` | Since v0.4.1, it uses client IDs of 2 bytes, see [Queries with little room](upgrading.md#queries-with-little-room). |
 
-Except for the first and the last line, this is so since v0.3.0. With an older server, the client notices a restart only after 15 seconds, and fewer connections survive an outage. If the client or the server is older than v0.4.1, open connections survive only about 17 seconds.
+The first line, outages of up to 2 minutes and the last line are new in v0.4.1, and the rest is so since v0.3.0. With an older server, the client notices a restart only after 15 seconds, and fewer connections survive an outage. If the client or the server is older than v0.4.1, open connections survive only about 17 seconds.
 
 ## UDP
 
@@ -125,7 +125,7 @@ With `-rps N`, the queries go out evenly, with no more than about N in any secon
 
 It is for resolvers that block clients above a limit, or stop answering for a domain, see [Limits of public resolvers](resolvers.md#limits-of-public-resolvers).
 
-`-rps` is for all resolvers together, and `-rps-per-resolver` for each one by itself, with the same number for all. Both count, so with a single resolver, the lower one does. Take `-rps-per-resolver` if one of several resolvers needs a limit: the others then get the rest, but each of them at most the same number. Each resolver flag counts as one, also if two belong to the same provider, or lead to the same address in different ways. Below 5, even small requests can take many seconds or fail if no other resolver works. The Go library can also set [a different number for each](client-library.md#several-resolvers), or a limit for only one of them. With several resolvers, the client also slows down one by itself, with or without a limit, if it was silent after too many queries, see [Several resolvers](resolvers.md#several-resolvers).
+`-rps` is for all resolvers together, and `-rps-per-resolver` for each one by itself, with the same number for all. Both count, so with a single resolver, the lower one does. Take `-rps-per-resolver` if one of several resolvers needs a limit: the others then get the rest, but each of them at most the same number. Each resolver flag counts as one, also if two belong to the same provider, or lead to the same address in different ways. Only the same flag with the same address counts once. Below 5, even small requests can take many seconds or fail if no other resolver works. The Go library can also set [a different number for each](client-library.md#several-resolvers), or a limit for only one of them. With several resolvers, the client also slows down one by itself, with or without a limit, if it was silent after too many queries, see [Several resolvers](resolvers.md#several-resolvers).
 
 ## TLS fingerprinting
 

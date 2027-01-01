@@ -281,7 +281,7 @@ A session ends after twice this time without any packet from the client,
 or after ten times this time if packets arrive but complete no data,
 and not before 2 minutes with the default settings.
 One with an open connection,
-or with one that has closed less than a minute before,
+or with one that closed less than a minute before the silence,
 waits for a packet for 12 times this time,
 at most 2 minutes, but at least twice this time,
 because the network or a resolver may have failed, see

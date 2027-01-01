@@ -51,7 +51,7 @@ The network may block the resolver, or filter or change DNS messages. Try these 
 - Use a smaller [`-mtu`](tuning.md#payload-sizes) on the server, for example `512`.
 - Open port 53 of the server for TCP as well: a resolver that accepts only small answers over UDP gets the larger ones over TCP.
 - Update the server if it is older than the client: with a server before v0.4.0, a long download of a new client can stand still, see [Updating to v0.4.0](upgrading.md#updating-to-v040).
-- Some networks silently drop answers with certain bytes in a row. With `https`, `null`, `caa` and `private`, the server cannot send the data in [another form](protocol.md#repeated-data), so try `txt` or `aaaa`. With `a` and `aaaa`, update the server to v0.4.1 or later.
+- Some networks silently drop answers with certain bytes in a row. With `https`, `null`, `caa`, `private` and the numbers from `65280` to `65534`, the server cannot send the data in [another form](protocol.md#repeated-data), so try `txt`, or `aaaa` with a server of v0.4.1 or later. If you use `a` or `aaaa` already, update the server to v0.4.1 or later.
 
 ## It works for a while, and then nothing gets through
 
@@ -65,10 +65,10 @@ The network may block the resolver, or filter or change DNS messages. Try these 
 
 - **Everything:** try another resolver. If it is far away, more `-udp-workers` can help, but then the client also reaches the [limit of a resolver](resolvers.md#limits-of-public-resolvers) sooner.
 - **Now slow, now fast, or some connections fail:** if the name of your server (`tns`) has an AAAA record, remove it, see [IPv6](dns-setup.md#ipv6).
-- **Websites, while a download is running:** update the server to v0.4.1 or later, see [Websites load slowly beside a download](tuning.md#websites-load-slowly-beside-a-download).
+- **Websites, while a download is running:** update the server to v0.4.1 or later, and then the clients, see [Websites load slowly beside a download](tuning.md#websites-load-slowly-beside-a-download).
 - **Websites, while something is uploaded:** update the client to v0.4.1 or later. Fewer packets of the uploads then wait in front of a new connection. The server can stay as it is.
 - **Uploads:** a query has little room for data, and a long tunnel domain leaves even less. Try `-max-qname-len 253`, see [Faster uploads with long names](resolvers.md#faster-uploads-with-long-names). Use a short domain, and do not set a lower `-max-qname-len` than the resolver needs, see [Resolvers that take only short names](resolvers.md#resolvers-that-take-only-short-names).
-- **Downloads, but only through some resolvers:** these may fetch large answers only over TCP. Update the server to v0.4.1 or later, and open its [TCP port 53](dns-setup.md#port-53).
+- **Only some resolvers are slow with downloads:** these may fetch large answers only over TCP. Update the server to v0.4.1 or later, and open its [TCP port 53](dns-setup.md#port-53).
 - **Downloads:** with `a`, `cname`, `ns`, `mx`, `srv` and `ptr`, an answer carries much less data than with `txt`, see [Record types](resolvers.md#record-types).
 - **With `-dot` or `-tcp`:** some resolvers answer the queries of a connection one after another, see [Notes on resolver software](resolvers.md#notes-on-resolver-software).
 
