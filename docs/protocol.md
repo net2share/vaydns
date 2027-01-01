@@ -6,7 +6,7 @@ This page is for people who write a program that speaks the message format of Va
 
 | Aspect | VayDNS (default) | dnstt / `-dnstt-compat` |
 | ------ | ---------------- | ----------------------- |
-| ClientID | 4 bytes, or 2 as before v0.3.0 | 8 bytes |
+| ClientID | 4 bytes, or 2 as before v0.3.0 and in [queries with little room](upgrading.md#queries-with-little-room) | 8 bytes |
 | Data packet | `[ClientID][DataLen:1][Data]`, or `[ClientID][0][DataLen:1][Data]` | `[ClientID][224+3][Padding:3][DataLen:1][Data]`, or 2 instead of 3 |
 | Poll packet | `[ClientID][Nonce:4]` | `[ClientID][224+8][Padding:8]` |
 | Max data/query | 255 bytes | 223 bytes |
