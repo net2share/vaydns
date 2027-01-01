@@ -59,8 +59,8 @@ const (
 	// recentUse is for how long a session counts like one with an open stream after its last one has closed. While somebody browses, none is
 	// open at times, and the next one can be on its way when the network fails.
 	recentUse = time.Minute
-	// maxKept is up to how many sessions the server keeps the queues of silent clients. There is room for the queues of 4096 clients. With more,
-	// a new one takes the place of another, so they could push out that of a client that is there.
+	// maxKept is up to how many sessions the server keeps the queues of silent clients. New clients
+	// need room for theirs as well.
 	maxKept = 3000
 	// What a session holds (measured): mostly KCP's own tables, the buffers of a stream, and each packet that waits for the client, once in
 	// KCP and once or twice in the queue.
@@ -654,8 +654,8 @@ type sessionTable struct {
 	// sum of what is in use, and the process has up to twice as much, until the next garbage collection.
 	maxSilentMemory int64
 
-	// queued, if it is not nil, returns how many packets wait for a client, and dropQueued drops them after its last session. They would
-	// only take memory, and hold up sayLost.
+	// queued, if it is not nil, returns how many packets wait for a client, and to ask also keeps the queue. dropQueued drops them after its last
+	// session. They would only take memory, and hold up sayLost.
 	queued     func(id turbotunnel.ClientID) int
 	dropQueued func(id turbotunnel.ClientID)
 }
