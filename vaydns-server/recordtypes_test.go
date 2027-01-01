@@ -6,8 +6,10 @@ import (
 	"fmt"
 	"hash/fnv"
 	"io"
+	"maps"
 	"math/rand/v2"
 	"net"
+	"slices"
 	"sync"
 	"testing"
 	"time"
@@ -465,25 +467,31 @@ func TestSessionWithSeveralTypes(t *testing.T) {
 		types, packets.largest = inUse, 0
 		clear(withData)
 		mu.Unlock()
-		stream, err := tunnel.OpenStream()
-		if err != nil {
-			t.Fatal(err)
-		}
-		stream.SetDeadline(time.Now().Add(40 * time.Second))
-		if _, err := io.ReadFull(stream, make([]byte, size)); err != nil {
-			t.Fatalf("step %d: %v", i, err)
-		}
-		stream.Close()
-		mu.Lock()
-		if expected := largestPackets["caa"]; packets.largest != expected {
-			t.Errorf("step %d, types %d: the largest packet has %d bytes, expected %d", i, inUse, packets.largest, expected)
-		}
-		for _, qtype := range inUse {
-			if withData[qtype] == 0 {
-				t.Errorf("step %d: no data in answers of type %d", i, qtype)
+		// Queries that are under way still have the types from before, and the size of a packet that another
+		// one overtakes does not count. So it can take several streams until all is seen.
+		for try := 1; ; try++ {
+			stream, err := tunnel.OpenStream()
+			if err != nil {
+				t.Fatal(err)
+			}
+			stream.SetDeadline(time.Now().Add(40 * time.Second))
+			if _, err := io.ReadFull(stream, make([]byte, size)); err != nil {
+				t.Fatalf("step %d: %v", i, err)
+			}
+			stream.Close()
+			mu.Lock()
+			largest, seen := packets.largest, maps.Clone(withData)
+			mu.Unlock()
+			expected := largestPackets["caa"]
+			without := slices.IndexFunc(inUse, func(qtype uint16) bool { return seen[qtype] == 0 })
+			if largest == expected && without < 0 {
+				break
+			}
+			if largest > expected || try == 10 {
+				t.Errorf("step %d, types %d: the largest packet has %d bytes, expected %d; answers with data: %v", i, inUse, largest, expected, seen)
+				break
 			}
 		}
-		mu.Unlock()
 	}
 }
 
