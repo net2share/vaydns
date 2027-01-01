@@ -38,7 +38,7 @@ A session has at most 2048 connections at a time. One that the client has closed
 After an outage with many clients, the server can need much more memory than before for up to 2 minutes: some clients open a new session, while the server still keeps the old one. With `-max-silent-memory auto`, the default, this needs no settings:
 
 - **On Linux,** the server looks once a second how much memory is left: on the computer, and below the limits of its container or service, such as `MemoryMax=` of systemd. An eighth of the memory, but at most 256 MB, stays free for other programs. When little is left, the server first cleans up its memory more often. If that is not enough, the sessions that have been silent the longest end.
-- Silent sessions never hold more than half of the memory. If half of it is less than 1 GB, the limit is 1 GB, so there only the memory that is left counts.
+- Silent sessions never hold more than half of the memory, or 1 GB if that is more. So on a small computer, only the memory that is left counts.
 - **On other systems,** the server cannot see how much memory is left. There, `auto` means 256 MB. The same holds on Linux if nothing says how much there is: in a container that hides `/proc/meminfo` and has no limit of its own.
 
 This works in the same way for several servers on one computer. If you set the environment variable `GOMEMLIMIT` of Go, the server does not change that limit, and ends silent sessions when it comes near it.
@@ -128,7 +128,7 @@ vaydns-server -check -udp :53 -privkey-file server.key -domain t.example.com -up
 | `domains`, `domain_count` | The domains without repetitions. They are all from `domain_file`, if it is not empty. |
 | `shortest_domain`, `longest_domain` | What one of the domains allows if it is the only one: a longer domain leaves less room. With several of the same length, it is the first one. |
 | `query_bytes`, `answer_bytes` | The largest packet that fits into one query and into one answer, for clients with the default settings. 24 bytes of it are the header of KCP. `query_bytes` is `0` if they cannot use the domain. A record type is missing if they cannot use it with this `-mtu`, or because the domain is too long for it. The `answer_bytes` outside of the two domains is what is in effect: clients can use all domains, so the one with the least room counts, of those that can use the type. |
-| `session_timeout`, `outage_timeout` | A session ends after `session_timeout` without any packet from the client. With an open connection, or one that closed less than a minute before the silence, it has `outage_timeout`, because the network or a resolver may have failed. With `-max-silent-memory none`, both are the same. Only while 4 MB of its data wait for the upstream, it has at least 5 minutes. |
+| `session_timeout`, `outage_timeout` | A session ends after `session_timeout` without any packet from the client. With an open connection, or one that closed less than a minute before the silence, it has `outage_timeout`, because the network or a resolver may have failed. With `-max-silent-memory none`, both are the same. While 4 MB of its data wait for the upstream, it always has at least 5 minutes. |
 | `min_mtu`, `min_mtu_by_type` | With a smaller `-mtu`, the server does not start, or clients cannot use this type. For the types that are missing, `-mtu` does not matter. A number below `min_mtu`, as for `null` and `private`, counts only with `-record-type`: without it, the server needs room for `txt` as well. |
 | `max_mtu`, `max_kcp_window_size` | With a larger `-mtu` or `-kcp-window-size`, the server uses this value |
 | `max_domain_length` | The longest domain, in characters, for clients with the default settings |
@@ -154,7 +154,7 @@ Unless a crash or a signal such as `Ctrl+C` ends them, `vaydns-server` and `vayd
 
 | Code | Meaning |
 |---|---|
-| `0` | Stopped by `SIGTERM`, as the first process of a container and on Windows also by `Ctrl+C`, or the output of `-h`, `-v`, `-gen-key` or `-check` is complete |
+| `0` | Stopped by `SIGTERM`, or the output of `-h`, `-v`, `-gen-key` or `-check` is complete. On Windows, and as the first process of a container, also when stopped by `Ctrl+C` |
 | `78` | A setting is wrong, and another start does not help until somebody changes it: a flag, a value, or what is in a file, such as a key that is not one |
 | `1` | Anything else, which the next start may not have: a file cannot be read, a port is taken, or a name cannot be resolved at the moment |
 

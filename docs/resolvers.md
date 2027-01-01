@@ -4,7 +4,7 @@ The client reaches the server through a DNS resolver. Resolvers differ in what t
 
 ## Several resolvers
 
-Give the flags as often as you like, also mixed. The client uses all these resolvers together, for one session. This is for reliability first: the speed is usually from a little below to well above that of the best one alone. Up to v0.4.0, `-udp A -udp B` used only the last one:
+Give the flags as often as you like, also mixed. The client uses all these resolvers together, for one session. This is for reliability first: the speed is usually from a little below to well above that of the best one alone. Up to v0.4.0, `-udp A -udp B` used only the last one. For example:
 
 ```sh
 ./vaydns-client -udp 8.8.8.8:53 -udp 1.1.1.1:53 -dot dns.quad9.net:853 \
@@ -43,7 +43,7 @@ Many resolvers drop queries with names of more than 101 characters, and answer w
 
 The client logs how much fits into a query as `effective MTU`. It must be at least 25 bytes, otherwise the client exits with an error that says what helps. Below 48, a query has room for only one acknowledgement, which makes downloads slower. With the default, a tunnel domain of up to 13 characters leaves room for 48.
 
-> **How to calculate it:** (`-max-qname-len` - domain) * 63/64 * 5/8 - 5, rounded down after each step. The domain counts with its length and 1 more, so 14 for `t.example.com`: 87, 85, 53, 48. In the place of the 5 at the end, it is 3 with client IDs of 2 bytes, and 13 with `-dnstt-compat`. The client uses 2 bytes by itself if the result with 5 is below 30. With `-max-num-labels`, the result of the second step is at most 63 for each label.
+> **How to calculate it:** (`-max-qname-len` - domain) * 63/64 * 5/8 - 5, rounded down after each step. The domain counts with its length and 1 more, so 14 for `t.example.com`. With the default of 101, the steps are 87, 85, 53, 48. In the place of the 5 at the end, it is 3 with client IDs of 2 bytes, and 13 with `-dnstt-compat`. The client uses 2 bytes by itself if the result with 5 is below 30. With `-max-num-labels`, the result of the second step is at most 63 for each label.
 
 ## Faster uploads with long names
 
@@ -84,7 +84,7 @@ Connecting with `a` or `ns` takes one to two seconds, and longer when queries ge
 
 > **Compatibility:** The types `a` and `aaaa` need v0.3.0 or later on both sides, because resolvers change the order of the records and older versions could not restore it. The types `null` and `caa` need v0.2.8 or later on both sides. The types `private`, `https` and `ptr`, and the numbers, need v0.4.0 or later on both sides. Servers before v0.4.0 answer only one type, that of their own `-record-type`, by default `txt`. dnstt and VayDNS before v0.2.4 know only `txt`.
 
-> **Deprecated:** `-record-type` on the server still limits it to one type. Leave it out: clients with that type go on working, and others can use another one. Set it only if a type does not work without it. With `a`, `aaaa` and `ns`, that can happen when many queries with other types arrive for the names of a client, for example because its resolver sends them by itself. With `cname`, `mx`, `srv` and `ptr`, it takes many more such queries. We know of no resolver that sends so many. All other types always keep working. If all your clients use the same record type, you can keep this setting until v0.5.
+> **Deprecated:** `-record-type` on the server still limits it to one type. Leave it out: clients with that type go on working, and others can use another one. Set it only if a type does not work without it. With `a`, `aaaa` and `ns`, that can happen when many queries with other types arrive for the names of a client, for example because its resolver sends them by itself. With `cname`, `mx`, `srv` and `ptr`, it takes many more such queries. We know of no resolver that sends so many. All other types always keep working. If all your clients use the same record type, you can keep this setting until you move to v0.5.
 
 ## Notes on resolver software
 
@@ -96,5 +96,5 @@ Connecting with `a` or `ns` takes one to two seconds, and longer when queries ge
 - `-record-type ns` behind BIND 9.18 or 9.20 needs `-max-num-labels 1` on the client if the server is older than v0.4.0 or has a `-record-type` itself. This more than halves the upload speed.
 - `-record-type caa` does not work through CoreDNS and AdGuard dnsproxy, because they remove backslashes from the data. Use `https`, `null` or `private` there.
 - OpenDNS answers about half of the queries for `null` and `private` without data. The client asks again, so these types work there, but slowly. `txt`, `https` and `cname` have no such problem.
-- Unbound with `qname-minimisation-strict: yes`, which is not its default, needs v0.4.0 on the server and `-max-num-labels 1` on the client. Otherwise, the client cannot connect, or uploads fail. Who already uses `-record-type a` on both sides there can also keep it like that.
+- Unbound with `qname-minimisation-strict: yes`, which is not its default, needs v0.4.0 or later on the server and `-max-num-labels 1` on the client. Otherwise, the client cannot connect, or uploads fail. Who already uses `-record-type a` on both sides there can also keep it like that.
 - After the server was down for some minutes, Unbound can take another ten minutes until it asks the server again. BIND does so within seconds, and Knot Resolver too if TCP port 53 of the server is open.

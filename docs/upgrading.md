@@ -11,7 +11,7 @@ Update the servers first, and then the clients as well, because only both togeth
 - **The new server** makes downloads faster, and [small requests beside them](tuning.md#websites-load-slowly-beside-a-download), with clients of all versions. In our tests, downloads were 1.5 to 1.8 times as fast.
 - **The new client** makes small requests beside uploads faster. In our tests with both sides updated, they took 4.5 seconds instead of more than 12, with a resolver that takes 100 queries per second.
 - **With both,** open connections survive up to [2 minutes without a resolver](client-flags.md#what-the-client-does-by-itself), instead of about 17 seconds, if the website or program at the other end waits as well.
-- **A new client with an old server** works too. But on a slow line that loses very many packets (40 % in each direction in our simulation), it loses its connection more often. After an outage, it can take longer until it works again if there are few queries per second.
+- **A new client with an old server** works too. But on a slow line that loses very many packets (40 % in each direction in our simulation), it loses its connection more often than an old client. After an outage, it can take longer until it works again if there are few queries per second.
 
 | You have | Do this |
 | --- | --- |
@@ -31,7 +31,7 @@ Replace the program files and start them again. No setting has to change, and v0
 
 - **Update the servers first.** The new clients download faster, and with an old server, a long download can then stand still on some networks until the client connects again. The new record types `private`, `https`, `ptr` and the numbers for private use also need v0.4.0 on both sides.
 - **`-record-type` on the server** is not needed any more: the server answers each client with the type that it uses, see [Record types](resolvers.md#record-types).
-- With the types `a` and `ns`, connecting takes one to two seconds, longer than before.
+- With the types `a` and `ns`, connecting takes one to two seconds. That is longer than before.
 - A session can have at most 2048 connections at a time. The log says so if somebody reaches that.
 - **A program with the client library** needs no change. Two defaults are new: `OpenStreamTimeout` is 30 instead of 10 seconds, and a UDP worker sends 5 queries from each socket instead of 1 (`UDPQueriesPerSocket`), so `DialerControl` and `DialContext` are called less often.
 - **Google (`8.8.8.8`) and a high `-udp-workers`:** take it out again, see [Limits of public resolvers](resolvers.md#limits-of-public-resolvers).
@@ -77,7 +77,7 @@ done
 
 Add these rules after those for the old server, because they have to stand above them. They are for IPv4 only, so leave out the AAAA record of the new domain.
 
-These still work, but are deprecated and go away in v0.5:
+These still work, but are deprecated. v0.5 does not have them any more, or ignores them:
 
 | What | Instead |
 | --- | --- |
