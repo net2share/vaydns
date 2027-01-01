@@ -350,6 +350,7 @@ var (
 	socketControl   func(network, address string, c syscall.RawConn) error
 	dialFunction    func(ctx context.Context, network, address string) (net.Conn, error)
 	stateFunc       func(state client.State, err error)
+	resolverFunc    func(status client.ResolverStatus)
 	logger          *slog.Logger
 )
 
@@ -388,6 +389,7 @@ func ExampleTunnel_settings() {
 	t.ReconnectMaxDelay = 30 * time.Second          // the longest pause, at least ReconnectMinDelay
 	t.SessionCheckInterval = 500 * time.Millisecond // the pause of Serve after a temporary error of the listener
 	t.OnState = stateFunc                           // see "States"
+	t.OnResolverState = resolverFunc                // see "Several resolvers"
 	t.Logger = logger                               // see "Logging"
 
 	// Transport queue options

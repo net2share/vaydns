@@ -58,10 +58,10 @@ const (
 // trying until the session is lost, as it would be without Reset.
 //
 // Reset returns immediately. It can be called at any time, by any goroutine and also in
-// OnState. If the network has not changed after all, it does no harm up to a round trip of
-// a second: downloads and uploads go on. The first call takes effect at once, and all
-// further ones within a second count as one at the end of it. If the calls do not stop,
-// that becomes up to 4 seconds, or eight round trips on a slow path.
+// OnState or OnResolverState. If the network has not changed after all, it does no harm up
+// to a round trip of a second: downloads and uploads go on. The first call takes effect at
+// once, and all further ones within a second count as one at the end of it. If the calls do
+// not stop, that becomes up to 4 seconds, or eight round trips on a slow path.
 //
 //   - Without a session, Reset ends the pause after a failure, and an attempt to connect that
 //     is under way begins again. If the calls go on, that happens less and less often, at last

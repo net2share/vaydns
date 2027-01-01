@@ -51,6 +51,7 @@ The network may block the resolver, or filter or change DNS messages. Try these 
 - Use a smaller [`-mtu`](tuning.md#payload-sizes) on the server, for example `512`.
 - Open port 53 of the server for TCP as well: a resolver that accepts only small answers over UDP gets the larger ones over TCP.
 - Update the server if it is older than the client: with a server before v0.4.0, a long download of a new client can stand still, see [Updating to v0.4.0](upgrading.md#updating-to-v040).
+- Some networks silently drop answers with certain bytes in a row. With `https`, `null`, `caa` and `private`, the server cannot send the data in [another form](protocol.md#repeated-data), so try `txt` or `aaaa`. With `a` and `aaaa`, update the server to v0.4.1 or later.
 
 ## It works for a while, and then nothing gets through
 

@@ -3,9 +3,12 @@ package client_test
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net"
+	"slices"
 	"sync/atomic"
 	"syscall"
+	"time"
 
 	"github.com/net2share/vaydns/client"
 )
@@ -142,5 +145,37 @@ func ExampleTunnel_SetResolvers() {
 	}
 	if err := change(); err != nil {
 		return
+	}
+}
+
+func ExampleTunnel_ResolverStatus() {
+	var tunnel client.Tunnel
+
+	for _, s := range tunnel.ResolverStatus() {
+		fmt.Println(s.Resolver.ResolverAddr, s.State, s.RoundTrip, s.Answered) // 8.8.8.8:53 in use 31ms 0.97
+	}
+}
+
+func ExampleTunnel_ResolverStatus_replace() {
+	var tunnel client.Tunnel
+	var list, spare []client.Resolver
+
+	for range time.Tick(10 * time.Second) {
+		states, changed := tunnel.ResolverStatus(), false
+		works := slices.ContainsFunc(states, func(s client.ResolverStatus) bool { return s.State == client.ResolverInUse })
+		for _, s := range states {
+			fails := s.State == client.ResolverUnusable || s.State == client.ResolverResting && time.Since(s.SilentSince) >= time.Minute
+			i := slices.IndexFunc(list, func(r client.Resolver) bool {
+				return r.ResolverType == s.Resolver.ResolverType && r.ResolverAddr == s.Resolver.ResolverAddr
+			})
+			if works && fails && i >= 0 && len(spare) > 0 { // without any that works, it is most likely the network
+				list[i], spare, changed = spare[0], append(spare[1:], list[i]), true
+			}
+		}
+		if changed {
+			if err := tunnel.SetResolvers(list); err != nil {
+				fmt.Println(err)
+			}
+		}
 	}
 }

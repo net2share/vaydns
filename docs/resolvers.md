@@ -24,7 +24,7 @@ Give the flags as often as you like, also mixed. The client uses all these resol
 - **One that loses all large answers** is used only if the others fail, and the log says so. A smaller [`-mtu`](tuning.md#payload-sizes) on the server helps then.
 - **One that asks the server only for small answers** (at most 512 bytes) can slow down the others if the server cannot tell them apart. This is so with a server before v0.4.1, or if their queries come from the same network (/24, or /48 for IPv6), for example through a DNS router or forwarder that uses one address for all. With a server before v0.4.1, the session can also end when the others stop. With a newer one, it can still end then if [TCP port 53](dns-setup.md#port-53) of the server cannot be reached, because such a resolver gets larger answers only over TCP. [`-mtu 512`](tuning.md#payload-sizes) on the server helps in this case.
 
-The log says when a resolver works. When one gets a rest and answers again, it says so at most once in 10 minutes, or if the rest gets as long as a minute.
+The log says when a resolver works. When one gets a rest and answers again, it says so at most once in 10 minutes, or if the rest gets as long as a minute. A program with the Go library can also ask for [the state of each resolver](client-library.md#how-each-one-is-doing). `vaydns-client` has no command for that, because it cannot be asked while it runs.
 
 ## Limits of public resolvers
 
