@@ -64,7 +64,11 @@ func (t *Tunnel) begin() error {
 	t.mu.Lock()
 	t.applyDefaults()
 	t.memory.set(t.Resolvers)
+	t.memory.changeDomains(t.TunnelServer.domains())
 	err := t.checkResolver()
+	if err == nil && len(t.TunnelServer.Domains) > 0 {
+		err = errors.New("Domains is only for Connect, Dial, Serve and ListenAndServe")
+	}
 	var warnings []string
 	if err == nil {
 		warnings = t.newWarnings(t.warnings(false))
@@ -111,22 +115,20 @@ func (t *Tunnel) copySettings() *Tunnel {
 		original:             t,
 	}
 	c.TunnelServer.MTU = t.mtuLimit()
+	c.TunnelServer.Domains = slices.Clone(t.TunnelServer.Domains)
 	return c
 }
 
 // slogLogger returns the logger for Connect, Dial and Serve.
 func (t *Tunnel) slogLogger() logger {
-	return slogLogger{t.Logger, t.TunnelServer.Addr.String()}
+	return slogLogger{t.Logger, t.TunnelServer.domains()[0].String()}
 }
 
 // check returns an error for a setting that can never work, or that would do something else
 // than it says. A negative number that has always been taken as the default or as no limit
 // is not an error. The caller of this and the next methods holds t.mu.
 func (t *Tunnel) check() error {
-	if err := checkDomain(t.TunnelServer.Addr); err != nil {
-		return fmt.Errorf("invalid Addr: %w", err)
-	}
-	if _, err := t.mtu(t.TunnelServer.Addr, 0); err != nil {
+	if err := t.checkDomains(); err != nil {
 		return err
 	}
 	for _, check := range []func() error{t.checkResolver, t.checkDNS, t.checkNoise, t.checkSmux} {
@@ -135,6 +137,19 @@ func (t *Tunnel) check() error {
 		}
 	}
 	return cmp.Or(notNegative("OpenStreamTimeout", t.OpenStreamTimeout), notNegative("SessionCheckInterval", t.SessionCheckInterval))
+}
+
+func (t *Tunnel) checkDomains() error {
+	if err := t.TunnelServer.checkDomains(); err != nil {
+		return err
+	}
+	if _, err := t.mtu(t.TunnelServer.longest(), 0); err != nil {
+		if len(t.TunnelServer.Domains) > 0 {
+			err = fmt.Errorf("the domain %s: %w", t.TunnelServer.longest(), err)
+		}
+		return err
+	}
+	return nil
 }
 
 // checkResolver is check for InitiateResolverConnection. It does not look at the
@@ -264,6 +279,7 @@ func (t *Tunnel) warnings(serve bool) []string {
 	if window, queue := t.effectiveKCPWindowSize(), t.effectivePacketQueueSize(); window > queue && t.effectiveQueueOverflowMode() == turbotunnel.QueueOverflowDrop {
 		list = append(list, fmt.Sprintf("KCPWindowSize (%d) is more than PacketQueueSize (%d): packets that do not fit into the queue are lost, and sent again", window, queue))
 	}
+	list = append(list, ts.domainWarnings()...)
 	seen := make(map[resolverKey]bool)
 	for _, r := range t.resolvers() {
 		if key := r.key(""); r.Open == nil {
@@ -279,6 +295,14 @@ func (t *Tunnel) warnings(serve bool) []string {
 		}
 	}
 	return list
+}
+
+// manyResolvers returns the resolvers for a manyConn, or none if a single one with a single domain needs none.
+func (t *Tunnel) manyResolvers() []Resolver {
+	if len(t.TunnelServer.Domains) > 0 {
+		return t.resolvers()
+	}
+	return t.Resolvers
 }
 
 // resolvers returns all resolvers of the tunnel.
@@ -317,8 +341,8 @@ func (t *Tunnel) logSettings(logf func(format string, args ...any)) {
 		recordType = "txt"
 	}
 	idSize := "auto"
-	if !ts.findsIDSize(ts.Addr) {
-		idSize = fmt.Sprint(ts.wireConfig(ts.Addr).ClientIDSize)
+	if longest := ts.longest(); !ts.findsIDSize(longest) {
+		idSize = fmt.Sprint(ts.wireConfig(longest).ClientIDSize)
 	}
 	limit := func(rps float64) string {
 		if !(rps > 0) { // also NaN

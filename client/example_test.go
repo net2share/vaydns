@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/net2share/vaydns/client"
+	"github.com/net2share/vaydns/dns"
 )
 
 // These are the examples of docs/client-library.md. They are compiled, but not run.
@@ -136,6 +137,29 @@ func ExampleTunnel_SetResolvers() {
 	}
 }
 
+func ExampleTunnel_SetDomains() {
+	connect := func(publicKey string, resolvers []client.Resolver, third dns.Name) error {
+		server, err := client.NewTunnelServer("t.example.com", publicKey)
+		if err != nil {
+			return err
+		}
+		second, err := dns.ParseName("t.example.net") // of github.com/net2share/vaydns/dns
+		if err != nil {
+			return err
+		}
+		server.Addr, server.Domains = nil, []dns.Name{server.Addr, second}
+		tunnel := &client.Tunnel{TunnelServer: server, Resolvers: resolvers}
+
+		if err := tunnel.SetDomains([]dns.Name{second, third}); err != nil {
+			return err // a domain can never work, and nothing has changed
+		}
+		return nil
+	}
+	if err := connect("", nil, nil); err != nil {
+		return
+	}
+}
+
 func ExampleTunnel_ResolverStatus() {
 	var tunnel client.Tunnel
 
@@ -151,13 +175,14 @@ func ExampleTunnel_ResolverStatus_replace() {
 	for range time.Tick(10 * time.Second) {
 		states, changed := tunnel.ResolverStatus(), false
 		works := slices.ContainsFunc(states, func(s client.ResolverStatus) bool { return s.State == client.ResolverInUse })
-		for _, s := range states {
-			fails := s.State == client.ResolverUnusable || s.State == client.ResolverResting && time.Since(s.SilentSince) >= time.Minute
-			i := slices.IndexFunc(list, func(r client.Resolver) bool {
-				return r.ResolverType == s.Resolver.ResolverType && r.ResolverAddr == s.Resolver.ResolverAddr
+		for i, r := range list {
+			fails := !slices.ContainsFunc(states, func(s client.ResolverStatus) bool { // for all domains, if there are several
+				isOfR := s.Resolver.ResolverType == r.ResolverType && s.Resolver.ResolverAddr == r.ResolverAddr
+				isSilent := s.State == client.ResolverResting && time.Since(s.SilentSince) >= time.Minute
+				return isOfR && s.State != client.ResolverUnusable && !isSilent
 			})
-			if works && fails && i >= 0 && len(spare) > 0 { // without any that works, it is most likely the network
-				list[i], spare, changed = spare[0], append(spare[1:], list[i]), true
+			if works && fails && len(spare) > 0 { // without any that works, it is most likely the network
+				list[i], spare, changed = spare[0], append(spare[1:], r), true
 			}
 		}
 		if changed {

@@ -24,6 +24,9 @@ The log of the client says why, as far as it can know:
 | `the answers do not come from the tunnel server …` | They may be forged, or the resolver does not support the record type. Try `-doh` or `-dot`, another [record type](resolvers.md#record-types), or another resolver. With `a` or `aaaa`, update a server older than v0.3.0. |
 | `the server has received the handshake, but its answer has not arrived` | Check the public key that the client uses. If it is right, the resolver may lose too many packets or drop long names: try another one, or a smaller `-max-qname-len`. |
 | `the server answers (… times), but not to the handshake` | The resolver may take only short names: try `-max-qname-len 80`, and then `61`, see [Resolvers that take only short names](resolvers.md#resolvers-that-take-only-short-names). Or it loses too many packets: try another one. Or the two sides do not fit together: look at `-dnstt-compat` and `-clientid-size` on both, see [dnstt compatibility](upgrading.md#dnstt-compatibility) and [Client IDs](upgrading.md#client-ids). A server from v0.5 on needs a client of v0.5 or later. |
+| `the domain … leads to another server than the others` | The client works without this domain. All of them have to lead to the same server and the same tunnel, see [Several domains](resolvers.md#several-domains). |
+| `the server of the domain … answers, but not to this tunnel` | This domain probably leads to another server than the others. Check its [DNS records](dns-setup.md#dns-zone), and leave the domain out if that is so. If it is the right server, it probably has `-dnstt-compat`, or a `-clientid-size` other than 2 or 4: take the flag out there and on all its clients at the same time, see [Moving to v0.5](upgrading.md#moving-to-v05). Clients that still have it cannot connect any more. For a server of dnstt, use `dnstt-client`. |
+| `the domain … is too long beside …` | All queries have to fit the longest domain. Leave it out, or use domains of about the same length, see [Several domains](resolvers.md#several-domains). |
 | `there is no DoH resolver at this address, or the network wants a login first` | Check the URL after `-doh`, or log in to the network. |
 
 Other reasons:
@@ -39,7 +42,7 @@ The network may block the resolver, or filter or change DNS messages. Try these 
 1. Another resolver, for example the one of that network, also with a smaller [`-max-qname-len`](resolvers.md#resolvers-that-take-only-short-names).
 2. Another [transport](client-flags.md#transport): `-doh` or `-dot` if they can be reached, or `-tcp` if only UDP is affected.
 3. Another [record type](resolvers.md#record-types), for example `-record-type https`.
-4. Another domain. Some networks silently drop DNS messages with certain words, so choose a neutral [domain](dns-setup.md#dns-zone). A server can have [several](dns-setup.md#several-domains).
+4. Another domain. Some networks silently drop DNS messages with certain words, so choose a neutral [domain](dns-setup.md#dns-zone). A server can have [several](dns-setup.md#several-domains), and a client can use them [together](resolvers.md#several-domains).
 
 ## It connects, but no website opens
 

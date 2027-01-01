@@ -402,6 +402,36 @@ func TestIDSearchNeither(t *testing.T) {
 	}
 }
 
+// With several domains, such a server can also be another one, and the log names the domain.
+func TestIDSearchNeitherWithDomains(t *testing.T) {
+	hook := logtest.NewGlobal()
+	s, hello, _ := newTestSearch(new(idMemory))
+	s.domain = func(*dns.Message) dns.Name { return dns.Name{[]byte("b"), []byte("example")} }
+	for i := range s.ids {
+		for range 2 * neitherAnswers {
+			s.received(answerTo(s.ids[i], hello), nil)
+		}
+	}
+	if n, old := logLines(hook, "the server of the domain b.example answers, but not to this tunnel: the domain may lead to another server"), logLines(hook, "neither of 4 bytes"); n != 1 || old > 0 {
+		t.Errorf("%d warnings with the domain, %d without", n, old)
+	}
+}
+
+// With only one domain at that moment, the advice is the same as without domains.
+func TestIDSearchNeitherWithOneLeft(t *testing.T) {
+	hook := logtest.NewGlobal()
+	s, hello, _ := newTestSearch(new(idMemory))
+	s.domain = func(*dns.Message) dns.Name { return nil }
+	for i := range s.ids {
+		for range 2 * neitherAnswers {
+			s.received(answerTo(s.ids[i], hello), nil)
+		}
+	}
+	if n, others := logLines(hook, "client IDs neither of 4 bytes nor of 2"), logLines(hook, "may lead to another server"); n != 1 || others > 0 {
+		t.Errorf("%d warnings about the size, %d about the domain", n, others)
+	}
+}
+
 // countingTransport counts the queries that are sent with it.
 type countingTransport struct {
 	net.PacketConn

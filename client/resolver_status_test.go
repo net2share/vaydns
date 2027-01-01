@@ -72,7 +72,7 @@ func newStatusLine(t *testing.T, resolvers ...*lineResolver) (*lineTunnel, *repo
 	t.Helper()
 	l := &lineTunnel{memory: new(resolverMemory), log: new(lines), answers: make(map[string]int)}
 	r := new(reports)
-	l.memory.reportTo(new(stateQueue), &stateSource{onResolverState: r.add, log: l.log}, dns.Name{[]byte("t"), []byte("example"), []byte("com")})
+	l.memory.reportTo(new(stateQueue), &stateSource{onResolverState: r.add, log: l.log}, []dns.Name{{[]byte("t"), []byte("example"), []byte("com")}})
 	var list []Resolver
 	for i, resolver := range resolvers {
 		list = append(list, resolver.udp([]string{addrA, addrB, addrC}[i]))
@@ -85,7 +85,7 @@ func newStatusLine(t *testing.T, resolvers ...*lineResolver) (*lineTunnel, *repo
 func (l *lineTunnel) timed(i int) int64 {
 	l.memory.mu.Lock()
 	defer l.memory.mu.Unlock()
-	return l.memory.conditions[i].timed
+	return l.memory.conditions[i][0].timed
 }
 
 func (l *lineTunnel) statusOf(addr string) ResolverStatus {
@@ -289,14 +289,14 @@ func TestResolverStatusNumbers(t *testing.T) {
 		number := c.count(false)
 		c.count(false)
 		c.answer(number, time.Now(), time.Second)
-		if s := c.status(nil, time.Time{}); s.Answered != 0.5 {
+		if s := c.status(time.Time{}); s.Answered != 0.5 {
 			t.Errorf("the share is %v after a late answer", s.Answered)
 		}
 		for range c.results {
 			c.count(false)
 		}
 		c.answer(number, time.Now(), time.Second)
-		if s := c.status(nil, time.Time{}); s.Answered != 0 {
+		if s := c.status(time.Time{}); s.Answered != 0 {
 			t.Errorf("the share is %v after a very late answer", s.Answered)
 		}
 
@@ -774,8 +774,8 @@ func (l *lineTunnel) openAgain(t *testing.T, domain string) *reports {
 	if err != nil {
 		t.Fatal(err)
 	}
-	l.memory.reportTo(new(stateQueue), &stateSource{onResolverState: r.add, log: l.log}, name)
-	conn, err := openMany(t.Context(), l.memory, domain, connectOptions{window: 256, forgedStats: &ForgedStats{log: l.log}, isAnswer: new(answerFilter)}, false)
+	l.memory.reportTo(new(stateQueue), &stateSource{onResolverState: r.add, log: l.log}, []dns.Name{name})
+	conn, err := openMany(t.Context(), l.memory, name, connectOptions{window: 256, forgedStats: &ForgedStats{log: l.log}, isAnswer: new(answerFilter)}, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -858,7 +858,7 @@ func TestResolverStatusServeAgain(t *testing.T) {
 		if list := tunnel.ResolverStatus(); len(list) != 1 || list[0].Domain.String() != domain {
 			t.Errorf("expected the domain %q: %+v", domain, list)
 		}
-		tunnel.ownMemory().reportTo(new(stateQueue), new(stateSource), dns.Name{[]byte("old")})
+		tunnel.ownMemory().reportTo(new(stateQueue), new(stateSource), []dns.Name{{[]byte("old")}})
 	}
 }
 
@@ -1164,7 +1164,7 @@ func TestResolverConditionNumbers(t *testing.T) {
 	for i := range 200 {
 		c.answer(0, time.Now(), time.Duration(200-i)*time.Millisecond)
 	}
-	if s := c.status(nil, time.Time{}); s.Answered != 1 || s.RoundTrip != 65*time.Millisecond || s.SlowRoundTrip != 116*time.Millisecond {
+	if s := c.status(time.Time{}); s.Answered != 1 || s.RoundTrip != 65*time.Millisecond || s.SlowRoundTrip != 116*time.Millisecond {
 		t.Errorf("%v answered, %v and %v", s.Answered, s.RoundTrip, s.SlowRoundTrip)
 	}
 }

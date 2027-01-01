@@ -120,7 +120,11 @@ func TestSettings(t *testing.T) {
 			continue
 		}
 		t.Run(strings.Join(test.Args, " "), func(t *testing.T) {
-			output, status := runUntil(t, listening, test.Args...)
+			args := test.Args
+			if slices.Contains(args, "-domain") { // in the place of the one that runUntil gives
+				args = append([]string{"-domain="}, args...)
+			}
+			output, status := runUntil(t, listening, args...)
 			started := strings.Contains(output, listening)
 			expected := withFlagNames(test.Err)
 			if i := slices.IndexFunc(test.Args, func(arg string) bool { return arg == "-tcp" || arg == "-dot" || arg == "-doh" }); i >= 0 {
@@ -426,6 +430,48 @@ func TestSeveralResolvers(t *testing.T) {
 		if _, _, err := socket.ReadFrom(make([]byte, 4096)); err != nil {
 			t.Errorf("resolver %d gets no query: %v", i, err)
 		}
+	}
+}
+
+// All -domain flags together make one list, and the client asks for each of them. An error says which one it is about.
+func TestSeveralDomains(t *testing.T) {
+	for _, test := range []struct{ args, expected string }{ // after -domain t.example.com
+		{"-domain t.example.net", "using domain: t.example.com, t.example.net"},
+		{"-domain= -domain t.example.net", "using domain: t.example.net"},
+		{"-domain T.example.com", "a domain is in the list twice; using it once"},
+		{"-domain a-much-longer-domain.example.org", "the domain a-much-longer-domain.example.org is too long beside t.example.com: a query has room for only 12 bytes of data, instead of 24"},
+		{"-domain a-bit-longer.example.org", "the domain a-bit-longer.example.org is long: all queries have room for only 17 bytes of data, instead of 24 with t.example.com alone"},
+		{"-domain longer-than.example -max-qname-len 66", "the domain longer-than.example is too long beside t.example.com: a query has room for only 1 byte of data, instead of 4, so the whole tunnel is much slower, small requests too; leave it out,"},
+		{"-domain example.com", "invalid -domain: t.example.com is below example.com (-domain), and a server cannot have both"},
+		{"-domain a..b", `invalid domain "a..b"`},
+		{"-domain t.example.net,t.example.org", `invalid domain "t.example.net,t.example.org": use -domain once for each domain`},
+		{"-domain " + strings.Repeat("l", 60) + ".example", "the domain " + strings.Repeat("l", 60) + ".example: MTU 16 is too small"},
+	} {
+		output, status := runUntil(t, listening, strings.Fields(test.args)...)
+		fails := strings.Contains(test.expected, "invalid") || strings.Contains(test.expected, "too small")
+		if !strings.Contains(output, test.expected) || fails && status != process.ExitConfig || fails == strings.Contains(output, listening) {
+			t.Errorf("%s: expected %q, got status %d and:\n%s", test.args, test.expected, status, output)
+		}
+	}
+
+	socket, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer socket.Close()
+	startClient(t, socket.LocalAddr().String(), "-domain", "t.example.net", "-domain", "u.example")
+	socket.SetReadDeadline(time.Now().Add(20 * time.Second))
+	missing := []string{"t.example.com", "t.example.net", "u.example"}
+	for buf := make([]byte, 4096); len(missing) > 0; {
+		n, _, err := socket.ReadFrom(buf)
+		if err != nil {
+			t.Fatalf("no query for %v: %v", missing, err)
+		}
+		m, err := dns.MessageFromWireFormat(buf[:n])
+		if err != nil {
+			t.Fatal(err)
+		}
+		missing = slices.DeleteFunc(missing, func(name string) bool { return strings.HasSuffix(m.Question[0].Name.String(), "."+name) })
 	}
 }
 

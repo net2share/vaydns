@@ -198,6 +198,7 @@ func resolverFailed(err error) *ConnectError {
 type pathStats struct {
 	answers, servfail, nxdomain, refused, other, httpErrors atomic.Int64
 	err                                                     atomic.Pointer[error] // the last one of a connection
+	news                                                    atomic.Pointer[func(*dns.Message) serverNews]
 }
 
 // reset is for the beginning of a handshake.
@@ -356,8 +357,7 @@ func (t *Tunnel) createSession(ctx context.Context, tr *transport, mtu int, star
 		if short := t.shortIDMTU(tr.dnsPacketConn.domain); short > 0 {
 			shortCtx, end := context.WithCancelCause(ctx)
 			defer end(nil)
-			search.beginShort(func() { end(errShortID) })
-			s, err := t.trySession(shortCtx, tr, short, started)
+			s, err := t.tryDomains(shortCtx, tr, short, func() { search.beginShort(func() { end(errShortID) }) }, started)
 			if err == nil {
 				return s, nil
 			}
@@ -371,14 +371,40 @@ func (t *Tunnel) createSession(ctx context.Context, tr *transport, mtu int, star
 			}
 		}
 	}
-	s, err := t.trySession(ctx, tr, mtu, started)
+	s, err := t.tryDomains(ctx, tr, mtu, func() {}, started)
 	if err == nil && memory.doubt.Swap(false) { // so it was the size
 		memory.refuse.Store(true)
 	}
 	return s, err
 }
 
-func (t *Tunnel) trySession(ctx context.Context, tr *transport, mtu int, started func(*pathStats, *liveness)) (*session, error) {
+// tryDomains is trySession. With several domains, there can be another handshake through the next domain, see sameServer. before is called
+// before each of them. All together have HandshakeTimeout.
+func (t *Tunnel) tryDomains(ctx context.Context, tr *transport, mtu int, before func(), started func(*pathStats, *liveness)) (*session, error) {
+	many, _ := tr.resolverConn.(*manyConn)
+	if many == nil {
+		before()
+		return t.trySession(ctx, tr, mtu, t.HandshakeTimeout, started)
+	}
+	for last := time.Now().Add(t.HandshakeTimeout); ; {
+		oneCtx, end := context.WithCancelCause(ctx)
+		many.onAnother(func() { end(errAnotherDomain) }, last.Add(-shortestTry))
+		before()
+		s, err := t.trySession(oneCtx, tr, mtu, time.Until(last), started)
+		many.onAnother(nil, last)
+		end(nil)
+		if !errors.Is(err, errAnotherDomain) {
+			var failure *ConnectError
+			if errors.As(err, &failure) && failure.Timeout() {
+				many.timeOver()
+			}
+			return s, err
+		}
+		tr.dnsPacketConn.leaveHandshake()
+	}
+}
+
+func (t *Tunnel) trySession(ctx context.Context, tr *transport, mtu int, timeout time.Duration, started func(*pathStats, *liveness)) (*session, error) {
 	path := tr.forgedStats.pathStats()
 	if path == nil {
 		path = new(pathStats)
@@ -392,7 +418,7 @@ func (t *Tunnel) trySession(ctx context.Context, tr *transport, mtu int, started
 	started(path, live)
 	var rw io.ReadWriteCloser
 	err = untilDone(ctx, conn, func() (err error) {
-		rw, err = noiseHandshake(kcpConn{conn, t.maxData(tr.dnsPacketConn.domain, mtu), live.line}, tr.resolverConn, t.TunnelServer.decodedPubKey(), t.HandshakeTimeout)
+		rw, err = noiseHandshake(kcpConn{conn, t.maxData(tr.dnsPacketConn.domain, mtu), live.line}, tr.resolverConn, t.TunnelServer.decodedPubKey(), timeout)
 		return err
 	})
 	if err != nil {

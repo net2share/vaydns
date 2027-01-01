@@ -128,7 +128,7 @@ func (t *Tunnel) Dial(ctx context.Context) (net.Conn, error) {
 		if err != nil {
 			return nil, err
 		}
-		conn := newStreamConn(stream, s.conn.GetConv(), l.settings.TunnelServer.Addr)
+		conn := newStreamConn(stream, s.conn.GetConv(), l.settings.ownMemory().current()[0])
 		conn.release = release
 		return conn, nil
 	})
@@ -533,7 +533,7 @@ func (t *Tunnel) shareLink(use linkUse) (*link, error) {
 			t.mu.Unlock()
 			return nil, err
 		}
-		t.memory.set(settings.Resolvers)
+		t.memory.set(settings.manyResolvers())
 		l = newLink(settings)
 		if use == useListenAndServe {
 			l.hint = settings.TunnelServer.whatToCheck()
@@ -583,9 +583,10 @@ func newLink(settings *Tunnel) *link {
 		transportDelay: settings.ReconnectMinDelay,
 		sessionDelay:   settings.ReconnectMinDelay,
 	}
-	tunnel.memory.reportTo(l.states, &l.source, settings.TunnelServer.Addr)
-	l.mtu, _ = settings.mtu(settings.TunnelServer.Addr, 0)
-	l.firstMTU = max(l.mtu, settings.shortIDMTU(settings.TunnelServer.Addr))
+	tunnel.memory.reportTo(l.states, &l.source, settings.TunnelServer.domains())
+	longest := settings.TunnelServer.longest()
+	l.mtu, _ = settings.mtu(longest, 0)
+	l.firstMTU = max(l.mtu, settings.shortIDMTU(longest))
 	l.ctx, l.cancel = context.WithCancelCause(context.Background())
 	return l
 }
@@ -905,12 +906,18 @@ func (l *link) tryConnect(a *attempt) (s *session, what string, delay time.Durat
 		tr.cancel = cancel
 		l.transportDelay = minDelay
 		l.setTransport(tr)
-		if connecting.Err() != nil { // by newResolvers, which has not seen tr
+		if connecting.Err() != nil { // by changed, which has not seen tr
 			tr.dnsPacketConn.leave()
 		}
+		l.mu.Lock()
+		if l.outgrown() && !l.aborts.pending { // by SetDomains, which has not seen tr either
+			l.connectNow()
+		}
+		l.mu.Unlock()
 	}
 	l.tries++
-	s, err := t.createSession(connecting, &l.tr, l.mtu, func(path *pathStats, live *liveness) {
+	mtu, _ := t.mtu(l.tr.dnsPacketConn.domain, 0) // after SetDomains, it is not always l.mtu
+	s, err := t.createSession(connecting, &l.tr, mtu, func(path *pathStats, live *liveness) {
 		l.mu.Lock()
 		defer l.mu.Unlock()
 		a.path, a.live = path, live

@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"slices"
 	"sync"
 	"syscall"
 	"time"
@@ -162,14 +163,15 @@ func ExampleTunnel_onState() {
 	var resolvers []client.Resolver
 	findResolvers := func() []client.Resolver { return resolvers }
 
-	failures := 0
+	failures, worked := 0, resolvers
 	tunnel := &client.Tunnel{TunnelServer: server, Resolvers: resolvers}
 	tunnel.OnState = func(state client.State, err error) {
 		fmt.Println("the tunnel is", state, err)
 		if err == nil {
-			failures = 0
+			failures, worked = 0, resolvers
 		} else if failures++; failures%3 == 0 {
-			if err := tunnel.SetResolvers(findResolvers()); err != nil { // your function
+			resolvers = findResolvers() // your function
+			if err := tunnel.SetResolvers(slices.Concat(resolvers, worked)); err != nil {
 				fmt.Println(err)
 			}
 		}

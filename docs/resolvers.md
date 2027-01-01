@@ -28,6 +28,24 @@ Give the flags as often as you like, also mixed. The client uses all these resol
 
 The log says when a resolver works. When one gets a rest and answers again, it says so at most once in 10 minutes, or if the rest gets as long as a minute. A program with the Go library can also ask for [the state of each resolver](client-library.md#how-each-one-is-doing). `vaydns-client` has no command for that, because it cannot be asked while it runs.
 
+## Several domains
+
+If [the server has several domains](dns-setup.md#several-domains), the client can use them together, for one session, since v0.4.2. It needs a server of v0.4.0 or later with all of them. Up to v0.4.1, the client used only the last `-domain`. For example:
+
+```sh
+./vaydns-client -udp 8.8.8.8:53 -udp 1.1.1.1:53 \
+  -pubkey-file server.pub -domain t.example.com -domain t.example.net -listen 127.0.0.1:7000
+```
+
+- **It helps against limits for each domain, if the domains are registered separately.** A resolver such as Google adds up the queries for all names below one registered domain, so two names below the same one are no faster than one. In a simulated network with a resolver that let only 100 queries per second through for each domain, two domains were about twice as fast as one, and three about three times. In our tests in a restricted network, a download through `1.1.1.1` was about three times as fast with two domains as with one (about 200 instead of 60 to 75 kB/s).
+- **It helps if a single domain is blocked.** The client judges each resolver for each domain by itself. If one of them is blocked or gets forged answers, the others go on, and open connections stay open. The client starts if any one of the pairs works.
+- **Without a limit or a block,** several domains are about as fast as one.
+- **Others can see that they belong together,** because one client sends queries for all of them at the same time. Everybody on the way who can see the queries, and each resolver, can then block all at once. If you want to keep a domain for later, do not give it to the client.
+- **Use domains of about the same length.** The longest one decides how much data fits into a query, also for the others, so a long one makes uploads slower. With [short names](#resolvers-that-take-only-short-names), a few characters more make the whole tunnel much slower. The log has a warning if the longest one leaves over 15 % less room for data than the shortest.
+- **The limits `-rps` and `-rps-per-resolver`** count for all domains together. After many queries and a long silence, the client limits the queries to this resolver for each domain separately.
+- **All of them have to lead to the same server,** and there to the same tunnel. Behind a DNS router, such as the one of DNSTM, each tunnel is a server of its own, also on one machine. So domains of different tunnels cannot be used together. The client finds out by itself if a domain leads to another server, also when that changes later: it does not use that domain, goes on with the others, and the log has a warning that names it. In a transfer, that takes about a second if the other server is one of VayDNS since v0.3.0, because it says that it does not know the session. Others, such as one for dnstt, never say that. Then it takes some seconds for each resolver, or longer in a tunnel with little to do, and meanwhile everything is slower. If that server is also much nearer than the right one, open connections can break once in this time. If the right domains fail before the client has found such a domain, open connections survive that for only about 15 seconds instead of 2 minutes, because the answers of the wrong server look like a sign of life. If two servers have the same key, the client uses the server of the first domain, or that of the next one if the first one does not answer soon enough at the start. If the first domain leads to a server with another key, the first connection takes about 3 seconds longer.
+- If the server does not have one of the domains, the client still works with the others.
+
 ## Limits of public resolvers
 
 A public resolver may stop answering when it gets too many queries. In our tests over UDP, Google (`8.8.8.8`) then gave no answers for a domain for about 15 minutes. That happened several times, after about a minute with around 1,000 queries per second; another time, the same rate went well for 2.5 minutes. All users of the domain count together, but other domains on the same server go on. One busy client on a fast line can be enough.
@@ -40,10 +58,24 @@ Many resolvers drop queries with names of more than 101 characters, and answer w
 
 - Names have at most 60 characters. The tunnel domain can have up to 14 characters, or 11 if the server accepts only client IDs of 4 bytes, and up to 4 labels for the resolvers above.
 - Downloads work, but a query has room for only 1 to 7 bytes of data. An upload of 20 kB takes thousands of queries, so with few queries per second, it takes many minutes. Update the server to v0.4.2 or later for this: older ones can end the session in the middle of such an upload. Use a tunnel domain that is as short as possible: five characters less can make 4 bytes out of 1. Since v0.4.1, the client uses [client IDs of 2 bytes](upgrading.md#queries-with-little-room) then, which leaves 2 bytes more for data.
+- With [several domains](#several-domains), use only ones of the same, short length, because all queries have to fit the longest one. In a test in a restricted network, a download brought about 230 to 310 kB/s with a domain of 10 characters alone. Together with one that was 4 characters longer, it was 0 to 160 kB/s, and most small requests beside it took too long.
 - Do not set a low `-rps`: with 100 queries per second, at most 100 to 700 bytes per second go up, often half of that, and a website may not open at all while something is downloaded.
 - Make the names short only for the resolver that needs it. In a network with such a limit, 3 kB took 7 to 14 seconds through the provider's own resolver with `61`, but did not arrive within 30 seconds through `1.1.1.1` with the same setting. That one takes longer names, so use the default there.
 
-The client logs how much fits into a query as `effective MTU`. It must be at least 25 bytes, otherwise the client exits with an error that says what helps. Below 48, a query has room for only one acknowledgement, which makes downloads slower. With the default, a tunnel domain of up to 13 characters leaves room for 48.
+Bytes of data that fit into a query:
+
+| Tunnel domain | With `-max-qname-len 61` | With the default, `101` |
+|---|---|---|
+| 10 characters | 3 | 26 |
+| 12 characters | 2 | 24 |
+| 14 characters | 1 | 23 |
+| 15 characters | does not fit | 22 |
+| 20 characters | does not fit | 19 |
+| 30 characters | does not fit | 13 |
+
+The characters count with the dots. With `61`, these numbers are for client IDs of 2 bytes, which the client uses then since v0.4.1.
+
+The client logs how much fits into a query as `effective MTU`, which is 24 bytes more than the number in the table, for example 50 instead of 26. `effective MTU` must be at least 25 bytes, otherwise the client exits with an error that says what helps. Below 48, a query has room for only one acknowledgement, which makes downloads slower. With the default, a tunnel domain of up to 13 characters leaves room for 48.
 
 > **How to calculate it:** (`-max-qname-len` - domain) * 63/64 * 5/8 - 5, rounded down after each step. The domain counts with its length and 1 more, so 14 for `t.example.com`. With the default of 101, the steps are 87, 85, 53, 48. In the place of the 5 at the end, it is 3 with client IDs of 2 bytes, and 13 with `-dnstt-compat`. The client uses 2 bytes by itself if the result with 5 is below 30. With `-max-num-labels`, the result of the second step is at most 63 for each label.
 

@@ -1,4 +1,4 @@
-<!-- translated from: 9135f1bec2e0 -->
+<!-- translated from: 2484924c37b5 -->
 # رفع مشکل
 
 <div dir="rtl">
@@ -31,6 +31,9 @@
 | `the answers do not come from the tunnel server …`‎ | ممکن است جواب‌ها جعلی باشند، یا ریزالور از این نوع رکورد پشتیبانی نکند. ‎`-doh` یا ‎`-dot` را امتحان کنید، یا یک [نوع رکورد](resolvers.md#record-types) دیگر، یا یک ریزالور دیگر. با `a` یا `aaaa`، سروری را که قدیمی‌تر از v0.3.0 است آپدیت کنید. |
 | `the server has received the handshake, but its answer has not arrived` | کلید عمومی سرور را که در کلاینت تنظیم کرده‌اید بررسی کنید. اگر درست است، ممکن است ریزالور پکت‌های زیادی را گم کند یا نام‌های بلند را دور بیندازد: یک ریزالور دیگر را امتحان کنید، یا یک ‎`-max-qname-len` کوچک‌تر. |
 | `the server answers (… times), but not to the handshake` | ممکن است ریزالور فقط نام‌های کوتاه را قبول کند: ‎`-max-qname-len 80` و بعد `61` را امتحان کنید. [ریزالورهایی که فقط نام‌های کوتاه را قبول می‌کنند](resolvers.md#resolvers-that-take-only-short-names) را ببینید. یا ریزالور پکت‌های زیادی را گم می‌کند: یک ریزالور دیگر را امتحان کنید. یا دو طرف با هم سازگار نیستند: ‎`-dnstt-compat` و ‎`-clientid-size` را در هر دو طرف بررسی کنید. [سازگاری با dnstt](upgrading.md#dnstt-compatibility) و [شناسه‌های کلاینت](upgrading.md#client-ids) را ببینید. سرور از v0.5 به بعد به کلاینت v0.5 یا جدیدتر نیاز دارد. |
+| `the domain … leads to another server than the others` | کلاینت بدون این دامنه کار می‌کند. همهٔ دامنه‌ها باید به یک سرور و یک تونل برسند. [چند دامنه با هم](resolvers.md#several-domains) را ببینید. |
+| `the server of the domain … answers, but not to this tunnel` | این دامنه احتمالاً به سرور دیگری می‌رسد، نه به سرور بقیهٔ دامنه‌ها. [رکوردهای DNS](dns-setup.md#dns-zone) آن را بررسی کنید، و اگر این‌طور است، این دامنه را کنار بگذارید. اگر سرور درست است، احتمالاً ‎`-dnstt-compat` روی آن تنظیم شده است، یا ‎`-clientid-size` با مقداری غیر از ۲ یا ۴: این فلگ را هم‌زمان از سرور و از همهٔ کلاینت‌های آن بردارید. [رفتن به v0.5](upgrading.md#moving-to-v05) را ببینید. کلاینت‌هایی که هنوز این فلگ را دارند، دیگر نمی‌توانند وصل شوند. برای یک سرور dnstt، از `dnstt-client` استفاده کنید. |
+| `the domain … is too long beside …`‎ | همهٔ کوئری‌ها باید برای بلندترین دامنه جا داشته باشند. این دامنه را کنار بگذارید، یا از دامنه‌هایی استفاده کنید که طولشان تقریباً یکسان است. [چند دامنه با هم](resolvers.md#several-domains) را ببینید. |
 | `there is no DoH resolver at this address, or the network wants a login first` | آدرس URL بعد از ‎`-doh` را بررسی کنید، یا در شبکه لاگین کنید. |
 
 دلیل‌های دیگر:
@@ -48,7 +51,7 @@
 1. یک ریزالور دیگر، مثلاً ریزالور همان شبکه. آن را با یک [‎`-max-qname-len`](resolvers.md#resolvers-that-take-only-short-names) کوچک‌تر هم امتحان کنید.
 2. یک [روش انتقال](client-flags.md#transport) دیگر: ‎`-doh` یا ‎`-dot` اگر در دسترس‌اند، یا ‎`-tcp` اگر فقط UDP مشکل دارد.
 3. یک [نوع رکورد](resolvers.md#record-types) دیگر، مثلاً ‎`-record-type https`.
-4. یک دامنهٔ دیگر. بعضی شبکه‌ها پیام‌های DNS را که کلمه‌های خاصی در آن‌ها هست، بی‌صدا دور می‌اندازند. پس یک [دامنهٔ](dns-setup.md#dns-zone) خنثی انتخاب کنید. یک سرور می‌تواند [چند دامنه](dns-setup.md#several-domains) داشته باشد.
+4. یک دامنهٔ دیگر. بعضی شبکه‌ها پیام‌های DNS را که کلمه‌های خاصی در آن‌ها هست، بی‌صدا دور می‌اندازند. پس یک [دامنهٔ](dns-setup.md#dns-zone) خنثی انتخاب کنید. یک سرور می‌تواند [چند دامنه](dns-setup.md#several-domains) داشته باشد، و یک کلاینت می‌تواند از آن‌ها [با هم](resolvers.md#several-domains) استفاده کند.
 
 <a id="it-connects-but-no-website-opens"></a>
 

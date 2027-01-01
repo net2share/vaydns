@@ -270,6 +270,9 @@ func (l *link) stay(s *session) (afterReset, error) {
 			log.Warnf("session %08x transport error: %v", s.conn.GetConv(), err)
 			return r.state(err), fmt.Errorf("the connection to the resolver has failed: %w", err)
 		case <-l.resets:
+			if l.outgrown() {
+				return noAnswer, errLongerDomain
+			}
 			if wait := time.Until(r.called.Add(r.interval)); wait <= 0 || r.leaves() {
 				r.begin(false)
 			} else if r.due == nil {
@@ -397,7 +400,7 @@ func (r *resetting) begin(bySilence bool) {
 	r.open()
 }
 
-// leaves returns whether the tunnel has had one resolver so far, but has a list now. See newResolvers.
+// leaves returns whether the tunnel has had one resolver so far, but has a list now. See changed.
 func (r *resetting) leaves() bool {
 	_, isMany := r.link.tr.resolverConn.(*manyConn)
 	return !isMany && r.link.settings.ownMemory().isSet()
@@ -408,7 +411,7 @@ func (r *resetting) open() {
 	r.retry = time.After(r.wait)
 	l := r.link
 	ctx, cancel := context.WithCancel(l.ctx)
-	o := &opening{cancel: cancel, tr: transport{forgedStats: l.tr.forgedStats, isAnswer: l.tr.isAnswer, atOnce: r.leaves()}}
+	o := &opening{cancel: cancel, tr: transport{forgedStats: l.tr.forgedStats, isAnswer: l.tr.isAnswer, atOnce: r.leaves(), from: l.tr.dnsPacketConn.domain}}
 	if len(r.openings) == maxOpenings {
 		r.openings[0].cancel()
 		r.openings = r.openings[1:]

@@ -157,7 +157,7 @@ func TestResolverRPSDoH(t *testing.T) {
 	r := Resolver{ResolverType: ResolverTypeDOH, ResolverAddr: srv.URL, Fingerprints: noFingerprint, RPS: 10}
 	l := &lineTunnel{memory: new(resolverMemory), log: new(lines), answers: make(map[string]int)}
 	l.memory.set([]Resolver{r})
-	conn, err := openMany(t.Context(), l.memory, "t.example.com", connectOptions{window: 256, forgedStats: &ForgedStats{log: l.log}, isAnswer: new(answerFilter)}, false)
+	conn, err := openMany(t.Context(), withDomains(l.memory, lineDomains), lineDomains[0], connectOptions{window: 256, forgedStats: &ForgedStats{log: l.log}, isAnswer: new(answerFilter)}, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -214,7 +214,7 @@ func TestResolverRPSSettings(t *testing.T) {
 	tunnel := &Tunnel{Resolver: r, TunnelServer: TunnelServer{RPS: 50, Addr: dns.Name{[]byte("t"), []byte("example")}}}
 	tunnel.Resolver.RPS = 30
 	tr := transport{resolverConn: newEchoingConn(), forgedStats: new(ForgedStats), isAnswer: new(answerFilter)}
-	tunnel.openDNS(&tr, tunnel.TunnelServer.Addr)
+	tunnel.openDNS(&tr, tunnel.TunnelServer.Addr, nil)
 	defer tr.dnsPacketConn.Close()
 	if n := len(tr.dnsPacketConn.rateLimiter.Load().sent); n != 30 {
 		t.Errorf("the limit is %d, expected 30", n)
@@ -366,11 +366,12 @@ func TestResolverRPSOverTCP(t *testing.T) {
 			ours.RPS = 0 // that of ours would have no effect
 			tunnel.memory.set([]Resolver{{Open: func(ctx context.Context) (net.PacketConn, error) { return ours.PacketConn(ctx) }, RPS: 50}})
 		}
-		tr := transport{forgedStats: new(ForgedStats), isAnswer: new(answerFilter)}
+		withDomains(&tunnel.memory, []dns.Name{domain})
+		tr := transport{forgedStats: new(ForgedStats), isAnswer: new(answerFilter), from: domain}
 		if err := tunnel.openResolver(t.Context(), &tr); err != nil {
 			t.Fatal(err)
 		}
-		tunnel.openDNS(&tr, domain)
+		tunnel.openDNS(&tr, domain, nil)
 		mu.Lock()
 		asked = nil
 		mu.Unlock()
@@ -401,12 +402,13 @@ func TestResolverRPSOverTCP(t *testing.T) {
 	r := Resolver{ResolverType: ResolverTypeTCP, ResolverAddr: addr}
 	tunnel := &Tunnel{TunnelServer: TunnelServer{ClientIDSize: 4, Addr: domain, RPS: 50}}
 	tunnel.memory.set([]Resolver{r})
-	tr := transport{forgedStats: new(ForgedStats), isAnswer: new(answerFilter)}
+	withDomains(&tunnel.memory, []dns.Name{domain})
+	tr := transport{forgedStats: new(ForgedStats), isAnswer: new(answerFilter), from: domain}
 	if err := tunnel.openResolver(t.Context(), &tr); err != nil {
 		t.Fatal(err)
 	}
 	defer tr.resolverConn.Close()
-	tunnel.openDNS(&tr, domain)
+	tunnel.openDNS(&tr, domain, nil)
 	defer tr.dnsPacketConn.Close()
 	many := tr.resolverConn.(*manyConn)
 	many.update()

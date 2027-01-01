@@ -20,7 +20,7 @@
 .Fl udp Ar HOST : Ns Ar PORT
 .Oc
 .Op Fl pubkey Ar HEX | Fl pubkey-file Ar FILENAME
-.Fl domain Ar DOMAIN
+.Fl domain Ar DOMAIN ...
 .Fl listen Ar LOCALADDR : Ns Ar LOCALPORT
 .
 .
@@ -203,6 +203,15 @@ optional trailing newline character.
 .It Fl domain Ar DOMAIN
 Tunnel domain.
 Required.
+It can be given several times if the server, v0.4.0 or later, has all these domains.
+Then the client uses them together, for one session,
+and each resolver is judged for each domain by itself.
+All of them have to lead to the same server and the same tunnel;
+a domain that does not is left out, and the log says so.
+This helps if resolvers have a limit for each registered domain,
+or if one domain is blocked.
+Everybody who can see the queries can see that the domains belong together.
+The longest one decides how much data fits into a query.
 .
 .It Fl listen Ar ADDR
 Local TCP address to listen on for incoming connections.

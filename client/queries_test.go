@@ -124,7 +124,7 @@ func TestQueryFormat(t *testing.T) {
 func openRecorded(server TunnelServer) (*recordingResolver, *transport) {
 	resolver := newRecordingResolver()
 	tr := &transport{resolverConn: resolver, remoteAddr: turbotunnel.DummyAddr{}, isAnswer: new(answerFilter)}
-	(&Tunnel{TunnelServer: server}).openDNS(tr, dns.Name{[]byte("t"), []byte("example")})
+	(&Tunnel{TunnelServer: server}).openDNS(tr, dns.Name{[]byte("t"), []byte("example")}, nil)
 	return resolver, tr
 }
 
@@ -227,7 +227,7 @@ func TestQueueOverflowSetting(t *testing.T) {
 		resolver := blockedResolver{newRecordingResolver(), make(chan struct{})}
 		tunnel := &Tunnel{TunnelServer: TunnelServer{ClientIDSize: 4}, PacketQueueSize: 3, QueueOverflowMode: turbotunnel.QueueOverflowBlock}
 		tr := &transport{resolverConn: resolver, remoteAddr: turbotunnel.DummyAddr{}, isAnswer: new(answerFilter)}
-		tunnel.openDNS(tr, dns.Name{[]byte("t"), []byte("example")})
+		tunnel.openDNS(tr, dns.Name{[]byte("t"), []byte("example")}, nil)
 		packet := []byte("packet")
 		tr.dnsPacketConn.WriteTo(packet, tr.remoteAddr)
 		synctest.Wait() // it has left the queue

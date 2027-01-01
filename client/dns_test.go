@@ -238,7 +238,7 @@ func TestLeave(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	c := newDNSPacketConn(conn, turbotunnel.DummyAddr{}, domain, nil, 0, 0, turbotunnel.WireConfig{ClientIDSize: 4}, nil, 0, 10, "", nil)
+	c := newDNSPacketConn(conn, turbotunnel.DummyAddr{}, domain, nil, nil, 0, 0, turbotunnel.WireConfig{ClientIDSize: 4}, nil, 0, 10, "", nil)
 	defer c.Close()
 	queue := conn.OutgoingQueue(turbotunnel.DummyAddr{})
 	tr, _ := c.currentTransport()
@@ -253,6 +253,6 @@ func TestLeave(t *testing.T) {
 			t.Errorf("after leave %t: %d queries", i > 0, n)
 		}
 		l := &link{settings: &Tunnel{}, tr: transport{dnsPacketConn: c}}
-		l.newResolvers(true)
+		l.changed(true)
 	}
 }
