@@ -59,6 +59,9 @@ const (
 	// recentUse is for how long a session counts like one with an open stream after its last one has closed. While somebody browses, none is
 	// open at times, and the next one can be on its way when the network fails.
 	recentUse = time.Minute
+	// maxKept is up to how many sessions the server keeps the queues of silent clients. New clients
+	// need room for theirs as well.
+	maxKept = 3000
 	// What a session holds (measured): mostly KCP's own tables, the buffers of a stream, and each packet that waits for the client, once in
 	// KCP and once or twice in the queue.
 	sessionMemory = 420 << 10
@@ -651,8 +654,8 @@ type sessionTable struct {
 	// sum of what is in use, and the process has up to twice as much, until the next garbage collection.
 	maxSilentMemory int64
 
-	// queued, if it is not nil, returns how many packets wait for a client, and dropQueued drops them after its last session. They would
-	// only take memory, and hold up sayLost.
+	// queued, if it is not nil, returns how many packets wait for a client, and to ask also keeps the queue. dropQueued drops them after its last
+	// session. They would only take memory, and hold up sayLost.
 	queued     func(id turbotunnel.ClientID) int
 	dropQueued func(id turbotunnel.ClientID)
 }
@@ -831,6 +834,8 @@ func (t *sessionTable) closer(conn *kcp.UDPSession) io.Closer {
 }
 
 // timeOver is called when the timer of a session has run out. If no packets arrive any more, one that is in use waits for longer, once.
+// Meanwhile, it keeps the queue of its client if that has not got all data. On a slow path, KCP soon makes longer pauses than an unused
+// queue stays, and a client that comes back in one would get nothing until its end.
 func (t *sessionTable) timeOver(conn *kcp.UDPSession) {
 	ends := []*kcp.UDPSession{conn}
 	t.mu.Lock()
@@ -840,12 +845,24 @@ func (t *sessionTable) timeOver(conn *kcp.UDPSession) {
 		t.mu.Unlock()
 		return
 	}
+	if timer != nil && !timer.silent.IsZero() {
+		if rest := t.patience - t.maxSilence - time.Since(timer.silent); rest > 0 {
+			if addr, ok := conn.RemoteAddr().(sessionAddr); ok && t.queued != nil {
+				if l := t.line(addr); l != nil && l.HasData() && len(t.open) <= maxKept {
+					t.queued(addr.clientID) // to ask is enough
+				}
+			}
+			timer.Reset(min(rest, t.maxSilence/2))
+			t.mu.Unlock()
+			return
+		}
+	}
 	// The timer runs out earlier than maxSilence after the last packet only when nothing new has arrived for stallTime.
 	if timer != nil && timer.waiting && timer.silent.IsZero() && t.patience > t.maxSilence && time.Since(timer.packet) >= t.maxSilence {
 		if sess, ok := timer.closer.(muxSession); ok && (sess.NumStreams() > 0 || !timer.used.IsZero() && timer.packet.Sub(timer.used) < recentUse) {
 			ends = nil
 			timer.silent, timer.memory = time.Now(), t.memoryOf(conn, sess)
-			timer.Reset(t.patience - t.maxSilence)
+			timer.Reset(min(t.patience-t.maxSilence, t.maxSilence/2))
 			t.silent = append(t.silent, conn)
 			t.silentMemory += timer.memory
 			ends = t.longestSilent(t.silentMemory - t.maxSilentMemory)
