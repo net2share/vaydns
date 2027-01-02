@@ -8,11 +8,17 @@ Replace the program files and start them again. No setting has to change, and v0
 
 **New on the client: several domains for one tunnel,** with a server of v0.4.0 or later. Give `-domain` once for each, see [Several domains](resolvers.md#several-domains). If your command has `-domain` more than once already, check that all of these domains lead to the same server, and that none is below another: older clients used only the last one.
 
+**Better with the new client alone.** The server can stay as it is, if it has v0.4.2:
+
+- **Answers come sooner while something is uploaded.** In our lab, with 100 queries per second, an answer of 3 kB was complete after 0.8 seconds instead of 1.4, and with 10 queries per second, one of 20 kB after 10.5 instead of 14.2.
+- **Fewer queries while nothing answers.** After 20 seconds without an answer, the client sends only about 7 to 15 queries per second to a resolver until the next answer comes. Before, it repeated everything that was waiting, which was about 25 per second in an idle tunnel and 60 during an upload. With several resolvers, it asks up to four at a time, so with four of them an idle tunnel sends about as many queries as before.
+- **With `-tcp` or `-dot`,** the client no longer connects again and again without a pause to a resolver that gives no answers. In some networks, this saves processor time and battery.
+
 ## Updating to v0.4.2
 
 Replace the program files and start them again. No setting has to change, and v0.4.2 works with older versions in both directions. If you come from a version before v0.4.1, read the next sections as well.
 
-**Update the servers first.** Two things get better with the new server alone, for clients of v0.4.1:
+**Update the servers first.** DNSTM v0.9.4 and later versions bring v0.4.2 or later. Two things get better with the new server alone, for clients of v0.4.1:
 
 - **Uploads on very slow paths** get through, for example with `-max-qname-len 61`, or where many packets are lost. Older servers can end the session in the middle of such an upload, although its data still arrives.
 - **Downloads go on after an outage** of up to 2 minutes, also with few queries per second, if the website or program at the other end waits as well. In our lab, with 4 or 5 queries per second and outages of 75 to 110 seconds, they went on at most 4 seconds after the outage had ended. With older servers, some stood still for up to 18 seconds, and others broke off.

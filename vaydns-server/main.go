@@ -489,7 +489,7 @@ func handleStream(ctx context.Context, sessions *sessionTable, stream *smux.Stre
 	return nil
 }
 
-// streamBuffer returns MaxStreamBuffer. Clients since v0.4.2 see in it that the server is v0.3.0 or later: from 256 KiB to less than 1 MiB,
+// streamBuffer returns MaxStreamBuffer. Clients since v0.4.3 see in it that the server is v0.3.0 or later: from 256 KiB to less than 1 MiB,
 // which older ones had.
 func streamBuffer(kcpWindowSize int) int { return min(max(256<<10, 2*150*kcpWindowSize), 1<<20) }
 
