@@ -176,6 +176,7 @@ type manyConn struct {
 	entries   []*entry
 	ways      []*way // of all entries, see arrange
 	lookFrom  int    // the first of ways that may look at the next query
+	inSilence bool   // whether the last query was a question of a silence, see waysToAsk
 	number    int64  // of the next query
 	times     [1024]time.Time
 	busySince time.Time // the first query after the last transferPause
@@ -965,6 +966,16 @@ func (c *manyConn) write(p, poll []byte, packet packetInfo) (int, error) {
 	if first != nil {
 		c.ask(first, queryFor(first), now)
 	}
+	// In a silence, each question goes only to a few. When it is over, all others get the next query as well, or those that are back too would
+	// get nothing for up to lookPause.
+	if c.inSilence && !packet.isQuestion {
+		for _, w := range c.ways {
+			if w != first && w.server != otherServer {
+				w.asked, w.skipped = time.Time{}, lookAfter+1
+			}
+		}
+	}
+	c.inSilence = packet.isQuestion
 	// With many resolvers and many domains, not all of them look at the same query.
 	most, from := max(len(c.entries), len(c.domains)), c.lookFrom
 	for i := range c.ways {

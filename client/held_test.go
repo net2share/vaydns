@@ -598,6 +598,39 @@ func TestDomainsQuestions(t *testing.T) {
 	}
 }
 
+// In a silence, each question goes to one domain of a resolver. When all of them are back, each gets a share again at once, and not only after the
+// usual time between two looks.
+func TestAllDomainsAfterSilence(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		names := []string{"a.example", "b.example", "c.example"}
+		r := &lineResolver{rtt: 50 * time.Millisecond}
+		l, counts := newDomainLine(t, names, r)
+		l.open(t, r)
+		defer l.Close()
+		l.run(20*time.Second, 10*time.Millisecond)
+		for _, name := range names {
+			counts[0].set(name, allLost)
+		}
+		l.run(20*time.Second, 50*time.Millisecond)
+		for range 50 {
+			l.sendFor(true, true, true)
+			time.Sleep(mostHeldPause)
+		}
+		for _, name := range names {
+			counts[0].set(name, nil)
+		}
+		l.sendFor(true, true, true)
+		time.Sleep(mostHeldPause)
+		begin := time.Now()
+		l.run(500*time.Millisecond, 10*time.Millisecond)
+		for _, name := range names {
+			if got := counts[0].count(name, begin); got < 5 {
+				t.Errorf("%s got %d of 50 queries after the silence", name, got)
+			}
+		}
+	})
+}
+
 // A question does not wait in the limit of one resolver: after a long silence, all that comes later would stand behind hundreds of them.
 func TestQuestionsWithResolverLimit(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
