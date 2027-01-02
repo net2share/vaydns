@@ -100,7 +100,7 @@ Where these pages name a flag of the server, such as `-mtu` or `-idle-timeout`, 
 
 Then delete the file, because it contains passwords. Do not change the systemd unit: DNSTM writes it again. The log of the server is in `sudo dnstm tunnel logs -t my-tunnel`.
 
-DNSTM has no setting for several domains in one tunnel, a Unix socket as the upstream, and an `-mtu` below 512 or above 1400.
+To give a tunnel more than one domain, see [Several domains](dns-setup.md#several-domains). DNSTM has no setting for a Unix socket as the upstream, and for an `-mtu` below 512 or above 1400.
 
 ## Move a server to DNSTM
 

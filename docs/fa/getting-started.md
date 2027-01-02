@@ -1,4 +1,4 @@
-<!-- translated from: 0d8a5e5a8d85 -->
+<!-- translated from: 8646b35c561f -->
 # شروع کار
 
 <div dir="rtl">
@@ -142,6 +142,7 @@ ncat -v 127.0.0.1 7000
 | در لینک | برای کلاینت |
 | --- | --- |
 | اسمی که بعد از `dnst://`‎ می‌آید، تا ‎`/`‎ بعدی | ‎`-domain` |
+| `domains` | برای هر کدام از آن‌ها یک ‎`-domain` دیگر، برای کلاینت v0.4.3 یا جدیدتر |
 | `pubkey` و `record-type` و `clientid-size` و `idle-timeout` و `keepalive` | فلگی با همین اسم |
 | `dnstt-compat=true` | ‎`-dnstt-compat`، بدون مقدار |
 | `user` و `password`، یا `pk` برای یک کلید SSH | برای ورود به پروکسی یا SSH، نه برای `vaydns-client` |
