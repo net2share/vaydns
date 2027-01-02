@@ -3,10 +3,14 @@ package client
 import (
 	"bytes"
 	"fmt"
+	"io"
 	"math/rand/v2"
+	"net/http"
+	"net/http/httptest"
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -954,4 +958,108 @@ func ExampleTunnelServer_domains() {
 	}
 	fmt.Println(tunnel.Check())
 	// Output: <nil>
+}
+
+// domainsOverDoH is a DoH resolver. It says after which time there is an answer to a query for a domain, and whether it is good.
+type domainsOverDoH func(domain string) (wait time.Duration, isGood bool)
+
+func (r domainsOverDoH) RoundTrip(req *http.Request) (*http.Response, error) {
+	p, err := io.ReadAll(req.Body)
+	if err != nil {
+		return nil, err
+	}
+	m, err := dns.MessageFromWireFormat(slices.Clone(p))
+	if err != nil {
+		return nil, err
+	}
+	name, what := m.Question[0].Name, ""
+	wait, isGood := r(name[len(name)-2:].String())
+	if !isGood {
+		what = "failed"
+	}
+	select {
+	case <-time.After(wait):
+	case <-req.Context().Done():
+		return nil, req.Context().Err()
+	}
+	w := httptest.NewRecorder()
+	w.Header().Set("Content-Type", "application/dns-message")
+	w.Write(lineAnswer(p, what))
+	resp := w.Result()
+	resp.ProtoMajor, resp.ProtoMinor = 2, 0
+	return resp, nil
+}
+
+// run is like lineTunnel.run with this resolver, until done returns true, but not longer than d. It returns the longest time without a good answer.
+func (r domainsOverDoH) run(t *testing.T, l *lineTunnel, d time.Duration, good *atomic.Int64, done func() bool) (longest time.Duration) {
+	last, n := time.Now(), good.Load()
+	for start := time.Now(); time.Since(start) < d && !done(); {
+		l.run(20*time.Millisecond, 5*time.Millisecond)
+		l.waitForRoom(t.Context().Done(), nil)
+		l.askWith(false, false)
+		if now := good.Load(); now != n {
+			last, n = time.Now(), now
+		}
+		longest = max(longest, time.Since(last))
+	}
+	return longest
+}
+
+// A DoH resolver can hold the queries for a domain without answers for long. The other domains must not wait for their places.
+func TestBlockedDomainsOverDoH(t *testing.T) {
+	const hold = 40 * time.Second
+	never := func() bool { return false }
+	for n := 2; n <= 8; n *= 2 {
+		t.Run(fmt.Sprint(n), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				var isBlocked atomic.Bool
+				var good atomic.Int64
+				l, _ := newDomainLine(t, []string{"a.example", "b.example", "c.example", "d.example", "e.example", "f.example", "g.example", "h.example"}[:n])
+				r := domainsOverDoH(func(domain string) (time.Duration, bool) {
+					if domain != "a.example" && isBlocked.Load() {
+						return hold, false
+					}
+					time.AfterFunc(100*time.Millisecond, func() { good.Add(1) })
+					return 100 * time.Millisecond, true
+				})
+				l.openWith(t, Resolver{ResolverType: ResolverTypeDOH, ResolverAddr: "https://192.0.2.1/dns-query", RoundTripper: r})
+				defer time.Sleep(time.Minute) // until DoH has closed its connections
+				defer l.Close()
+				r.run(t, l, 5*time.Second, &good, never)
+				isBlocked.Store(true)
+				if longest := r.run(t, l, hold, &good, never); longest > 500*time.Millisecond {
+					t.Errorf("no answer through the good domain for %v", longest)
+				}
+			})
+		})
+	}
+}
+
+// When the only domain that works is blocked, and another one comes back that has never worked, the queries that find it out must not wait for the
+// places of the first one either.
+func TestDomainComesBackOverDoH(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const hold = 40 * time.Second
+		start := time.Now()
+		var good, second atomic.Int64
+		l, _ := newDomainLine(t, []string{"a.example", "b.example"})
+		r := domainsOverDoH(func(domain string) (time.Duration, bool) {
+			at := time.Since(start)
+			if domain == "a.example" && at > 5*time.Second || domain == "b.example" && at < 15*time.Second {
+				return hold, false
+			}
+			if domain == "b.example" {
+				second.Add(1)
+			}
+			good.Add(1)
+			return 100 * time.Millisecond, true
+		})
+		l.openWith(t, Resolver{ResolverType: ResolverTypeDOH, ResolverAddr: "https://192.0.2.1/dns-query", RoundTripper: r})
+		defer time.Sleep(time.Minute)
+		defer l.Close()
+		r.run(t, l, time.Minute, &good, func() bool { return second.Load() > 100 })
+		if d := time.Since(start) - 15*time.Second; d > 12*time.Second {
+			t.Errorf("the second domain is in use only after %v", d)
+		}
+	})
 }

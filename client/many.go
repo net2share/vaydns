@@ -770,16 +770,6 @@ func (c *manyConn) hasRoom(w *way, size int, now time.Time) bool {
 		}
 	case *HTTPPacketConn:
 		most = min(most, conn.most())
-		// A request keeps its place until the resolver gives it up, which can take much longer than the client waits. So a domain that gets no
-		// answers must not take all places from the others.
-		if slices.ContainsFunc(w.ways, func(other *way) bool { return other != w && other.works(now) }) && len(w.waiting)+len(w.late) >= max(most*3/4, 1) {
-			return false
-		}
-		if len(w.ways) > 1 {
-			for _, other := range w.ways {
-				most -= len(other.late)
-			}
-		}
 	}
 	waiting := 0
 	for _, w := range w.ways {
@@ -1026,9 +1016,9 @@ func (c *manyConn) fills() bool {
 }
 
 // add puts a query into the queue for send. If that is full, it is lost, as with too many in the queue of a single resolver.
-func (c *wayConn) add(p []byte) {
+func (c *wayConn) add(q *dnsQuery) {
 	select {
-	case c.queries <- p:
+	case c.queries <- q:
 	default:
 	}
 }
@@ -1060,10 +1050,10 @@ func (c *manyConn) ask(w *way, q *dnsQuery, now time.Time) {
 	if wait := w.limiter.reserve(); wait > 0 {
 		a.sent = now.Add(wait)
 		conn := w.conn
-		time.AfterFunc(wait, func() { conn.add(q.p) })
+		time.AfterFunc(wait, func() { conn.add(q) })
 		return
 	}
-	w.conn.add(q.p)
+	w.conn.add(q)
 }
 
 // due returns when the answer is overdue.
@@ -1883,7 +1873,7 @@ func (c *manyConn) run(ctx context.Context, e *entry) {
 		packetConn, addr, err := e.resolver.connect(life, o)
 		stop()
 		if err == nil {
-			conn := &wayConn{PacketConn: packetConn, addr: addr, queries: make(chan []byte, positiveOr(c.o.queueSize, turbotunnel.QueueSize)), closed: make(chan struct{})}
+			conn := &wayConn{PacketConn: packetConn, addr: addr, queries: make(chan *dnsQuery, positiveOr(c.o.queueSize, turbotunnel.QueueSize)), closed: make(chan struct{})}
 			stop := context.AfterFunc(ctx, func() { conn.Close() })
 			c.use(e, conn, nil)
 			go c.send(conn)
@@ -1918,7 +1908,7 @@ func (c *manyConn) run(ctx context.Context, e *entry) {
 type wayConn struct {
 	net.PacketConn
 	addr     net.Addr
-	queries  chan []byte // for send
+	queries  chan *dnsQuery // for send
 	stopping sync.Once
 	closing  sync.Once
 	closed   chan struct{}
@@ -1954,13 +1944,18 @@ func (c *manyConn) send(conn *wayConn) {
 			return
 		case <-passed:
 			c.signal() // there may be room again
-		case p := <-conn.queries:
+		case q := <-conn.queries:
 			select {
 			case <-conn.closed:
 				return
 			default:
 			}
-			_, err := conn.WriteTo(p, conn.addr)
+			addr := conn.addr
+			if doh, ok := conn.PacketConn.(*HTTPPacketConn); ok && c.several.Load() {
+				addr = domainAddr{domain: q.domain.key}
+				doh.openLane(addr)
+			}
+			_, err := conn.WriteTo(q.p, addr)
 			switch {
 			case err == nil:
 			case isNetworkError(err):

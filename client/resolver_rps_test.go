@@ -432,7 +432,7 @@ func TestResolverRPSOfField(t *testing.T) {
 
 // If the connection cannot take a query that has waited for the limit, it is lost, and nobody waits for that.
 func TestResolverRPSFullQueue(t *testing.T) {
-	c := &wayConn{queries: make(chan []byte, 1)}
+	c := &wayConn{queries: make(chan *dnsQuery, 1)}
 	done := make(chan struct{})
 	go func() { c.add(nil); c.add(nil); close(done) }()
 	select {

@@ -440,13 +440,13 @@ type HTTPPacketConn struct {
 	limit *dohLimit
 
 	// conns are the connections to the resolver, and perConn is how many
-	// requests may be under way on each. freed gets a value when one ends.
+	// requests may be under way on each, but see ownPlace.
 	conns     []*dohConn
 	perConn   int
 	http2     bool      // whether the resolver supports HTTP/2
 	busy      time.Time // when the first connection that works last had perConn requests
 	connsLock sync.Mutex
-	freed     chan struct{}
+	lanes     []*dohLane                  // the first one is for DummyAddr
 	taken     chan struct{}               // for waitForRoom
 	limiter   atomic.Pointer[RateLimiter] // of the DNSPacketConn, for the copies of probe
 	ownLimit  atomic.Pointer[RateLimiter] // the same for Resolver.RPS, if there are several resolvers
@@ -483,6 +483,19 @@ type HTTPPacketConn struct {
 	// were placed there by WriteTo, and inserts messages into the incoming
 	// queue to be returned from ReadFrom.
 	*turbotunnel.QueuePacketConn
+}
+
+// dohLane is the queue for an address, and what sendLoop knows about it. If there are several domains, each has one of its own, see ownPlace.
+type dohLane struct {
+	addr     net.Addr
+	underWay atomic.Int32  // requests
+	freed    chan struct{} // gets a value when a request of any lane ends
+}
+
+// domainAddr is the address for WriteTo that stands for the queries for a domain.
+type domainAddr struct {
+	turbotunnel.DummyAddr
+	domain string
 }
 
 // dohConn is a connection to the resolver over HTTP/2. Over HTTP/1.1, the first
@@ -551,7 +564,6 @@ func newHTTPPacketConn(rts []http.RoundTripper, limit *dohLimit, numConns, perCo
 		urlString:       bracketIPv6(limit.urlString),
 		limit:           limit,
 		perConn:         perConn,
-		freed:           make(chan struct{}, 1),
 		taken:           make(chan struct{}, 1),
 		oldConnTime:     10 * time.Second,
 		patience:        time.Duration(answerTimeout.Load()),
@@ -565,16 +577,35 @@ func newHTTPPacketConn(rts []http.RoundTripper, limit *dohLimit, numConns, perCo
 			Timeout:       1 * time.Minute,
 		}})
 	}
-	c.running.Add(1)
-	go c.sendLoop()
+	c.openLane(turbotunnel.DummyAddr{})
 	return c
+}
+
+// openLane makes sure that what WriteTo gets for addr is sent.
+func (c *HTTPPacketConn) openLane(addr net.Addr) {
+	c.connsLock.Lock()
+	defer c.connsLock.Unlock()
+	if slices.ContainsFunc(c.lanes, func(lane *dohLane) bool { return lane.addr == addr }) {
+		return
+	}
+	select {
+	case <-c.Closed(): // Close may wait for running
+		return
+	default:
+	}
+	lane := &dohLane{addr: addr, freed: make(chan struct{}, 1)}
+	c.lanes = append(c.lanes, lane)
+	c.running.Add(1)
+	go c.sendLoop(lane)
 }
 
 // Close closes the queues, and ends attempts to connect, except for those of a copy of
 // http.DefaultTransport that uses its own dialer. The connections are closed when the
 // requests that are under way have ended.
 func (c *HTTPPacketConn) Close() error {
+	c.connsLock.Lock() // for openLane
 	err := c.QueuePacketConn.Close()
+	c.connsLock.Unlock()
 	if c.retired.Load() { // on a dead connection, the last requests would take a minute to fail
 		c.endRequests()
 	}
@@ -751,7 +782,7 @@ func (c *HTTPPacketConn) send(conn *dohConn, p []byte) (int, error) {
 	return resp.ProtoMajor, nil
 }
 
-// most returns how many requests may be under way.
+// most returns how many requests may be under way, but see ownPlace.
 func (c *HTTPPacketConn) most() int {
 	c.connsLock.Lock()
 	defer c.connsLock.Unlock()
@@ -826,6 +857,37 @@ func (c *HTTPPacketConn) next() (next *dohConn, opens bool) {
 		next.underWay++
 	}
 	return next, opens
+}
+
+// ownPlace returns the connection for a request for one of several domains if next has none, or nil. A resolver can hold the requests for a domain
+// without answers for much longer than the client waits, and soon they have all places. So each domain gets one all the same, as long as it has fewer
+// than there are for all together on the connections that work. It is on the one with the latest answer: another one may have died.
+func (c *HTTPPacketConn) ownPlace(lane *dohLane) (conn *dohConn) {
+	now, refused := time.Now(), c.limit.rest() > 0
+	c.connsLock.Lock()
+	defer c.connsLock.Unlock()
+	if lane == c.lanes[0] {
+		return nil
+	}
+	n := 0
+	for _, other := range c.conns {
+		if other.works(now) && (n == 0 || !refused) {
+			if n++; conn == nil || other.last.After(conn.last) {
+				conn = other
+			}
+		}
+	}
+	if conn == nil {
+		conn, n = c.conns[0], 1
+	}
+	if int(lane.underWay.Load()) >= n*c.perConn || !c.limit.mayTry(now) {
+		return nil
+	}
+	if c.waiting.IsZero() {
+		c.waiting = now
+	}
+	conn.underWay++
+	return conn
 }
 
 // silence returns for how long there has been no answer to any request on conns. The caller
@@ -999,17 +1061,32 @@ func (c *HTTPPacketConn) exchange(conn *dohConn, opens bool, p []byte) {
 	}
 	c.closeUnused(conn)
 	c.connsLock.Unlock()
-	select {
-	case c.freed <- struct{}{}:
-	default:
-	}
 }
 
-// sendLoop loops over the contents of the outgoing queue and passes them to
+// exchangeFor is exchange for a request from lane.
+func (c *HTTPPacketConn) exchangeFor(lane *dohLane, conn *dohConn, opens bool, p []byte) {
+	lane.underWay.Add(1)
+	c.running.Add(1)
+	go func() {
+		c.exchange(conn, opens, p)
+		lane.underWay.Add(-1)
+		c.connsLock.Lock()
+		lanes := c.lanes
+		c.connsLock.Unlock()
+		for _, lane := range lanes {
+			select {
+			case lane.freed <- struct{}{}:
+			default:
+			}
+		}
+	}()
+}
+
+// sendLoop loops over the contents of an outgoing queue and passes them to
 // exchange. It drops packets while c.limit.notBefore is in the future.
-func (c *HTTPPacketConn) sendLoop() {
+func (c *HTTPPacketConn) sendLoop(lane *dohLane) {
 	defer c.running.Done()
-	outgoing := c.QueuePacketConn.OutgoingQueue(turbotunnel.DummyAddr{})
+	outgoing := c.QueuePacketConn.OutgoingQueue(lane.addr)
 	closed := c.QueuePacketConn.Closed()
 	for {
 		var p []byte
@@ -1035,23 +1112,25 @@ func (c *HTTPPacketConn) sendLoop() {
 				break // drop it
 			}
 			conn, opens := c.next()
-			if conn != nil {
-				c.running.Add(1)
-				go c.exchange(conn, opens, p)
+			hasRoom := conn != nil
+			if !hasRoom {
+				conn = c.ownPlace(lane)
 			}
-			if attempt := c.probe(conn != nil); attempt != nil {
+			if conn != nil {
+				c.exchangeFor(lane, conn, opens, p)
+			}
+			if attempt := c.probe(hasRoom); attempt != nil {
 				c.limiter.Load().wait(closed) // the copy is one query more
 				c.ownLimit.Load().wait(closed)
 				attempt.underWay++
-				c.running.Add(1)
-				go c.exchange(attempt, false, p)
+				c.exchangeFor(lane, attempt, false, p)
 			}
 			if conn != nil {
 				break
 			}
 			select {
 			case <-closed:
-			case <-c.freed:
+			case <-lane.freed:
 			case <-time.After(c.limit.untilTry(time.Now())): // next also depends on the time
 			}
 		}
