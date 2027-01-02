@@ -123,6 +123,7 @@ DNSTM creates such links. `vaydns-client` does not read them. If the link shows 
 | In the link | For the client |
 | --- | --- |
 | the name after `dnst://`, up to the next `/` | `-domain` |
+| `domains` | one more `-domain` for each of them, for a client with v0.4.3 or later |
 | `pubkey`, `record-type`, `clientid-size`, `idle-timeout`, `keepalive` | the flag with the same name |
 | `dnstt-compat=true` | `-dnstt-compat`, without a value |
 | `user`, `password`, or `pk` for an SSH key | the login of the proxy or of SSH, not for `vaydns-client` |
