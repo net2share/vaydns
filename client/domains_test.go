@@ -1063,3 +1063,33 @@ func TestDomainComesBackOverDoH(t *testing.T) {
 		}
 	})
 }
+
+// If only one domain stays in the list, its queries must not wait for the places that the others still have.
+func TestLastDomainOverDoH(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const hold = 40 * time.Second
+		var isBlocked atomic.Bool
+		var good atomic.Int64
+		never := func() bool { return false }
+		l, _ := newDomainLine(t, []string{"a.example", "b.example", "c.example", "d.example", "e.example", "f.example", "g.example", "h.example"})
+		r := domainsOverDoH(func(domain string) (time.Duration, bool) {
+			if domain != "a.example" && isBlocked.Load() {
+				return hold, false
+			}
+			time.AfterFunc(100*time.Millisecond, func() { good.Add(1) })
+			return 100 * time.Millisecond, true
+		})
+		l.openWith(t, Resolver{ResolverType: ResolverTypeDOH, ResolverAddr: "https://192.0.2.1/dns-query", RoundTripper: r})
+		defer time.Sleep(time.Minute) // until DoH has closed its connections
+		defer l.Close()
+		r.run(t, l, 5*time.Second, &good, never)
+		isBlocked.Store(true)
+		r.run(t, l, time.Second, &good, never)
+		for _, c := range l.memory.changeDomains(namesOf(t, "a.example")) {
+			c.update()
+		}
+		if longest := r.run(t, l, hold/2, &good, never); longest > 500*time.Millisecond {
+			t.Errorf("no answer through the last domain for %v", longest)
+		}
+	})
+}

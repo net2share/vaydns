@@ -58,7 +58,7 @@ const (
 // that, and after an attempt twice as long as before it, but not longer than answerTimeout.
 // If the new connection cannot be opened, it tries again after retryProbeTime.
 //
-// A mistake costs only a TLS handshake: the attempt gets a copy of one message, and the old
+// A mistake costs only a TLS handshake: the attempt gets a copy of one message for each domain, and the old
 // connections are used as before until it has an answer and they still have none. So it does
 // no harm if a firewall lets no new connections through.
 const (
@@ -488,8 +488,9 @@ type HTTPPacketConn struct {
 // dohLane is the queue for an address, and what sendLoop knows about it. If there are several domains, each has one of its own, see ownPlace.
 type dohLane struct {
 	addr     net.Addr
-	underWay atomic.Int32  // requests
-	freed    chan struct{} // gets a value when a request of any lane ends
+	underWay map[*dohConn]int // requests; connsLock protects it
+	freed    chan struct{}    // gets a value when a request of any lane ends
+	probing  *dohConn         // the last HTTPPacketConn.probing that has got a request of this lane; connsLock protects it
 }
 
 // domainAddr is the address for WriteTo that stands for the queries for a domain.
@@ -593,7 +594,7 @@ func (c *HTTPPacketConn) openLane(addr net.Addr) {
 		return
 	default:
 	}
-	lane := &dohLane{addr: addr, freed: make(chan struct{}, 1)}
+	lane := &dohLane{addr: addr, underWay: make(map[*dohConn]int), freed: make(chan struct{}, 1)}
 	c.lanes = append(c.lanes, lane)
 	c.running.Add(1)
 	go c.sendLoop(lane)
@@ -861,26 +862,30 @@ func (c *HTTPPacketConn) next() (next *dohConn, opens bool) {
 
 // ownPlace returns the connection for a request for one of several domains if next has none, or nil. A resolver can hold the requests for a domain
 // without answers for much longer than the client waits, and soon they have all places. So each domain gets one all the same, as long as it has fewer
-// than there are for all together on the connections that work. It is on the one with the latest answer: another one may have died.
+// on the connections that work than there are for all together. It is on the one with the latest answer: another one may have died.
 func (c *HTTPPacketConn) ownPlace(lane *dohLane) (conn *dohConn) {
 	now, refused := time.Now(), c.limit.rest() > 0
 	c.connsLock.Lock()
 	defer c.connsLock.Unlock()
-	if lane == c.lanes[0] {
+	if len(c.lanes) == 1 { // next has looked at all that there is
 		return nil
 	}
-	n := 0
+	n, underWay := 0, 0
 	for _, other := range c.conns {
-		if other.works(now) && (n == 0 || !refused) {
+		if !other.works(now) {
+			continue
+		}
+		underWay += lane.underWay[other]
+		if n == 0 || !refused {
 			if n++; conn == nil || other.last.After(conn.last) {
 				conn = other
 			}
 		}
 	}
 	if conn == nil {
-		conn, n = c.conns[0], 1
+		conn, n, underWay = c.conns[0], 1, lane.underWay[c.conns[0]]
 	}
-	if int(lane.underWay.Load()) >= n*c.perConn || !c.limit.mayTry(now) {
+	if underWay >= n*c.perConn || !c.limit.mayTry(now) {
 		return nil
 	}
 	if c.waiting.IsZero() {
@@ -900,13 +905,14 @@ func (c *HTTPPacketConn) silence(now time.Time) time.Duration {
 }
 
 // probe returns a new connection for a copy of the next request if some of conns seem to have
-// died, or nil. sent is whether one of conns has got the request. The new one takes the place
+// died, or nil. hasRoom is whether next had a connection for the request. The copy counts as under way on the new one from then on. That takes the place
 // of what has died when it has an answer first, see answered. Until then, conns are used as
 // before.
 //
-// When conns give no answer at all, all seem to have died. Otherwise, that is the case for one
+// When conns give no answer at all, all seem to have died. The resolver may hold the first copy because its domain is blocked, so the new one
+// gets one from each lane. Otherwise, that is the case for one
 // that has no room for the request and has given no answer for answerTimeout.
-func (c *HTTPPacketConn) probe(sent bool) *dohConn {
+func (c *HTTPPacketConn) probe(lane *dohLane, hasRoom bool) *dohConn {
 	now := time.Now()
 	refused, sincePause := c.limit.rest() > 0, c.limit.sincePause(now)
 	warning, silence := "", time.Duration(0)
@@ -921,6 +927,14 @@ func (c *HTTPPacketConn) probe(sent bool) *dohConn {
 		return nil
 	}
 	silence = min(c.silence(now), sincePause)
+	if c.probing != nil && c.probing != lane.probing && silence >= minPatience {
+		if !hasRoom && !c.limit.mayTry(now) {
+			return nil
+		}
+		lane.probing = c.probing
+		c.probing.underWay++
+		return c.probing
+	}
 	since, wait := silence, c.patience
 	if !c.probed.Before(c.waiting) { // not the first attempt
 		since = min(silence, now.Sub(c.probed))
@@ -929,10 +943,12 @@ func (c *HTTPPacketConn) probe(sent bool) *dohConn {
 		}
 	}
 	if since >= wait {
-		if !sent && !c.limit.mayTry(now) {
+		if !hasRoom && !c.limit.mayTry(now) {
 			return nil
 		}
 		c.probing, c.probed = c.newConn(c.conns[0]), now
+		lane.probing = c.probing
+		c.probing.underWay++
 		c.patience = min(2*c.patience, time.Duration(answerTimeout.Load()))
 		if now.Sub(c.warned) >= errorLogInterval {
 			c.warned = now
@@ -940,7 +956,7 @@ func (c *HTTPPacketConn) probe(sent bool) *dohConn {
 		}
 		return c.probing
 	}
-	if sent || !c.http2 || refused || silence >= minPatience {
+	if hasRoom || !c.http2 || refused || silence >= minPatience {
 		return nil
 	}
 	for _, conn := range c.conns {
@@ -955,6 +971,7 @@ func (c *HTTPPacketConn) probe(sent bool) *dohConn {
 		conn.failed = now // no other attempt for some time
 		attempt := c.newConn(conn)
 		attempt.instead = conn
+		attempt.underWay++
 		return attempt
 	}
 	return nil
@@ -1065,12 +1082,16 @@ func (c *HTTPPacketConn) exchange(conn *dohConn, opens bool, p []byte) {
 
 // exchangeFor is exchange for a request from lane.
 func (c *HTTPPacketConn) exchangeFor(lane *dohLane, conn *dohConn, opens bool, p []byte) {
-	lane.underWay.Add(1)
+	c.connsLock.Lock()
+	lane.underWay[conn]++
+	c.connsLock.Unlock()
 	c.running.Add(1)
 	go func() {
 		c.exchange(conn, opens, p)
-		lane.underWay.Add(-1)
 		c.connsLock.Lock()
+		if lane.underWay[conn]--; lane.underWay[conn] == 0 {
+			delete(lane.underWay, conn)
+		}
 		lanes := c.lanes
 		c.connsLock.Unlock()
 		for _, lane := range lanes {
@@ -1119,10 +1140,9 @@ func (c *HTTPPacketConn) sendLoop(lane *dohLane) {
 			if conn != nil {
 				c.exchangeFor(lane, conn, opens, p)
 			}
-			if attempt := c.probe(hasRoom); attempt != nil {
+			if attempt := c.probe(lane, hasRoom); attempt != nil {
 				c.limiter.Load().wait(closed) // the copy is one query more
 				c.ownLimit.Load().wait(closed)
-				attempt.underWay++
 				c.exchangeFor(lane, attempt, false, p)
 			}
 			if conn != nil {

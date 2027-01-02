@@ -2,9 +2,11 @@ package client
 
 import (
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -543,4 +545,66 @@ func TestDoHSilentTransportOfProgram(t *testing.T) {
 			}
 		})
 	}
+}
+
+// When all connections have died while the resolver holds the requests for a blocked domain, one of those may be the first on the new connection.
+// That must not hide that it works.
+func TestDoHSilentWithBlockedDomain(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var areDead atomic.Bool
+		var mu sync.Mutex
+		var last time.Time // the last answer
+		var longest time.Duration
+		newTransport := func() http.RoundTripper {
+			isOld := !areDead.Load()
+			return roundTripFunc(func(req *http.Request) (*http.Response, error) {
+				p, err := io.ReadAll(req.Body)
+				if err != nil {
+					return nil, err
+				}
+				time.Sleep(100 * time.Millisecond)
+				if string(p) == "blocked" || isOld && areDead.Load() {
+					<-req.Context().Done()
+					return nil, req.Context().Err()
+				}
+				mu.Lock()
+				longest, last = max(longest, time.Since(last)), time.Now()
+				mu.Unlock()
+				w := httptest.NewRecorder()
+				answer(w)
+				resp := w.Result()
+				resp.ProtoMajor, resp.ProtoMinor = 2, 0
+				return resp, nil
+			})
+		}
+		var rts []http.RoundTripper
+		for range numDoHConns {
+			rts = append(rts, newTransport())
+		}
+		c := newHTTPPacketConn(rts, new(dohLimit), numDoHConns, requestsPerConn, 100, turbotunnel.QueueOverflowDrop)
+		c.newTransport = newTransport
+		good, blocked := domainAddr{domain: "a.example"}, domainAddr{domain: "b.example"}
+		c.openLane(good)
+		c.openLane(blocked)
+		last = time.Now()
+		for i := range 30 * 20 {
+			if i == 5*20 {
+				areDead.Store(true)
+			}
+			if i%14 == 0 {
+				c.WriteTo([]byte("good"), good)
+			} else if i > 8*20 && i%4 == 1 { // so that it is the first one after the patience, and finds a place
+				c.WriteTo([]byte("blocked"), blocked)
+			}
+			time.Sleep(50 * time.Millisecond)
+		}
+		mu.Lock()
+		if longest = max(longest, time.Since(last)); longest > 6*time.Second {
+			t.Errorf("no answer for %v", longest)
+		}
+		mu.Unlock()
+		c.retire()
+		c.Close()
+		time.Sleep(time.Minute)
+	})
 }

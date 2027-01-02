@@ -456,7 +456,7 @@ func TestDoHOwnPlace(t *testing.T) {
 		name     string
 		conns    [4]connState
 		refused  bool
-		underWay int32 // for the domain
+		underWay int // for the domain
 		place    int
 	}{
 		{"the others have all places", all, false, 0, 2},
@@ -472,10 +472,8 @@ func TestDoHOwnPlace(t *testing.T) {
 		c := connsInState(test.conns, true, test.refused)
 		c.waiting = time.Time{}
 		c.openLane(domainAddr{domain: "a.example"})
-		if c.ownPlace(c.lanes[0]) != nil {
-			t.Errorf("%s: a place for queries without a domain", test.name)
-		}
-		c.lanes[1].underWay.Store(test.underWay)
+		c.lanes[1].underWay[c.conns[0]] = test.underWay
+		c.lanes[1].underWay[new(dohConn)] = 100 // on one that has died
 		conn := c.ownPlace(c.lanes[1])
 		if place := slices.Index(c.conns, conn); place != test.place {
 			t.Errorf("%s: connection %d, expected %d", test.name, place, test.place)
@@ -483,7 +481,7 @@ func TestDoHOwnPlace(t *testing.T) {
 			t.Errorf("%s: the request is not counted", test.name)
 		}
 		c.limit.refusing, c.limit.tried = true, time.Now()
-		c.lanes[1].underWay.Store(0)
+		delete(c.lanes[1].underWay, c.conns[0])
 		if c.ownPlace(c.lanes[1]) != nil {
 			t.Errorf("%s: another request after a pause does not wait", test.name)
 		}
@@ -525,11 +523,11 @@ func TestDoHProbeOne(t *testing.T) {
 		}
 		c.conns[0].broken = strings.HasSuffix(test.name, "has failed")
 		c.conns[1].broken = strings.HasPrefix(test.name, "one has died")
-		if conn := c.probe(true); conn != nil {
+		if conn := c.probe(c.lanes[0], true); conn != nil {
 			t.Errorf("%s: an attempt although a connection has room", test.name)
 		}
 		instead := none
-		if conn := c.probe(false); conn != nil {
+		if conn := c.probe(c.lanes[0], false); conn != nil {
 			instead = slices.Index(c.conns, conn.instead)
 		}
 		if instead != test.instead {
@@ -588,10 +586,17 @@ func TestDoHProbe(t *testing.T) {
 		c.waiting, c.patience, c.probed = ago(test.silence), test.patience, ago(test.probed)
 		if test.probing {
 			c.probing = new(dohConn)
+			c.lanes[0].probing = c.probing
 		}
-		conn := c.probe(test.sent)
+		conn := c.probe(c.lanes[0], test.sent)
 		if (conn != nil) != test.probe || c.patience != test.next || conn != nil && (c.probing != conn || conn.instead != nil || slices.Contains(c.conns, conn)) {
 			t.Errorf("%s: an attempt %v, then a patience of %v; expected %v, %v", test.name, conn != nil, c.patience, test.probe, test.next)
+		}
+		if attempt := c.probing; attempt != nil { // one request for each domain
+			other := new(dohLane)
+			if c.probe(other, true) != attempt || c.probe(other, true) != nil {
+				t.Errorf("%s: the attempt does not get one request of another domain", test.name)
+			}
 		}
 		c.Close()
 	}
