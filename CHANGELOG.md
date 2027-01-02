@@ -1,5 +1,19 @@
 # Changelog
 
+## [0.4.3](https://github.com/net2share/vaydns/compare/v0.4.2...v0.4.3) (2027-01-02)
+
+
+### Features
+
+* **client:** several domains at the same time ([#328](https://github.com/net2share/vaydns/issues/328)) ([bbda4d0](https://github.com/net2share/vaydns/commit/bbda4d0011da8c955b2f29d048db907c022e45aa))
+
+
+### Bug Fixes
+
+* **client:** always pause between TCP and DoT connections without an answer ([#332](https://github.com/net2share/vaydns/issues/332)) ([b414e9a](https://github.com/net2share/vaydns/commit/b414e9a52bad54984bcf770041967eb5cfb51e20))
+* **client:** fewer queries while nothing answers ([#335](https://github.com/net2share/vaydns/issues/335)) ([530bc76](https://github.com/net2share/vaydns/commit/530bc76c966db1d1d2b0df40fea7ebbed17fbe2c))
+* do not hold back answers beside an upload ([#334](https://github.com/net2share/vaydns/issues/334)) ([525501c](https://github.com/net2share/vaydns/commit/525501cc7d248bbfab9cb8a0313451adac5707da))
+
 ## [0.4.2](https://github.com/net2share/vaydns/compare/v0.4.1...v0.4.2) (2027-01-02)
 
 
