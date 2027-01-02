@@ -30,7 +30,7 @@ Update the servers first, and then the clients as well, because only both togeth
 | a server with many clients and little memory | After an outage, it can need more memory for up to 2 minutes. Normally, there is nothing to set, see [Memory](server-flags.md#memory). |
 | scripts that look at the exit code | Wrong settings end with [78](server-flags.md#exit-codes) now, not with 1 or 2. |
 | a program with the client library | After 20 seconds of silence, `OnState` gets `StateDisconnected` with a [`*client.SilentError`](client-library.md#states). The session still waits then: do not close its connections. |
-| a server that DNSTM runs | Wait for [DNSTM](https://github.com/net2share/dnstm/releases) v0.9.3, which brings v0.4.1, and then run `sudo dnstm update --force` on the server. Update the clients after that. |
+| a server that DNSTM runs | [DNSTM](https://github.com/net2share/dnstm/releases) v0.9.3 and later versions bring v0.4.1 or later. Run `sudo dnstm update --force` on the server, and update the clients after that. |
 
 Before you replace the server, you can run the new `vaydns-server` with `-check` and your flags. It says whether your settings are right, and the old server can go on running, see [Checking the settings](server-flags.md#checking-the-settings).
 
@@ -62,11 +62,11 @@ Update servers first, then clients. Old and new versions work together, except w
 
 ## Moving to v0.5
 
-**v0.4 is nearly complete.** One more release will bring several domains for one tunnel. After that, it gets no new features, but still security fixes until v0.5 is out.
+**v0.4 is nearly complete.** One more release will bring several domains for one tunnel. After that, it gets no new features, but still fixes for serious security problems, as long as DNSTM uses it.
 
 **v0.5 is a fresh start:** a new message format, a new handshake with a key for each client, and real UDP for calls. It does not understand v0.4, so servers and clients have to be updated together.
 
-- **If your server runs DNSTM 0.x:** stay with v0.4, also on your own device. DNSTM moves to v0.5 with its version 1.0. Until then, do not give your users a client with v0.5: it cannot connect to your server.
+- **If your server runs DNSTM:** stay with v0.4, also on your own device. Do not give your users a client with v0.5: it cannot connect to your server.
 - **If you build on the client library:** everything that is marked as deprecated goes away in v0.5, see [what to use instead](client-library.md#from-the-old-functions-to-the-new-ones).
 
 The new message format takes the place of two old ones, ours and that of dnstt. With only one, we can make it harder to filter. If you run your server without DNSTM, update both sides at the same time, or run two servers for a while:
