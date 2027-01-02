@@ -1,5 +1,22 @@
 # Changelog
 
+## [0.4.2](https://github.com/net2share/vaydns/compare/v0.4.1...v0.4.2) (2027-01-02)
+
+
+### Features
+
+* deprecate -kcp-window-size, the default is best ([#320](https://github.com/net2share/vaydns/issues/320)) ([b157f5d](https://github.com/net2share/vaydns/commit/b157f5d70f64702fea983001133960f086958331))
+* deprecate the queue settings and what else goes away in v0.5 ([#324](https://github.com/net2share/vaydns/issues/324)) ([b097dca](https://github.com/net2share/vaydns/commit/b097dcaa18c974e1d7eaa0d3d73068f62fd35a01))
+
+
+### Bug Fixes
+
+* **client:** a random TLS fingerprint always has a modern cipher suite ([#314](https://github.com/net2share/vaydns/issues/314)) ([a801ca8](https://github.com/net2share/vaydns/commit/a801ca8cd8b9a563e2d9eacb30da5866875c5217))
+* **server:** a download goes on within seconds when its client is back after an outage ([#325](https://github.com/net2share/vaydns/issues/325)) ([ac68f95](https://github.com/net2share/vaydns/commit/ac68f9510bb59e7f01c176b55a40ad0c89d1003d))
+* **server:** far fewer downloads on slow paths end after an outage ([#321](https://github.com/net2share/vaydns/issues/321)) ([e2e58c5](https://github.com/net2share/vaydns/commit/e2e58c5231ca01d85b1b20bcc0ed20a581662d1f))
+* **server:** uploads on very slow paths get through ([#323](https://github.com/net2share/vaydns/issues/323)) ([6432dc8](https://github.com/net2share/vaydns/commit/6432dc80a045fa80e7388ce7aee7c76148414970))
+* **smux:** keep the order of a stream after a cancelled write ([#313](https://github.com/net2share/vaydns/issues/313)) ([d7b1337](https://github.com/net2share/vaydns/commit/d7b133707cf542666239653d48dd734bede2ed12))
+
 ## [0.4.1](https://github.com/net2share/vaydns/compare/v0.4.0...v0.4.1) (2027-01-01)
 
 
