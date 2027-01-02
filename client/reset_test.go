@@ -590,6 +590,7 @@ func TestForgotten(t *testing.T) {
 // server still has the session.
 func TestCheckSilence(t *testing.T) {
 	s, _ := echoSession(t)
+	server := sessionWithBuffer(t, 256<<10)
 	synctest.Test(t, func(t *testing.T) {
 		var got []error
 		tunnel := withSettings(&Tunnel{OnState: func(_ State, err error) { got = append(got, err) }})
@@ -598,6 +599,7 @@ func TestCheckSilence(t *testing.T) {
 		defer l.cancel(nil)
 		live := newLiveness()
 		live.quiet = time.Second
+		live.sess.Store(server)
 		s.live = live
 		r := &resetting{link: l, s: s, lookAt: time.Now()}
 		check := func(what string, next time.Duration, states int) {
@@ -622,11 +624,29 @@ func TestCheckSilence(t *testing.T) {
 		time.Sleep(tunnel.silentTime())
 		r.lookAt = time.Now()
 		check("the session does not wait any more", silencePace, 1)
+		live.returns.times = 0
+		live.answered()
+		r.reported, r.probe = time.Now(), make(chan time.Time)
+		time.Sleep(tunnel.silentTime())
+		r.lookAt = time.Now()
+		check("still no answer", silencePace, 2)
+		if live.held.Load() == nil {
+			t.Error("in a long silence, nothing is held back")
+		}
+		live.answered()
+		if live.held.Load() != nil {
+			t.Error("after an answer, data is still held back")
+		}
+		r.lookAt = time.Now()
+		check("after this answer", silencePace, 2)
+		if live.held.Load() != nil {
+			t.Error("data is held back although there was an answer")
+		}
 		live.wait.Store(0)
 		if d := live.waitsFor(); d != time.Minute {
 			t.Errorf("while no program takes its data, the session waits for %v", d)
 		}
-		if len(got) == 1 && got[0] != nil {
+		if len(got) > 0 && got[0] != nil {
 			t.Errorf("the state has the error %v", got[0])
 		}
 	})

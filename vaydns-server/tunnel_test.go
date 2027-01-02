@@ -64,6 +64,10 @@ func goRun(t *testing.T, conn io.Closer, run func()) {
 }
 
 func startServerWith(t *testing.T, privkey []byte, idleTimeout time.Duration, serve func(net.Conn)) (resolverAddr string) {
+	return startServerWithWindow(t, privkey, idleTimeout, 100, serve)
+}
+
+func startServerWithWindow(t *testing.T, privkey []byte, idleTimeout time.Duration, window int, serve func(net.Conn), configure ...func(*sessionTable)) (resolverAddr string) {
 	upstream, upstreamAddr := listenUpstream(t)
 	go func() {
 		for {
@@ -87,7 +91,7 @@ func startServerWith(t *testing.T, privkey []byte, idleTimeout time.Duration, se
 	}
 	goRun(t, dnsConn, func() {
 		run(privkey, oneDomain(domain), upstreamAddr, dnsConn, nil, nil, idleTimeout, min(defaultKeepAlive, idleTimeout/5),
-			100, 100, turbotunnel.QueueOverflowDrop, turbotunnel.WireConfig{})
+			window, window, turbotunnel.QueueOverflowDrop, turbotunnel.WireConfig{}, configure...)
 	})
 	return dnsConn.LocalAddr().String()
 }

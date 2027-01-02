@@ -312,7 +312,10 @@ func (l *lineTunnel) askWith(long, hasData bool) {
 }
 
 // send is the same without waiting.
-func (l *lineTunnel) send(long, hasData bool) {
+func (l *lineTunnel) send(long, hasData bool) { l.sendFor(long, hasData, false) }
+
+// sendFor is like send. isQuestion is whether it is a question of a silence.
+func (l *lineTunnel) sendFor(long, hasData, isQuestion bool) {
 	l.number++
 	label := fmt.Sprintf("q%d", l.number)
 	name := append(dns.Name{[]byte(label)}, longestOf(l.domains)...)
@@ -327,7 +330,7 @@ func (l *lineTunnel) send(long, hasData bool) {
 	if binary.BigEndian.Uint16(p) != uint16(l.number) {
 		panic("the ID is not at the beginning")
 	}
-	l.writeQuery(p, hasData)
+	l.write(p, nil, packetInfo{hasData: hasData, isQuestion: isQuestion})
 }
 
 // run sends queries for some time, with this pause, as far as there is room.
@@ -836,6 +839,90 @@ func TestManyResolversOutage(t *testing.T) {
 		}
 		if n := l.log.count("does not answer"); n > 0 {
 			t.Errorf("a resolver had to rest: %q", l.log.text)
+		}
+	})
+}
+
+// In a silence of all resolvers, there are only a few questions, and any resolver can be the one that comes back. If each question went to only
+// one of them, the others would wait for lookAfter queries. So each goes to several, and with a long list, each has its turn.
+func TestManyResolversQuestions(t *testing.T) {
+	const pause = mostHeldPause
+	for _, n := range []int{1, 2, 4, 9} {
+		for back := range n {
+			synctest.Test(t, func(t *testing.T) {
+				var all []*lineResolver
+				for i := range n {
+					all = append(all, &lineResolver{rtt: time.Duration(50+i) * time.Millisecond})
+				}
+				l := newLine(t, all...)
+				defer l.Close()
+				l.run(20*time.Second, 5*time.Millisecond)
+				for _, r := range all {
+					r.set(lost)
+				}
+				l.run(20*time.Second, 15*time.Millisecond)
+				ask := func() {
+					l.sendFor(true, true, true)
+					time.Sleep(pause)
+				}
+				begin, sum := time.Now(), 0
+				for range 60 + back {
+					ask()
+				}
+				for i, r := range all {
+					got := r.count(begin)
+					if sum += got; got > 60+back {
+						t.Errorf("of %d resolvers, number %d got %d queries for %d questions", n, i, got, 60+back)
+					}
+				}
+				if most := (60 + back) * min(n, 1+questionCopies); sum > most+2*n { // and a few repeats
+					t.Errorf("%d resolvers got %d queries for %d questions", n, sum, 60+back)
+				}
+				answers := func() int {
+					l.mu.Lock()
+					defer l.mu.Unlock()
+					return len(l.answers)
+				}
+				before := answers()
+				all[back].set(nil)
+				asked := 0
+				for ; answers() == before && asked < 100; asked++ {
+					ask()
+				}
+				if most := (n + questionCopies) / (1 + questionCopies); asked > most {
+					t.Errorf("of %d resolvers, number %d has answered only after %d questions", n, back, asked)
+				}
+			})
+		}
+	}
+}
+
+// A resolver without a connection does not take the place of one that can get the question.
+func TestManyResolversQuestionsClosed(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		open := []*lineResolver{{rtt: 50 * time.Millisecond}, {rtt: 51 * time.Millisecond}}
+		list := []Resolver{open[0].resolver(), open[1].resolver()}
+		for range questionCopies {
+			list = append(list, Resolver{Open: func(context.Context) (net.PacketConn, error) { return nil, errors.New("no connection") }})
+		}
+		l := &lineTunnel{memory: new(resolverMemory), log: new(lines), answers: make(map[string]int)}
+		l.openWith(t, list...)
+		defer l.Close()
+		l.run(20*time.Second, 5*time.Millisecond)
+		for _, r := range open {
+			r.set(lost)
+		}
+		l.run(20*time.Second, 15*time.Millisecond)
+		begin := time.Now()
+		const questions = 10
+		for range questions {
+			l.sendFor(true, true, true)
+			time.Sleep(mostHeldPause)
+		}
+		for i, r := range open {
+			if n := r.count(begin); n < questions {
+				t.Errorf("resolver %d got %d of %d questions", i, n, questions)
+			}
 		}
 	})
 }

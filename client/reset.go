@@ -36,6 +36,15 @@ const (
 	probeInterval     = 500 * time.Millisecond
 	slowProbeInterval = 2 * time.Second
 	probeTime         = 3 * time.Second
+	// The same while everything else is held back, see liveness.heldPause.
+	leastHeldPause = time.Second / 10
+	mostHeldPause  = time.Second / 5
+	// wantedPause is the shortest time between two questions that go at once because a program wants something, see liveness.isWanted.
+	wantedPause = time.Second
+	// emptyQuestion is behind which of these questions one without data goes, every third one. If something on the path drops just these
+	// data, the other question still gets an answer, and then the session notices it, see stuck. It also fetches the confirmation of the
+	// data: the server answers the first one with what waits there already.
+	emptyQuestion = 3
 	// The server has forgotten the session if this many answers have come over the new
 	// connection after the first one, but none for the session, and at least this time
 	// after it. That is a bit less than three times probeInterval, so some questions or
@@ -225,6 +234,9 @@ type resetting struct {
 	first    int64     // l.answers() when there was the first one
 	firstAt  time.Time // when that was
 	seen     int64     // l.answers() when retry was set
+	asked    int       // how many questions there were while data was held back
+	wantedAt time.Time // when one of them went at once because a program waits
+	isWanted bool      // whether the next one does
 
 	// See checkSilence.
 	look      <-chan time.Time
@@ -290,6 +302,8 @@ func (l *link) stay(s *session) (afterReset, error) {
 			}
 		case o := <-r.opened:
 			r.use(o)
+		case <-s.live.waiting:
+			r.wanted()
 		case <-r.probe:
 			if r.forgotten() {
 				return serverAnswers, errLost
@@ -342,7 +356,8 @@ func (r *resetting) checkSilence() time.Duration {
 		t.logger().Infof("session %08x goes on: the server answers again", r.s.conn.GetConv())
 		r.reported = time.Time{}
 		return limit - silent
-	case silent < limit:
+	case silent < limit: // saves needless work: holdBack would begin and end at once
+		return silencePace
 	case now.Sub(r.lookAt) > time.Second: // the computer was asleep, and what has arrived is not read yet
 		return resumeTime
 	case r.reported.IsZero() && live.waitsFor() == 0: // it ends now, see waitTime
@@ -354,6 +369,13 @@ func (r *resetting) checkSilence() time.Duration {
 		r.link.states.add(&r.link.source, StateDisconnected, t.silentError(path, live))
 		path.reset()
 		r.reported = now
+	case r.retry == nil && live.isNewServer(): // one answer has ended the questions, but not the silence
+		r.begin(true)
+	}
+	if r.probe != nil && live.isNewServer() {
+		live.holdBack(limit)
+	} else { // also if nobody asks: the new connection to the resolver is not open yet, or does not open at all
+		live.release()
 	}
 	return silencePace
 }
@@ -510,13 +532,30 @@ func (r *resetting) retire(tr transport) {
 
 // ask sends something that the server has to answer if it still has the session.
 func (r *resetting) ask() {
-	interval := probeInterval
-	if time.Since(r.replaced) >= probeTime {
+	interval, withEmpty := probeInterval, false
+	p := r.s.live.again()
+	if r.s.live.held.Load() != nil { // nothing but these questions can end the silence
+		interval = r.s.live.heldPause()
+		r.asked++
+		p = r.s.live.question()
+		withEmpty = r.asked%emptyQuestion == 0 || r.isWanted
+	} else if time.Since(r.replaced) >= probeTime {
 		interval = slowProbeInterval
 	}
 	r.probe = time.After(interval)
-	if p := r.s.live.again(); p != nil {
+	if p != nil {
 		r.link.tr.dnsPacketConn.sendFirst(p)
+	}
+	if r.isWanted = false; withEmpty {
+		r.link.tr.dnsPacketConn.sendFirst([]byte{})
+	}
+}
+
+// wanted lets the next question go at once if data is held back, because a program waits. That happens at most once each wantedPause.
+// Otherwise, many programs that try to connect would bring back the queries that holdBack saves.
+func (r *resetting) wanted() {
+	if r.probe != nil && r.s.live.held.Load() != nil && time.Since(r.wantedAt) >= wantedPause {
+		r.wantedAt, r.isWanted, r.probe = time.Now(), true, time.After(0)
 	}
 }
 

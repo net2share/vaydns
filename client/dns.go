@@ -10,6 +10,7 @@ import (
 	"io"
 	"math"
 	"net"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -315,7 +316,7 @@ type DNSPacketConn struct {
 	// sendLoop also does its own polling according to a time schedule.
 	pollChan chan struct{}
 	drops    bool // whether a packet of KCP is lost when the queue is full
-	// urgent has a packet that sendLoop sends before all others.
+	// urgent has a packet that sendLoop sends before all others, or up to two in a long silence.
 	urgent chan []byte
 	// acksWait gets a value when there are acknowledgements in the ackList of live.
 	acksWait chan struct{}
@@ -405,7 +406,7 @@ func newDNSPacketConn(transport net.PacketConn, addr net.Addr, domain dns.Name, 
 		rrType:          rrType,
 		pollChan:        make(chan struct{}, pollLimit),
 		drops:           overflowMode != turbotunnel.QueueOverflowBlock,
-		urgent:          make(chan []byte, 1),
+		urgent:          make(chan []byte, 2),
 		acksWait:        make(chan struct{}, 1),
 		maxQnameLen:     maxQnameLen,
 		maxNumLabels:    maxNumLabels,
@@ -508,8 +509,11 @@ func stopSending(conn net.PacketConn) bool {
 }
 
 // sendFirst sends p before the packets in the queue, however full that is, and does not
-// wait. If there is such a packet already, p is dropped.
+// wait. If there is one already, or two in a long silence, p is dropped.
 func (c *DNSPacketConn) sendFirst(p []byte) {
+	if len(c.urgent) > 0 && c.held() == nil {
+		return
+	}
 	select {
 	case c.urgent <- p:
 	default:
@@ -1125,6 +1129,50 @@ func (c *DNSPacketConn) leaves(p []byte, queued int) bool {
 	return true
 }
 
+// sortQueue sorts the packets in the queue by the number of their first segment. While everything was held back, the copies have got there in
+// the order in which KCP repeats them, and the server cannot pass on anything before it has the first one. Only sendLoop may call it.
+func (c *DNSPacketConn) sortQueue(queue <-chan []byte) {
+	live := c.live.Load()
+	if live == nil || !c.drops { // without drops, a packet can wait for room in the queue, and nobody else may take writing meanwhile
+		return
+	}
+	live.writing.Lock() // or line would take an empty queue for a loss
+	defer live.writing.Unlock()
+	type packet struct {
+		p      []byte
+		number uint32
+		isData bool
+	}
+	var packets []packet
+	for range len(queue) {
+		next := packet{p: <-queue}
+		for seg := range kcpcheck.Segments(next.p) {
+			if seg[4] == kcp.IKCP_CMD_PUSH {
+				next.number, next.isData = binary.LittleEndian.Uint32(seg[kcp.IKCP_SN_OFFSET:]), true
+				break
+			}
+		}
+		packets = append(packets, next)
+	}
+	slices.SortStableFunc(packets, func(a, b packet) int {
+		switch {
+		case a.isData == b.isData:
+			return int(int32(a.number - b.number))
+		case a.isData:
+			return 1
+		}
+		return -1
+	})
+	live.line.Sorted(func(yield func([]byte) bool) {
+		for _, next := range packets {
+			c.QueuePacketConn.WriteTo(next.p, c.addr)
+			if !yield(next.p) {
+				return
+			}
+		}
+	})
+}
+
 // noteTaken is for a transport, after it has taken a message from its outgoing queue.
 func noteTaken(taken chan<- struct{}) {
 	select {
@@ -1149,6 +1197,17 @@ func waitUntilTaken(queue <-chan []byte, taken, closed, replaced, done <-chan st
 	}
 }
 
+// held returns a channel that is closed when the server answers again, if the session holds back everything until then, or nil. See
+// liveness.holdBack.
+func (c *DNSPacketConn) held() <-chan struct{} {
+	if live := c.live.Load(); live != nil {
+		if heard := live.held.Load(); heard != nil {
+			return *heard
+		}
+	}
+	return nil
+}
+
 // sendLoop takes packets that have been written using c.WriteTo, and sends them
 // on the network using send. It also does polling with empty packets when
 // requested by pollChan or after a timeout.
@@ -1165,6 +1224,7 @@ func (c *DNSPacketConn) sendLoop() {
 	}
 	var lastWarning time.Time
 	others := 0 // how many packets have left since the last one with only acknowledgements
+	wasHeld := false
 	for {
 		c.waitForRoom()
 		c.rateLimiter.Load().ready(closed) // so that we choose what to send as late as possible
@@ -1182,6 +1242,11 @@ func (c *DNSPacketConn) sendLoop() {
 			continue
 		default:
 		}
+		held := c.held()
+		if wasHeld && held == nil {
+			c.sortQueue(outgoing)
+		}
+		wasHeld = held != nil
 		// Prioritize sending an actual data packet from outgoing. Only
 		// consider a poll when outgoing is empty.
 		select {
@@ -1189,6 +1254,15 @@ func (c *DNSPacketConn) sendLoop() {
 			return
 		case p = <-c.urgent:
 		default:
+			if held != nil {
+				select {
+				case <-closed:
+					return
+				case p = <-c.urgent:
+				case <-held:
+					continue
+				}
+			}
 		}
 		// Acknowledgements go when nothing else waits: until then, more can join them. If there is something else, few of them go before it.
 		var acks *ackList
@@ -1267,6 +1341,9 @@ func (c *DNSPacketConn) sendLoop() {
 				<-pollTimer.C
 			}
 			pollDelay = initPollDelay
+		}
+		if live := c.live.Load(); live != nil && live.isFetching() {
+			pollDelay = fetchPause
 		}
 		pollTimer.Reset(pollDelay)
 

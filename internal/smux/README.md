@@ -20,6 +20,8 @@ Also in `shaper.go`: a `Write` that has reached its deadline leaves its place to
 
 `session.go`, `writeFrameInternal`: when a `Write` ends early, because of its deadline or the end of the session, its data is either not sent any more or copied already. It reports what is sent, also when the peer has closed the stream, and only that counts for the window of the peer. Otherwise, the program could change data that is sent later, and after a few deadlines the stream could stand still. v1.5.64 has the same for deadlines. But when `Close` has given up after 30 seconds, v1.5.64 never sends the end of the stream. We still send it, unless more than 2,000 streams were waiting all the time. `WriteBuffers` is gone, as in v1.5.64.
 
+`session.go`, `IsKeepalive`: new, for the client, which sends only a few keepalives while the server has been silent for long. `PeerBuffer` tells the client how much the server buffers for a stream, because that shows its version.
+
 `session.go`, `Unread`: new, for the server, which limits the memory of sessions that get no packets.
 
 `stream.go`, window updates: in smux, also in v1.5.65, the reader waits until they have left. Here it does not. Beside a download, the program behind the server got the rest of a new request only after the update had found room. They go into the queue even if the deadline of `Read` has passed or the queue is full. Otherwise, a download with short read deadlines can stand still for good. So can one whose reader gets an error of its own in `WriteTo` and goes on with the rest. That is why there is an update also then. A stream has at most one in the queue, with the newest number, and none after `Close`, so a peer that takes nothing cannot make them pile up.
