@@ -900,7 +900,9 @@ func TestDomainMovesInUpload(t *testing.T) {
 					if i == moved && test.isOther {
 						want = 1
 					}
-					if n := log.count("the domain " + name + " leads to another server"); n != want {
+					// On a slow machine, the other server can say with another answer that it does not have the session. Then the domain counts as right for
+					// a moment, and there is a second warning.
+					if n := log.count("the domain " + name + " leads to another server"); n < want || n > 2*want {
 						t.Errorf("%d warnings about %s", n, name)
 					}
 				}
