@@ -1,4 +1,4 @@
-<!-- translated from: 8446781c99fb -->
+<!-- translated from: a8ace41d7f13 -->
 # آپدیت و سازگاری نسخه‌ها
 
 <div dir="rtl">

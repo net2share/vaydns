@@ -1,4 +1,4 @@
-<!-- translated from: f1044f15a008 -->
+<!-- translated from: 2073c52a674d -->
 # فلگ‌های کلاینت
 
 <div dir="rtl">

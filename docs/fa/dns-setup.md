@@ -1,4 +1,4 @@
-<!-- translated from: a64a18aa4587 -->
+<!-- translated from: 726b42edd913 -->
 # راه‌اندازی DNS
 
 <div dir="rtl">
