@@ -1,6 +1,7 @@
 package client
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"io"
@@ -156,6 +157,16 @@ func TestConnectionWarnings(t *testing.T) {
 			io.WriteString(conn, "HTTP/1.1 403 Forbidden\r\n\r\n")
 			io.Copy(io.Discard, conn) // Closing it at once can discard the text.
 		}, []string{"no answer to a query"}},
+		{"wrong ID", func(conn *net.TCPConn) {
+			p, err := readMessage(conn)
+			if err != nil {
+				return
+			}
+			p[0]++
+			writeAnswer(conn, p)
+			conn.CloseWrite()
+			io.Copy(io.Discard, conn)
+		}, []string{noAnswer}},
 		{"silent", func(conn *net.TCPConn) { io.Copy(io.Discard, conn) }, []string{"no answer from the resolver", "for 100ms"}},
 		{"reset after an answer", func(conn *net.TCPConn) {
 			p, _ := readMessage(conn)
@@ -292,6 +303,72 @@ func TestLostPlace(t *testing.T) {
 			waitForEnd(t, conn)
 			mustEcho(t, conn, "message")
 		})
+	}
+}
+
+// Something on the way may answer with the wrong ID, or send the question back. Such a message is no answer
+// of the resolver, so there is a pause before the next connection, which gets the same query.
+func TestPauseAfterWrongAnswers(t *testing.T) {
+	wrongID := func(conn net.Conn, p []byte) {
+		p = bytes.Clone(p)
+		p[0]++
+		writeAnswer(conn, p)
+	}
+	for name, bad := range map[string]func(conn net.Conn, p []byte){
+		"wrong ID":                   wrongID,
+		"the question":               func(conn net.Conn, p []byte) { writeMessage(conn, p) },
+		"wrong ID, and the question": func(conn net.Conn, p []byte) { wrongID(conn, p); writeMessage(conn, p) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			var connections atomic.Int32
+			addr := dotServer(t, func(_ int, conn *net.TCPConn) {
+				connections.Add(1)
+				p, err := readMessage(conn)
+				if err == nil {
+					bad(conn, p)
+				}
+			})
+			conn, err := Resolver{ResolverType: ResolverTypeTCP, ResolverAddr: addr}.PacketConn(t.Context())
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer conn.Close()
+			go io.Copy(io.Discard, connReader{conn})
+			start := time.Now()
+			mustWriteTo(t, conn, query("message"))
+			time.Sleep(time.Second)
+			// The second one comes at once, and the next ones after 100, 200 and 400 ms.
+			n := int(connections.Load())
+			if most := 4 + int(time.Since(start)/maxReconnectDelay); n < 2 || n > most {
+				t.Errorf("%d connections in %v, expected 2 to %d", n, time.Since(start), most)
+			}
+		})
+	}
+}
+
+// A query that no connection has an answer to is given up at some time. The next one is not.
+func TestQueryGivenUp(t *testing.T) {
+	c := &TLSPacketConn{limit: newTCPLimit(maxTCPConns, true)}
+	p := query("message")
+	c.toRepeat = []sentMessage{{p: p}}
+	fail := func(answered bool) {
+		conn := newTCPConn(nil)
+		conn.answered, conn.underWay = answered, c.toRepeat
+		c.toRepeat = nil
+		c.sendAgain(conn)
+	}
+	for range 3 * maxFailed { // These work, and end after some answers.
+		fail(true)
+	}
+	for i := range maxFailed {
+		if len(c.toRepeat) != 1 {
+			t.Fatalf("given up after %d connections", i)
+		}
+		fail(false)
+	}
+	if len(c.toRepeat) != 0 {
+		t.Errorf("not given up after %d connections", maxFailed)
 	}
 }
 

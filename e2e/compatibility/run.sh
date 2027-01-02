@@ -9,7 +9,7 @@ set -euo pipefail
 cd "$(dirname "$0")"
 
 # All versions. That of Alpine decides those of BIND, Unbound and Knot Resolver.
-export RELEASE="${RELEASE:-v0.4.1}"
+export RELEASE="${RELEASE:-v0.4.2}"
 export DNSTT=v1.20260501.0
 export GOLANG=1.27-alpine
 export ALPINE=3.25.1
