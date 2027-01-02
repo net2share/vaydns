@@ -76,7 +76,7 @@ If you want an AAAA record, all of this must be right:
 
 With DNSTM, add one tunnel for each domain, and run them together with `sudo dnstm router mode multi`. A client can use only one of these domains at a time, because each tunnel is a server of its own. Each makes a key of its own, unless you give it one, see [Move a server to DNSTM](run-a-server.md#move-a-server-to-dnstm). The rest of this section is for a server set up by hand.
 
-One server can have several domains, for example because some networks block one of them, or because resolvers limit the queries for each registered domain. Against such a limit, only domains that are registered separately help. The key is the same for all. A client can use one of them, or, since v0.4.2, [several together](resolvers.md#several-domains). Give each domain an NS record; all of them can point to the same `tns`. For domains below the same name, such as `a.t.example.com` and `b.t.example.com`, the one of `t` is enough. Then use `-domain` several times, or a file:
+One server can have several domains, for example because some networks block one of them, or because resolvers limit the queries for each registered domain. Against such a limit, only domains that are registered separately help. The key is the same for all. A client can use one of them, or, since v0.4.3, [several together](resolvers.md#several-domains). Give each domain an NS record; all of them can point to the same `tns`. For domains below the same name, such as `a.t.example.com` and `b.t.example.com`, the one of `t` is enough. Then use `-domain` several times, or a file:
 
 ```sh
 ./vaydns-server -udp :5300 -privkey-file server.key -upstream 127.0.0.1:8000 \

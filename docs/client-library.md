@@ -592,11 +592,11 @@ for range time.Tick(10 * time.Second) {
 - One with `Open` begins anew with each `SetResolvers`, as [above](#changing-the-list).
 - **Several with `Open` look the same,** because they have no type and no address, and functions cannot be compared. Only `ResolverStatus` can tell them apart, by the order: its entries come in that of the list. `OnResolverState` cannot, so call `ResolverStatus` there. The app above does not work with several of them.
 - `vaydns-client` uses the resolvers in the same way, but has no states: it takes no commands while it runs. Its log says when a resolver rests and when it answers again.
-- For a tunnel with a single resolver, use `Resolvers` with one entry. With the field `Resolver`, there is a status only if `TunnelServer.Domains` is set (since v0.4.2).
+- For a tunnel with a single resolver, use `Resolvers` with one entry. With the field `Resolver`, there is a status only if `TunnelServer.Domains` is set (since v0.4.3).
 
 ## Several domains
 
-Since v0.4.2, a tunnel can use several domains together, for one session, if [the server has them](dns-setup.md#several-domains). [Resolvers](resolvers.md#several-domains) says what that is good for, and who can see it. The server has to be v0.4.0 or later:
+Since v0.4.3, a tunnel can use several domains together, for one session, if [the server has them](dns-setup.md#several-domains). [Resolvers](resolvers.md#several-domains) says what that is good for, and who can see it. The server has to be v0.4.0 or later:
 
 ```go
 server, err := client.NewTunnelServer("t.example.com", publicKey)

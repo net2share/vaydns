@@ -30,7 +30,7 @@ The log says when a resolver works. With several domains, it also names the doma
 
 ## Several domains
 
-If [the server has several domains](dns-setup.md#several-domains), the client can use them together, for one session, since v0.4.2. It needs a server of v0.4.0 or later with all of them. Up to v0.4.1, the client used only the last `-domain`. For example:
+If [the server has several domains](dns-setup.md#several-domains), the client can use them together, for one session, since v0.4.3. It needs a server of v0.4.0 or later with all of them. Up to v0.4.2, the client used only the last `-domain`. For example:
 
 ```sh
 ./vaydns-client -udp 8.8.8.8:53 -udp 1.1.1.1:53 \

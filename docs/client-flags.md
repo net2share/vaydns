@@ -33,7 +33,7 @@ using up to 4 connections to the resolver at 1.1.1.1:53, because it answers only
 
 | Flag                | Description                                                     |
 | ------------------- | --------------------------------------------------------------- |
-| `-domain NAME`      | Tunnel domain. Since v0.4.2, it can be given several times, once for each domain and not as a list with commas, see [Several domains](resolvers.md#several-domains). Use domains of the same, short length, above all with a small `-max-qname-len`. |
+| `-domain NAME`      | Tunnel domain. Since v0.4.3, it can be given several times, once for each domain and not as a list with commas, see [Several domains](resolvers.md#several-domains). Use domains of the same, short length, above all with a small `-max-qname-len`. |
 | `-listen ADDR`      | Local TCP listen address. With `127.0.0.1:7000`, only programs on this computer can use the tunnel. With `:7000` or `0.0.0.0:7000`, every computer that can reach this one can use it too |
 | `-pubkey-file PATH` | Server public key file                                          |
 | `-pubkey HEX`       | Server public key as hex string (alternative to `-pubkey-file`) |
@@ -72,7 +72,7 @@ There is nothing to set for this. The times are those with the default `-idle-ti
 | The server uses client IDs of 2 bytes, as before v0.3.0 | It uses them too, see [Client IDs](upgrading.md#client-ids). |
 | A query has almost no room for data, as with `-max-qname-len 61` | Since v0.4.1, it uses client IDs of 2 bytes, see [Queries with little room](upgrading.md#queries-with-little-room). |
 
-The line about several domains is new in v0.4.2. The first line, outages of up to 2 minutes and the last line are new in v0.4.1, and the rest is so since v0.3.0. With an older server, the client notices a restart only after 15 seconds, and fewer connections survive an outage. If the client or the server is older than v0.4.1, open connections survive only about 17 seconds.
+The line about several domains is new in v0.4.3. The first line, outages of up to 2 minutes and the last line are new in v0.4.1, and the rest is so since v0.3.0. With an older server, the client notices a restart only after 15 seconds, and fewer connections survive an outage. If the client or the server is older than v0.4.1, open connections survive only about 17 seconds.
 
 ## UDP
 

@@ -2,6 +2,12 @@
 
 **If DNSTM runs your server,** do not replace `vaydns-server` yourself. `sudo dnstm update --force` installs the version that this DNSTM release was made for, which can be older than the newest one. The advice for clients below is for you as well.
 
+## Updating to v0.4.3
+
+Replace the program files and start them again. No setting has to change, and v0.4.3 works with older versions in both directions. If you come from a version before v0.4.2, read the next sections as well.
+
+**New on the client: several domains for one tunnel,** with a server of v0.4.0 or later. Give `-domain` once for each, see [Several domains](resolvers.md#several-domains). If your command has `-domain` more than once already, check that all of these domains lead to the same server, and that none is below another: older clients used only the last one.
+
 ## Updating to v0.4.2
 
 Replace the program files and start them again. No setting has to change, and v0.4.2 works with older versions in both directions. If you come from a version before v0.4.1, read the next sections as well.
@@ -10,8 +16,6 @@ Replace the program files and start them again. No setting has to change, and v0
 
 - **Uploads on very slow paths** get through, for example with `-max-qname-len 61`, or where many packets are lost. Older servers can end the session in the middle of such an upload, although its data still arrives.
 - **Downloads go on after an outage** of up to 2 minutes, also with few queries per second, if the website or program at the other end waits as well. In our lab, with 4 or 5 queries per second and outages of 75 to 110 seconds, they went on at most 4 seconds after the outage had ended. With older servers, some stood still for up to 18 seconds, and others broke off.
-
-**New on the client: several domains for one tunnel,** with a server of v0.4.0 or later. Give `-domain` once for each, see [Several domains](resolvers.md#several-domains). If your command has `-domain` more than once already, check that all of these domains lead to the same server, and that none is below another: older clients used only the last one.
 
 ## Updating to v0.4.1
 
@@ -64,7 +68,7 @@ Update servers first, then clients. Old and new versions work together, except w
 
 ## Moving to v0.5
 
-**v0.4 is complete.** v0.4.2 is the last release with new features. After that, it still gets fixes for serious security problems, as long as DNSTM uses it.
+**v0.4 is complete.** v0.4.3 is the last release with new features. After that, it still gets fixes for serious security problems, as long as DNSTM uses it.
 
 **v0.5 is a fresh start:** a new message format, a new handshake with a key for each client, and real UDP for calls. It does not understand v0.4, so servers and clients have to be updated together.
 
