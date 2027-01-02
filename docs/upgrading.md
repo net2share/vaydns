@@ -2,6 +2,12 @@
 
 **If DNSTM runs your server,** do not replace `vaydns-server` yourself. `sudo dnstm update --force` installs the version that this DNSTM release was made for, which can be older than the newest one. The advice for clients below is for you as well.
 
+## Updating to v0.4.3
+
+Replace the program files and start them again. No setting has to change, and v0.4.3 works with older versions in both directions. If you come from a version before v0.4.2, read the next sections as well.
+
+**New on the client: several domains for one tunnel,** with a server of v0.4.0 or later. Give `-domain` once for each, see [Several domains](resolvers.md#several-domains). If your command has `-domain` more than once already, check that all of these domains lead to the same server, and that none is below another: older clients used only the last one.
+
 ## Updating to v0.4.2
 
 Replace the program files and start them again. No setting has to change, and v0.4.2 works with older versions in both directions. If you come from a version before v0.4.1, read the next sections as well.
@@ -62,7 +68,7 @@ Update servers first, then clients. Old and new versions work together, except w
 
 ## Moving to v0.5
 
-**v0.4 is nearly complete.** One more release will bring several domains for one tunnel. After that, it gets no new features, but still fixes for serious security problems, as long as DNSTM uses it.
+**v0.4 is complete.** v0.4.3 is the last release with new features. After that, it still gets fixes for serious security problems, as long as DNSTM uses it.
 
 **v0.5 is a fresh start:** a new message format, a new handshake with a key for each client, and real UDP for calls. It does not understand v0.4, so servers and clients have to be updated together.
 
@@ -97,7 +103,7 @@ These still work in v0.4, but v0.5 does not have them any more. **Take the flags
 | `-queue-size`, `-queue-overflow` | Leave them out on both sides. In v0.4, they work as before, and half of `-queue-size` is also the window of KCP. In v0.5, the sizes are fixed. |
 | `-max-qname-len` on the client | Keep it until you move. v0.5 has `-max-name-length` instead, which counts the characters of a name. So for the same length, the new number is one less: `60` instead of `61`, and `79` instead of `80`. v0.4 does not know the new flag. |
 | `-session-check-interval` on the client | Leave it out. `-help` has not shown it since v0.2.7. |
-| an empty `-udp=`, `-tcp=`, `-dot=` or `-doh=` on the client, which takes back the same flag before it | Take out the empty flag, and the same flag wherever it stands before it. Other flags stay. In v0.5, an empty one is an error. |
+| an empty `-domain=`, `-udp=`, `-tcp=`, `-dot=` or `-doh=` on the client, which takes back the same flag before it | Take out the empty flag, and the same flag wherever it stands before it. Other flags stay. In v0.5, an empty one is an error. |
 | `-upstream unix:8000` for port 8000 of a host with the name `unix` | Use the IP address of the host, or another name for it. In v0.5, `unix:` always means a [Unix socket](proxies.md#unix-socket-as-the-upstream). |
 | `query_bytes` and `answer_bytes` in the output of [`-check`](server-flags.md#checking-the-settings) | In v0.5, `query_data_bytes` and `answer_data_bytes`, which count only the data, without the header of KCP |
 | `queue_size`, `queue_overflow`, `kcp_window_size`, `min_queue_size` and `max_kcp_window_size` in the same output | Nothing. They go away with the flags. |

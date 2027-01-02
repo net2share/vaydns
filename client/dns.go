@@ -300,11 +300,14 @@ func forgedInfoMilestone(total uint64) bool {
 // Deprecated: Use a Tunnel. It goes away in v0.5, with NewDNSPacketConn.
 type DNSPacketConn struct {
 	clientID   turbotunnel.ClientID // of the next query; only sendLoop uses it
+	givenUp    atomic.Uint32        // the KCP conversation of a handshake that is given up for one through another domain, or 0, see leaveHandshake
+	left       []uint32             // all of these so far; only sendLoop uses it
 	filler     bool                 // whether the packet in it gets one; the same
 	fillers    fillers
 	search     *idSearch // for the size of the ClientID, or nil
 	wireConfig turbotunnel.WireConfig
-	domain     dns.Name
+	domain     dns.Name                    // of the queries that send makes; a manyConn can put another one in its place
+	domains    *atomic.Pointer[[]dns.Name] // of the answers, or nil if there is only domain
 	// rrType is the DNS record type used for downstream data, one of those that
 	// dns.ParseRecordType knows.
 	rrType uint16
@@ -373,12 +376,12 @@ type knownSession struct {
 // Deprecated: Use a Tunnel, with Resolver.Open for a transport of your own. It goes away in
 // v0.5, whose message format also needs the public key of the server.
 func NewDNSPacketConn(transport net.PacketConn, addr net.Addr, domain dns.Name, rateLimiter *RateLimiter, maxQnameLen int, maxNumLabels int, wireConfig turbotunnel.WireConfig, forgedStats *ForgedStats, rrType uint16, queueSize int, overflowMode turbotunnel.QueueOverflowMode) *DNSPacketConn {
-	return newDNSPacketConn(transport, addr, domain, rateLimiter, maxQnameLen, maxNumLabels, wireConfig, forgedStats, rrType, queueSize, overflowMode, nil)
+	return newDNSPacketConn(transport, addr, domain, nil, rateLimiter, maxQnameLen, maxNumLabels, wireConfig, forgedStats, rrType, queueSize, overflowMode, nil)
 }
 
 // newDNSPacketConn is NewDNSPacketConn, but if search is not nil, that finds the size of the
 // ClientID, and wireConfig has the largest one.
-func newDNSPacketConn(transport net.PacketConn, addr net.Addr, domain dns.Name, rateLimiter *RateLimiter, maxQnameLen int, maxNumLabels int, wireConfig turbotunnel.WireConfig, forgedStats *ForgedStats, rrType uint16, queueSize int, overflowMode turbotunnel.QueueOverflowMode, search *idSearch) *DNSPacketConn {
+func newDNSPacketConn(transport net.PacketConn, addr net.Addr, domain dns.Name, domains *atomic.Pointer[[]dns.Name], rateLimiter *RateLimiter, maxQnameLen int, maxNumLabels int, wireConfig turbotunnel.WireConfig, forgedStats *ForgedStats, rrType uint16, queueSize int, overflowMode turbotunnel.QueueOverflowMode, search *idSearch) *DNSPacketConn {
 	if maxQnameLen <= 0 || maxQnameLen > 253 {
 		maxQnameLen = 253
 	}
@@ -398,6 +401,7 @@ func newDNSPacketConn(transport net.PacketConn, addr net.Addr, domain dns.Name, 
 		search:          search,
 		wireConfig:      wireConfig,
 		domain:          domain,
+		domains:         domains,
 		rrType:          rrType,
 		pollChan:        make(chan struct{}, pollLimit),
 		drops:           overflowMode != turbotunnel.QueueOverflowBlock,
@@ -640,7 +644,7 @@ func (c *DNSPacketConn) answered(resp *dns.Message) {
 	if c.search != nil {
 		sizes = []int{DefaultClientIDSize, oldClientIDSize}
 	}
-	labels, ok := name.TrimSuffix(c.domain)
+	labels, ok := name.TrimSuffix(domainOf(resp, c.domain, c.domains))
 	if !ok {
 		return
 	}
@@ -727,7 +731,7 @@ func (c *DNSPacketConn) recvLoop(transport survive.Reader, tr *dnsTransport, add
 			c.forgedStats.Record(rcode) // forged, or the resolver has a problem
 			continue
 		}
-		payload, err := tunnelPayload(&resp, c.domain, c.rrType)
+		payload, err := tunnelPayload(&resp, domainOf(&resp, c.domain, c.domains), c.rrType)
 		if err == nil {
 			path.answer()
 			tr.answers.Add(1)
@@ -744,7 +748,7 @@ func (c *DNSPacketConn) recvLoop(transport survive.Reader, tr *dnsTransport, add
 		}
 
 		if c.search != nil && !c.search.over.Load() {
-			if payload, err := tunnelPayload(&resp, c.domain, c.rrType); err == nil && !c.search.received(&resp, payload) {
+			if payload, err := tunnelPayload(&resp, domainOf(&resp, c.domain, c.domains), c.rrType); err == nil && !c.search.received(&resp, payload) {
 				continue
 			}
 		}
@@ -839,6 +843,36 @@ func chunks(p []byte, n int) [][]byte {
 // The query QTYPE is set to rrType (e.g. TXT, CNAME, A) to match the
 // server's configured response encoding.
 func (c *DNSPacketConn) send(transport net.PacketConn, p []byte, addr net.Addr) error {
+	tr, isKnown := transport.(*dnsTransport)
+	buf, err := c.message(p, isKnown && c.fills(tr), true)
+	if err != nil {
+		return err
+	}
+	c.queries.sent.Add(1)
+	if isKnown {
+		if tr.left.Load() {
+			return nil
+		}
+		if many, ok := tr.PacketConn.(*manyConn); ok {
+			packet := c.infoOf(p)
+			var poll []byte
+			if packet.isFirst() && many.several.Load() {
+				if poll, err = c.message(nil, false, false); err != nil {
+					return err
+				}
+			}
+			_, err = many.write(buf, poll, packet)
+			return err
+		}
+		tr.filling.sent(tr.answers.Load())
+	}
+	_, err = transport.WriteTo(buf, addr)
+	return err
+}
+
+// message returns the query for send. fill is whether to make it as long as it may be, and isSearched whether the search for the size of the
+// ClientID looks at the answer.
+func (c *DNSPacketConn) message(p []byte, fill, isSearched bool) ([]byte, error) {
 	const labelLen = 63 // DNS maximum label size
 
 	domain := c.domain
@@ -856,7 +890,7 @@ func (c *DNSPacketConn) send(transport net.PacketConn, p []byte, addr net.Addr) 
 	}
 	availableWireBytes := maxQnameLen - domainWireLen
 	if availableWireBytes <= 0 {
-		return fmt.Errorf("domain %s is too long for max-qname-len %d", domain.String(), c.maxQnameLen)
+		return nil, fmt.Errorf("domain %s is too long for max-qname-len %d", domain.String(), c.maxQnameLen)
 	}
 
 	// Calculate encoded capacity from wire bytes.
@@ -870,15 +904,13 @@ func (c *DNSPacketConn) send(transport net.PacketConn, p []byte, addr net.Addr) 
 		}
 	}
 
-	tr, isKnown := transport.(*dnsTransport)
-	fill := isKnown && c.fills(tr)
 	var decoded []byte
 	{
 		var buf bytes.Buffer
 		buf.Write(c.clientID.Bytes())
 		if len(p) > 0 {
 			if len(p) > c.wireConfig.MaxDataLen() {
-				return fmt.Errorf("too long")
+				return nil, fmt.Errorf("too long")
 			}
 			if c.wireConfig.IsDnstt() {
 				// dnstt data: [ClientID][PaddingPrefix:224+n][Padding:n][DataLen:1][Data]
@@ -917,13 +949,13 @@ func (c *DNSPacketConn) send(transport net.PacketConn, p []byte, addr net.Addr) 
 		encoded = encoded[:encodedCapacity]
 	}
 	labels := chunks(encoded, labelLen)
-	if c.search != nil && !c.search.over.Load() {
+	if isSearched && c.search != nil && !c.search.over.Load() {
 		c.search.sent(c.clientID, labels[0])
 	}
 	labels = append(labels, domain...)
 	name, err := dns.NewName(labels)
 	if err != nil {
-		return err
+		return nil, err
 	}
 
 	var id uint16
@@ -949,24 +981,7 @@ func (c *DNSPacketConn) send(transport net.PacketConn, p []byte, addr net.Addr) 
 			},
 		},
 	}
-	buf, err := query.WireFormat()
-	if err != nil {
-		return err
-	}
-
-	c.queries.sent.Add(1)
-	if isKnown {
-		if tr.left.Load() {
-			return nil
-		}
-		if many, ok := tr.PacketConn.(*manyConn); ok {
-			_, err = many.writeQuery(buf, kcpcheck.Valid(p) && lastSegment(p, kcp.IKCP_CMD_PUSH) != nil)
-			return err
-		}
-		tr.filling.sent(tr.answers.Load())
-	}
-	_, err = transport.WriteTo(buf, addr)
-	return err
+	return query.WireFormat()
 }
 
 // filling decides when to make the queries as long as they may be. Some resolvers send only so many
@@ -1216,6 +1231,10 @@ func (c *DNSPacketConn) sendLoop() {
 			case <-pollTimer.C:
 				pollTimerExpired = true
 			}
+		}
+
+		if c.isLeft(p) {
+			continue
 		}
 
 		if len(p) > 0 && !onlyAcks {

@@ -33,6 +33,8 @@ type lineResolver struct {
 	// resolver has repeated the query to the server, "gave up" for an error after that, "lost", "refused", "forged", "failed" for an error after
 	// the time for asking the server, or "limited" for the same error at once
 	what func(n int, long bool) string
+	// about is the same for a query of its own, if it is not nil.
+	about func(p []byte) string
 	// drops is from which size on its answers get lost, or 0. The server gives a large answer to every tenth
 	// query. fails is the same for answers that the resolver cannot use, so that it sends an error.
 	drops, fails int
@@ -133,6 +135,8 @@ func (c lineConn) WriteTo(p []byte, addr net.Addr) (int, error) {
 	what := ""
 	if r.what != nil {
 		what = r.what(len(r.asked), len(p) > shortMessage)
+	} else if r.about != nil {
+		what = r.about(p)
 	}
 	if what == "lost" {
 		return len(p), nil
@@ -199,10 +203,20 @@ func lineAnswer(query []byte, what string, payload ...[]byte) []byte {
 	return p
 }
 
+// lineDomains has the domain of the queries of a lineTunnel without others.
+var lineDomains = []dns.Name{{[]byte("t"), []byte("example"), []byte("com")}}
+
+func withDomains(m *resolverMemory, domains []dns.Name) *resolverMemory {
+	m.changeDomains(domains)
+	return m
+}
+
 // lineTunnel is a manyConn with some resolvers, and a tunnel above it that sends queries.
 type lineTunnel struct {
 	*manyConn
 	memory  *resolverMemory
+	domains []dns.Name   // nil means lineDomains
+	stats   *ForgedStats // nil means new ones
 	log     *lines
 	number  int
 	answers map[string]int // by the question
@@ -253,8 +267,15 @@ func (l *lineTunnel) open(t *testing.T, resolvers ...*lineResolver) {
 func (l *lineTunnel) openWith(t *testing.T, resolvers ...Resolver) {
 	t.Helper()
 	l.memory.set(resolvers)
-	conn, err := openMany(t.Context(), l.memory, "t.example.com",
-		connectOptions{window: 256, forgedStats: &ForgedStats{log: l.log}, isAnswer: new(answerFilter)}, false)
+	if l.domains == nil {
+		l.domains = lineDomains
+	}
+	stats := l.stats
+	if stats == nil {
+		stats = &ForgedStats{log: l.log}
+	}
+	conn, err := openMany(t.Context(), withDomains(l.memory, l.domains), longestOf(l.domains),
+		connectOptions{window: 256, forgedStats: stats, isAnswer: new(answerFilter)}, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -294,7 +315,7 @@ func (l *lineTunnel) askWith(long, hasData bool) {
 func (l *lineTunnel) send(long, hasData bool) {
 	l.number++
 	label := fmt.Sprintf("q%d", l.number)
-	name := dns.Name{[]byte(label), []byte("t"), []byte("example"), []byte("com")}
+	name := append(dns.Name{[]byte(label)}, longestOf(l.domains)...)
 	if long {
 		name = append(dns.Name{[]byte(strings.Repeat("x", 60))}, name...)
 	}
@@ -320,6 +341,7 @@ func (l *lineTunnel) run(d, pause time.Duration) {
 			l.ask(true)
 		}
 	}
+	synctest.Wait() // so that the test can look at the state
 }
 
 func lost(int, bool) string    { return "lost" }
@@ -2634,7 +2656,7 @@ func TestManyResolversCopyNeedsWorker(t *testing.T) {
 		choose := func() (w *way) {
 			l.manyConn.mu.Lock()
 			defer l.manyConn.mu.Unlock()
-			return l.chooseAgain(&dnsQuery{long: 1}, time.Now())
+			return l.chooseAgain(&dnsQuery{p: make([]byte, longSize), domain: l.from, long: 1}, time.Now())
 		}
 		if choose() == nil {
 			t.Error("no resolver for a copy, although all workers are free")
@@ -2838,7 +2860,7 @@ func TestManyResolversOpen(t *testing.T) {
 			memory.set(resolvers)
 			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 			defer cancel()
-			conn, err := openMany(ctx, memory, "t.example.com", connectOptions{window: 256, forgedStats: &ForgedStats{log: new(lines)}, isAnswer: new(answerFilter)}, false)
+			conn, err := openMany(ctx, withDomains(memory, lineDomains), lineDomains[0], connectOptions{window: 256, forgedStats: &ForgedStats{log: new(lines)}, isAnswer: new(answerFilter)}, false)
 			if err == nil {
 				conn.Close()
 			}
@@ -2976,8 +2998,13 @@ func (c unusableConn) WriteTo([]byte, net.Addr) (int, error) { return 0, errors.
 // What the layer for several resolvers costs for each query and its answer. The resolvers answer at
 // once.
 func BenchmarkManyResolvers(b *testing.B) {
-	for _, n := range []int{2, 5} {
-		b.Run(fmt.Sprint(n), func(b *testing.B) {
+	for _, test := range [][2]int{{2, 1}, {5, 1}, {2, 2}, {5, 5}, {10, 5}} {
+		n := test[0]
+		b.Run(fmt.Sprintf("%d resolvers, %d domains", n, test[1]), func(b *testing.B) {
+			domains := slices.Clone(lineDomains)
+			for i := 1; i < test[1]; i++ {
+				domains = append(domains, dns.Name{fmt.Append(nil, i), []byte("example"), []byte("com")})
+			}
 			memory := new(resolverMemory)
 			var list []Resolver
 			for range n {
@@ -2986,12 +3013,12 @@ func BenchmarkManyResolvers(b *testing.B) {
 				}})
 			}
 			memory.set(list)
-			conn, err := openMany(b.Context(), memory, "t.example.com", connectOptions{window: 256, forgedStats: &ForgedStats{log: new(lines)}, isAnswer: new(answerFilter)}, false)
+			conn, err := openMany(b.Context(), withDomains(memory, domains), longestOf(domains), connectOptions{window: 256, forgedStats: &ForgedStats{log: new(lines)}, isAnswer: new(answerFilter)}, false)
 			if err != nil {
 				b.Fatal(err)
 			}
 			defer conn.Close()
-			m := dns.Message{Question: []dns.Question{{Name: dns.Name{[]byte(strings.Repeat("x", 60)), []byte("t")}, Type: dns.RRTypeTXT, Class: dns.ClassIN}}}
+			m := dns.Message{Question: []dns.Question{{Name: append(dns.Name{[]byte(strings.Repeat("x", 60))}, domains[0]...), Type: dns.RRTypeTXT, Class: dns.ClassIN}}}
 			query, err := m.WireFormat()
 			if err != nil {
 				b.Fatal(err)

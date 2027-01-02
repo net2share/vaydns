@@ -149,7 +149,7 @@ Required, unless there is a
 .Pp
 This option can be given several times.
 Then the server answers for all of these domains,
-and each client uses one of them.
+and each client uses one of them, or several together.
 Domains must be beside each other:
 if one is below another, such as
 .Cm a.t.example.com
@@ -182,7 +182,7 @@ or
 .Dq domain removed
 with the name for each change.
 Clients of the other domains notice nothing.
-Those of a removed one lose their connection.
+Those of a removed one lose their connection, unless they use others as well.
 .
 .It Fl upstream Ar ADDR
 TCP address to forward tunneled connections to,

@@ -3,6 +3,7 @@ package client
 import (
 	"errors"
 	"fmt"
+	"maps"
 	"math"
 	"slices"
 	"time"
@@ -26,8 +27,8 @@ const (
 	// queries until it answers again. When none works, it is most likely the network.
 	ResolverResting
 	// ResolverUnusable is for one that is no use for this tunnel here, although others work: it has not
-	// answered at all for 30 seconds, it loses all long queries or all large answers, or it has not
-	// answered for 10 minutes. If it does work later, the state changes again. But do not wait for
+	// answered at all for 30 seconds, it loses all long queries or all large answers, it has not
+	// answered for 10 minutes, or the domain leads to another server there. If it does work later, the state changes again. But do not wait for
 	// that if you have another one.
 	ResolverUnusable
 )
@@ -66,10 +67,11 @@ var (
 	ErrRateLimit = errors.New("a limit after too many queries")
 )
 
-// ResolverStatus says how one of Tunnel.Resolvers is doing. The numbers are about the last 128 queries and answers.
+// ResolverStatus says how one of Tunnel.Resolvers is doing with one of the tunnel domains. The numbers are about the last 128 queries and
+// answers.
 type ResolverStatus struct {
 	Resolver Resolver // as the program gave it
-	Domain   dns.Name // the tunnel domain
+	Domain   dns.Name // the tunnel domain that all other fields are about
 	State    ResolverState
 	Since    time.Time // when State began, or zero if the tunnel has not used the resolver yet
 
@@ -99,6 +101,10 @@ type ResolverStatus struct {
 	// the tunnel is idle, for example.
 	RoundTrip, SlowRoundTrip time.Duration
 }
+
+// errOtherServer is for a pair of a resolver and a domain that the client does not use any more, see sameServer. That is decided, so the state
+// changes at once.
+var errOtherServer = fmt.Errorf("%w: the domain leads to another server", ErrNoServer)
 
 const (
 	// changeTime is how long a resolver that works must look different before that is a new state: a short silence is normal.
@@ -131,11 +137,12 @@ const (
 	missForged
 )
 
-// resolverCondition is what ResolverStatus tells about one entry of the list. It stays the same when the tunnel
+// resolverCondition is what ResolverStatus tells about one of the resolvers and one of the domains. It stays the same when the tunnel
 // connects again, but not after Reset. The mutex of resolverMemory protects it.
 type resolverCondition struct {
 	resolver Resolver
-	left     bool // whether it is out of the list, or from before Reset. Then it does not change any more.
+	domain   dns.Name
+	left     bool // whether one of them is out of its list, or it is from before Reset. Then it does not change any more.
 
 	state     ResolverState
 	since     time.Time
@@ -197,7 +204,7 @@ func (r *resolverCondition) see(state ResolverState, err error, now time.Time) (
 		r.next, r.nextSince = state, now
 	}
 	wait := time.Duration(0)
-	if r.state == ResolverInUse || r.state == ResolverWaiting {
+	if (r.state == ResolverInUse || r.state == ResolverWaiting) && err != errOtherServer {
 		wait = changeTime
 		if first := r.changes[0]; !first.IsZero() && now.Sub(first) < manyChangesTime {
 			wait = slowChangeTime
@@ -238,8 +245,8 @@ func (r *resolverCondition) share() float64 {
 	return float64(answered) / float64(max(n, 1))
 }
 
-func (r *resolverCondition) status(domain dns.Name, backSince time.Time) ResolverStatus {
-	s := ResolverStatus{Resolver: r.resolver, Domain: domain, State: r.state, Since: r.since, Err: r.err, LastAnswer: r.answered, SilentSince: r.silentAfter(backSince)}
+func (r *resolverCondition) status(backSince time.Time) ResolverStatus {
+	s := ResolverStatus{Resolver: r.resolver, Domain: r.domain, State: r.state, Since: r.since, Err: r.err, LastAnswer: r.answered, SilentSince: r.silentAfter(backSince)}
 	s.Answered = r.share()
 	if n := min(r.timed, int64(len(r.times))); n > 0 {
 		times := slices.Clone(r.times[:n])
@@ -266,78 +273,136 @@ func (r *resolverCondition) reason() error {
 // ResolverStatus says how the Resolvers are doing. The field Resolver says which one an entry is about: compare its
 // ResolverType and ResolverAddr, and do not count places. One that is in the list twice counts once.
 //
-// The result is empty until the tunnel begins to connect or SetResolvers was called, and always if the tunnel uses the
-// field Resolver: for a single resolver, use Resolvers with one entry. It can be called at any time. After Close, it
-// says how they were doing at the end.
+// With TunnelServer.Domains, there is an entry for each pair of a resolver and a domain: some resolvers and networks block or limit
+// single domains. The field Domain says which one it is about. The entries of a resolver follow one another.
 //
-// The entries come in the order of the list. Only a program that has several resolvers with Open needs that: they have
+// The result is empty until the tunnel begins to connect or SetResolvers was called, and always if the tunnel uses the
+// field Resolver without TunnelServer.Domains: for a single resolver, use Resolvers with one entry. It can be called at any
+// time. After Close, it says how they were doing at the end.
+//
+// The entries come in the order of the lists. Only a program that has several resolvers with Open needs that: they have
 // no type and no address, and functions cannot be compared.
 func (t *Tunnel) ResolverStatus() []ResolverStatus {
 	t.mu.Lock()
-	domain := t.TunnelServer.Addr
+	domains := t.TunnelServer.domains()
 	t.mu.Unlock()
-	return t.ownMemory().status(domain)
+	return t.ownMemory().status(domains)
 }
 
-// status is for ResolverStatus. domain is for a tunnel that has not been in use yet: then, it is the one that comes.
-func (m *resolverMemory) status(domain dns.Name) (list []ResolverStatus) {
+// status is for ResolverStatus. domains are for a tunnel that has not been in use yet: then, they are those that come.
+func (m *resolverMemory) status(domains []dns.Name) (list []ResolverStatus) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if m.domain != nil {
-		domain = m.domain
+	if !m.isUsed {
+		m.setDomains(domains)
 	}
-	for _, r := range m.conditions {
-		if r != nil {
-			list = append(list, r.status(domain, m.backSince))
-		}
+	for _, r := range slices.Concat(m.conditions...) {
+		list = append(list, r.status(m.backSince))
 	}
 	return list
 }
 
-// setConditions makes the conditions fit a new list. stays returns the place in the last list of one that goes on, or -1. The
-// caller holds mu, and has not changed the list yet.
-func (m *resolverMemory) setConditions(list []Resolver, stays func(Resolver) int) {
-	var conditions []*resolverCondition
+// setConditions makes the conditions fit new lists. stays returns the place in the last list of the resolver r, which is at place i now,
+// or -1 if it does not go on. The caller holds mu, and has not changed the lists yet.
+func (m *resolverMemory) setConditions(list []Resolver, domains []dns.Name, stays func(i int, r Resolver) int) {
+	var conditions [][]*resolverCondition
+	goesOn := make(map[*resolverCondition]bool)
 	for i, r := range list {
 		if r.Open == nil && slices.ContainsFunc(list[:i], func(other Resolver) bool { return other.Open == nil && other.key("") == r.key("") }) {
 			conditions = append(conditions, nil) // it is there twice
 			continue
 		}
-		c := new(resolverCondition)
-		if old := stays(r); old >= 0 && m.conditions[old] != nil {
-			c = m.conditions[old]
-			m.conditions[old] = nil
+		var row []*resolverCondition
+		for _, domain := range domains {
+			var c *resolverCondition
+			if old := stays(i, r); old >= 0 {
+				c = m.condition(old, domainKey(domain))
+			}
+			if c == nil {
+				c = new(resolverCondition)
+			}
+			c.resolver, c.domain = r, domain
+			goesOn[c] = true
+			row = append(row, c)
 		}
-		c.resolver = r
-		conditions = append(conditions, c)
+		conditions = append(conditions, row)
 	}
-	for _, c := range m.conditions {
-		if c != nil {
-			c.left = true
-		}
+	for _, c := range slices.Concat(m.conditions...) {
+		c.left = !goesOn[c]
 	}
 	m.conditions = conditions
 }
 
-// forgetConditions is for another network or domain. The caller holds mu.
+// condition returns the one of the resolver at place i of the list for a domain, or nil if there is none. The caller holds mu.
+func (m *resolverMemory) condition(i int, domain string) *resolverCondition {
+	for _, c := range m.conditions[i] {
+		if domainKey(c.domain) == domain {
+			return c
+		}
+	}
+	return nil
+}
+
+// setDomains is for new domains. How good a resolver is depends on the domain, so only what is about one that stays goes on. The
+// caller holds mu.
+func (m *resolverMemory) setDomains(domains []dns.Name) {
+	m.setConditions(m.list, domains, func(i int, _ Resolver) int { return i })
+	m.domains = domains
+	has := func(list []dns.Name, key string) bool {
+		return slices.ContainsFunc(list, func(domain dns.Name) bool { return domainKey(domain) == key })
+	}
+	maps.DeleteFunc(m.inVain, func(key string, _ int) bool { return !has(domains, key) })
+	for key := range m.judgements {
+		if !has(domains, key.domain) {
+			m.forgetJudgement(key)
+		}
+	}
+	accepted := slices.Clone(domains)
+	if last := m.accepted.Load(); last != nil {
+		for _, domain := range *last {
+			if len(accepted) < len(domains)+maxOldDomains && !has(accepted, domainKey(domain)) {
+				accepted = append(accepted, domain)
+			}
+		}
+	}
+	m.accepted.Store(&accepted)
+}
+
+// maxOldDomains is how many domains that are not in the list any more the answers can still be about.
+const maxOldDomains = 20
+
+// changeDomains is setDomains for SetDomains. It returns the connections that need an update.
+func (m *resolverMemory) changeDomains(domains []dns.Name) (conns []*manyConn) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.setDomains(domains)
+	return slices.Clone(m.conns)
+}
+
+// current returns the domains that are in use now.
+func (m *resolverMemory) current() []dns.Name {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.domains
+}
+
+// forgetConditions is for another network. The caller holds mu.
 func (m *resolverMemory) forgetConditions() {
-	for i, c := range m.conditions {
-		if c != nil {
+	for _, row := range m.conditions {
+		for i, c := range row {
 			c.left = true
-			m.conditions[i] = &resolverCondition{resolver: c.resolver}
+			row[i] = &resolverCondition{resolver: c.resolver, domain: c.domain}
 		}
 	}
 }
 
 // reportTo is for a new link: the changes go to its OnResolverState, not to that of the last one any more.
-func (m *resolverMemory) reportTo(states *stateQueue, source *stateSource, domain dns.Name) {
+func (m *resolverMemory) reportTo(states *stateQueue, source *stateSource, domains []dns.Name) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if m.domain.String() != domain.String() { // how good a resolver is depends on the domain
-		m.forgetConditions()
-	}
-	m.domain = domain
-	m.report = func(r *resolverCondition) { states.addResolver(source, r, r.status(domain, m.backSince)) }
+	m.setDomains(domains)
+	m.isUsed = true
+	m.report = func(r *resolverCondition) { states.addResolver(source, r, r.status(m.backSince)) }
 }
 
 func (c *manyConn) reportState(r *resolverCondition) {
@@ -362,7 +427,8 @@ func (c *manyConn) lookAtStates(now time.Time) (due time.Time) {
 			working++
 		}
 	}
-	cheapest := [2]float64{c.cheapest(0, now), c.cheapest(1, now)}
+	c.mark(usualPacket)
+	cheapest := [2]float64{c.cheapest(0, now), c.cheapest(longSize, now)}
 	for _, w := range c.ways {
 		others := working > 1 || working == 1 && !w.works(now)
 		if w.conn == nil && others && w.condition.brokenSince.IsZero() { // it can also hang without an error
@@ -409,6 +475,8 @@ func (w *way) looksLike(others bool, cheapest [2]float64, now time.Time) (Resolv
 	silentSince := r.silentAfter(backSince)
 	isLongSilent := (w.resting || isBroken) && (r.state == ResolverUnusable || others && !silentSince.IsZero() && now.Sub(silentSince) >= unusableTime)
 	switch {
+	case w.server == otherServer:
+		return ResolverUnusable, errOtherServer
 	case w.rtt == 0 && r.answered.IsZero():
 		// Only the time counts in which others have answered. Else it is the network. If that loses much, it takes longer.
 		since := w.proof
@@ -435,6 +503,8 @@ func (w *way) looksLike(others bool, cheapest [2]float64, now time.Time) (Resolv
 		return ResolverResting, fmt.Errorf("%w: %w", ErrResolverRefused, errPaused)
 	case w.resting, isBroken, w.isSilent(now):
 		return ResolverResting, reason
+	case !w.isTrusted():
+		return ResolverConnecting, reason
 	}
 	var limit error
 	if now.Before(w.limited.until) {

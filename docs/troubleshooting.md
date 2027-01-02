@@ -24,6 +24,9 @@ The log of the client says why, as far as it can know:
 | `the answers do not come from the tunnel server …` | They may be forged, or the resolver does not support the record type. Try `-doh` or `-dot`, another [record type](resolvers.md#record-types), or another resolver. With `a` or `aaaa`, update a server older than v0.3.0. |
 | `the server has received the handshake, but its answer has not arrived` | Check the public key that the client uses. If it is right, the resolver may lose too many packets or drop long names: try another one, or a smaller `-max-qname-len`. |
 | `the server answers (… times), but not to the handshake` | The resolver may take only short names: try `-max-qname-len 80`, and then `61`, see [Resolvers that take only short names](resolvers.md#resolvers-that-take-only-short-names). Or it loses too many packets: try another one. Or the two sides do not fit together: look at `-dnstt-compat` and `-clientid-size` on both, see [dnstt compatibility](upgrading.md#dnstt-compatibility) and [Client IDs](upgrading.md#client-ids). A server from v0.5 on needs a client of v0.5 or later. |
+| `the domain … leads to another server than the others` | The client works without this domain. All of them have to lead to the same server and the same tunnel, see [Several domains](resolvers.md#several-domains). |
+| `the server of the domain … answers, but not to this tunnel` | This domain probably leads to another server than the others. Check its [DNS records](dns-setup.md#dns-zone), and leave the domain out if that is so. If it is the right server, it probably has `-dnstt-compat`, or a `-clientid-size` other than 2 or 4: take the flag out there and on all its clients at the same time, see [Moving to v0.5](upgrading.md#moving-to-v05). Clients that still have it cannot connect any more. For a server of dnstt, use `dnstt-client`. |
+| `the domain … is too long beside …`, or `the domain … is long` | All queries have to fit the longest domain. Leave it out, or use domains of about the same length, see [Several domains](resolvers.md#several-domains). |
 | `there is no DoH resolver at this address, or the network wants a login first` | Check the URL after `-doh`, or log in to the network. |
 
 Other reasons:
@@ -39,7 +42,7 @@ The network may block the resolver, or filter or change DNS messages. Try these 
 1. Another resolver, for example the one of that network, also with a smaller [`-max-qname-len`](resolvers.md#resolvers-that-take-only-short-names).
 2. Another [transport](client-flags.md#transport): `-doh` or `-dot` if they can be reached, or `-tcp` if only UDP is affected.
 3. Another [record type](resolvers.md#record-types), for example `-record-type https`.
-4. Another domain. Some networks silently drop DNS messages with certain words, so choose a neutral [domain](dns-setup.md#dns-zone). A server can have [several](dns-setup.md#several-domains).
+4. Another domain. Some networks silently drop DNS messages with certain words, so choose a neutral [domain](dns-setup.md#dns-zone). A server can have [several](dns-setup.md#several-domains), and a client can use them [together](resolvers.md#several-domains).
 
 ## It connects, but no website opens
 
@@ -55,7 +58,7 @@ The network may block the resolver, or filter or change DNS messages. Try these 
 
 ## It works for a while, and then nothing gets through
 
-- **The resolver has a limit.** A public resolver may stop answering for a domain when it gets too many queries, Google for example for about 15 minutes. Use another resolver for that time. To avoid it, try `-rps 700` on the client, or with several resolvers `-rps-per-resolver 700`, see [Limits of public resolvers](resolvers.md#limits-of-public-resolvers).
+- **The resolver has a limit.** A public resolver may stop answering for a domain when it gets too many queries, Google for example for about 15 minutes. Use another resolver for that time. To avoid it, try `-rps 700` on the client, or with several resolvers `-rps-per-resolver 700`, see [Limits of public resolvers](resolvers.md#limits-of-public-resolvers). Several domains that are registered separately help as well, see [Several domains](resolvers.md#several-domains).
 - **You use several resolvers, and one has stopped.** The others may accept only small answers. Update the server to v0.4.1 or later, and open its TCP port 53. If the port cannot be opened, use `-mtu 512` on the server, see [Several resolvers](resolvers.md#several-resolvers).
 - **The machine of the server was restarted.** The rules that send port 53 to the server are gone then, unless you have saved them, see [Port 53](dns-setup.md#port-53).
 - **The server was restarted and has no key file.** It makes a new key at each start, and the clients have the old one. Use `-privkey-file`, see [Key management](security.md#key-management).
@@ -84,7 +87,7 @@ The network may block the resolver, or filter or change DNS messages. Try these 
 | `opening UDP listener: …` (server) | With `permission denied`, this user may not use port 53, and with `address already in use`, another program has it, see [Port 53](dns-setup.md#port-53). |
 | `using up to 4 connections to the resolver …` (client) | This is no error, see [Transport](client-flags.md#transport). |
 | `operation not permitted` (client) | A firewall rule, or the table of connections of this computer is full, see [When the table of connections is full](tuning.md#when-the-table-of-connections-is-full). |
-| `resolver … does not answer, but others do` (client) | This is no error: the client uses the others, and tries this one again. |
+| `resolver … does not answer, but others do` (client) | This is no error: the client uses the others, and tries this one again. With `for` and a domain in the line, it is only about this domain. If the line comes for the same domain with all resolvers, check that the server has this domain, and its [DNS records](dns-setup.md#dns-zone). Or the network blocks it. |
 | `resolver … answers only short queries`, or `… has answered only short queries so far` (client) | It takes only short names, see [Resolvers that take only short names](resolvers.md#resolvers-that-take-only-short-names). |
 | `resolver … loses all answers with more than … bytes of data` (client) | Use a smaller [`-mtu`](tuning.md#payload-sizes) on the server. |
 | `no answer for 20s; the session goes on if one comes within …` (client) | The network or the resolver has probably failed. Open connections wait, see [What the client does by itself](client-flags.md#what-the-client-does-by-itself). When it is over, the log says `goes on: the server answers again`. |

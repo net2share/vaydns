@@ -448,6 +448,47 @@ func TestDoHNext(t *testing.T) {
 	}
 }
 
+// If there is no room, a domain gets a place of its own, on the connection with the latest answer.
+func TestDoHOwnPlace(t *testing.T) {
+	const none, s = -1, time.Second
+	all := [4]connState{{8, 3 * s, 0, 0}, {8, 2 * s, 0, 0}, {20, s, 0, 0}, {8, 12 * s, 0, 12 * s}}
+	for _, test := range []struct {
+		name     string
+		conns    [4]connState
+		refused  bool
+		underWay int // for the domain
+		place    int
+	}{
+		{"the others have all places", all, false, 0, 2},
+		{"less than all", all, false, 31, 2},
+		{"as many as all", all, false, 32, none},
+		{"only two connections work", [4]connState{{8, s, 0, 0}, {8, 2 * s, 0, 0}, {underWay: 1}, {underWay: 1}}, false, 15, 0},
+		{"as many as they have", [4]connState{{8, s, 0, 0}, {8, 2 * s, 0, 0}, {underWay: 1}, {underWay: 1}}, false, 16, none},
+		{"no answer yet", [4]connState{{underWay: 8}}, false, 7, 0},
+		{"no answer yet, as many as the first one has", [4]connState{{underWay: 8}}, false, 8, none},
+		{"refused", all, true, 7, 0},
+		{"refused, as many as one has", all, true, 8, none},
+	} {
+		c := connsInState(test.conns, true, test.refused)
+		c.waiting = time.Time{}
+		c.openLane(domainAddr{domain: "a.example"})
+		c.lanes[1].underWay[c.conns[0]] = test.underWay
+		c.lanes[1].underWay[new(dohConn)] = 100 // on one that has died
+		conn := c.ownPlace(c.lanes[1])
+		if place := slices.Index(c.conns, conn); place != test.place {
+			t.Errorf("%s: connection %d, expected %d", test.name, place, test.place)
+		} else if conn != nil && (conn.underWay != test.conns[place].underWay+1 || c.waiting.IsZero()) {
+			t.Errorf("%s: the request is not counted", test.name)
+		}
+		c.limit.refusing, c.limit.tried = true, time.Now()
+		delete(c.lanes[1].underWay, c.conns[0])
+		if c.ownPlace(c.lanes[1]) != nil {
+			t.Errorf("%s: another request after a pause does not wait", test.name)
+		}
+		c.Close()
+	}
+}
+
 // When a connection seems to have died, and the others are not enough, the client must try
 // another one in its place, but not again and again.
 func TestDoHProbeOne(t *testing.T) {
@@ -482,11 +523,11 @@ func TestDoHProbeOne(t *testing.T) {
 		}
 		c.conns[0].broken = strings.HasSuffix(test.name, "has failed")
 		c.conns[1].broken = strings.HasPrefix(test.name, "one has died")
-		if conn := c.probe(true); conn != nil {
+		if conn := c.probe(c.lanes[0], true); conn != nil {
 			t.Errorf("%s: an attempt although a connection has room", test.name)
 		}
 		instead := none
-		if conn := c.probe(false); conn != nil {
+		if conn := c.probe(c.lanes[0], false); conn != nil {
 			instead = slices.Index(c.conns, conn.instead)
 		}
 		if instead != test.instead {
@@ -545,10 +586,17 @@ func TestDoHProbe(t *testing.T) {
 		c.waiting, c.patience, c.probed = ago(test.silence), test.patience, ago(test.probed)
 		if test.probing {
 			c.probing = new(dohConn)
+			c.lanes[0].probing = c.probing
 		}
-		conn := c.probe(test.sent)
+		conn := c.probe(c.lanes[0], test.sent)
 		if (conn != nil) != test.probe || c.patience != test.next || conn != nil && (c.probing != conn || conn.instead != nil || slices.Contains(c.conns, conn)) {
 			t.Errorf("%s: an attempt %v, then a patience of %v; expected %v, %v", test.name, conn != nil, c.patience, test.probe, test.next)
+		}
+		if attempt := c.probing; attempt != nil { // one request for each domain
+			other := new(dohLane)
+			if c.probe(other, true) != attempt || c.probe(other, true) != nil {
+				t.Errorf("%s: the attempt does not get one request of another domain", test.name)
+			}
 		}
 		c.Close()
 	}

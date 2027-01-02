@@ -33,7 +33,7 @@ using up to 4 connections to the resolver at 1.1.1.1:53, because it answers only
 
 | Flag                | Description                                                     |
 | ------------------- | --------------------------------------------------------------- |
-| `-domain NAME`      | Tunnel domain                                                   |
+| `-domain NAME`      | Tunnel domain. Since v0.4.3, it can be given several times, once for each domain and not as a list with commas, see [Several domains](resolvers.md#several-domains). Use domains of the same, short length, above all with a small `-max-qname-len`. |
 | `-listen ADDR`      | Local TCP listen address. With `127.0.0.1:7000`, only programs on this computer can use the tunnel. With `:7000` or `0.0.0.0:7000`, every computer that can reach this one can use it too |
 | `-pubkey-file PATH` | Server public key file                                          |
 | `-pubkey HEX`       | Server public key as hex string (alternative to `-pubkey-file`) |
@@ -62,6 +62,7 @@ There is nothing to set for this. The times are those with the default `-idle-ti
 | What happens | What the client does |
 | ------------ | -------------------- |
 | One of [several resolvers](resolvers.md#several-resolvers) fails | It uses the others. |
+| A resolver or a network blocks or limits one of [several domains](resolvers.md#several-domains) | It uses the others there. |
 | The network or the only resolver fails for up to 2 minutes | It keeps the session, and open connections stand still and then go on. But the website or program at the other end can be less patient: some close a connection after 5 to 60 seconds without data, above all during uploads. Then that transfer breaks, but the session stays, and new connections mostly open within seconds after the outage. From 20 seconds on, it connects to the resolver again and again. New connections wait until it is over. In the [library](client-library.md), only those of `Serve` do: `Dial` returns after 30 seconds, because a program may have another way. |
 | The outage is longer | It tries again until it has a new session. Open connections end with an error, so a program does not take a part of a file for all of it. |
 | The server was started again | It connects again after 3 to 5 seconds. Open connections end. |
@@ -71,7 +72,7 @@ There is nothing to set for this. The times are those with the default `-idle-ti
 | The server uses client IDs of 2 bytes, as before v0.3.0 | It uses them too, see [Client IDs](upgrading.md#client-ids). |
 | A query has almost no room for data, as with `-max-qname-len 61` | Since v0.4.1, it uses client IDs of 2 bytes, see [Queries with little room](upgrading.md#queries-with-little-room). |
 
-The first line, outages of up to 2 minutes and the last line are new in v0.4.1, and the rest is so since v0.3.0. With an older server, the client notices a restart only after 15 seconds, and fewer connections survive an outage. If the client or the server is older than v0.4.1, open connections survive only about 17 seconds.
+The line about several domains is new in v0.4.3. The first line, outages of up to 2 minutes and the last line are new in v0.4.1, and the rest is so since v0.3.0. With an older server, the client notices a restart only after 15 seconds, and fewer connections survive an outage. If the client or the server is older than v0.4.1, open connections survive only about 17 seconds.
 
 ## UDP
 

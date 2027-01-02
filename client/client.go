@@ -150,9 +150,9 @@ type Resolver struct {
 	//
 	// An error of ReadFrom or WriteTo ends the session, except for a timeout or a
 	// syscall.Errno such as ENETUNREACH: these can pass. With Resolvers, also with a single
-	// entry, the tunnel opens this one again and the session goes on, as in an outage if all
-	// of them fail. It also goes on while the tunnel connects to the resolver again after
-	// Reset or in a silence.
+	// entry, or with TunnelServer.Domains, the tunnel opens this one again and the session
+	// goes on, as in an outage if all of them fail. It also goes on while the tunnel connects
+	// to the resolver again after Reset or in a silence.
 	Open func(ctx context.Context) (net.PacketConn, error)
 
 	// RPS is how many queries per second this resolver gets at most; 0 or less means no limit of its own. The limit of
@@ -263,8 +263,18 @@ func (r *Resolver) checkAddr() error {
 
 // TunnelServer holds tunnel server configuration (domain + public key).
 type TunnelServer struct {
-	Addr   dns.Name // the tunnel domain, not the address of the server
-	PubKey string   // the 64 hex digits that vaydns-server -gen-key prints
+	Addr dns.Name // the tunnel domain, not the address of the server
+
+	// Domains, if set, are several domains of the same server, which are used together for one session. Then Addr must be
+	// empty. The server has to be v0.4.0 or later, with all of them in its settings. Each resolver is judged for each domain
+	// by itself, so one that a resolver blocks or limits is used less there, and still through the others. One that leads to
+	// another server is left out; behind a DNS router, each tunnel is a server of its own.
+	//
+	// The longest one sets how much data all queries can have, so domains of about the same length are best. Everybody on the
+	// way who can see the queries, and each resolver, can see that all of these domains belong together.
+	Domains []dns.Name
+
+	PubKey string // the 64 hex digits that vaydns-server -gen-key prints
 
 	decodedNoisePubKey []byte // by NewTunnelServer, for programs that clear PubKey after it
 
@@ -283,7 +293,7 @@ type TunnelServer struct {
 	DnsttCompat bool
 
 	// ClientIDSize is the ClientID size in bytes (default: 0 or less = 4, or 2 if the
-	// server does not understand 4 or Addr is too long for it, see DefaultClientIDSize).
+	// server does not understand 4 or the longest domain is too long for it, see DefaultClientIDSize).
 	// The sessions of Connect, Dial, Serve and ListenAndServe also prefer 2 if a query has room
 	// for less than 6 bytes of data with 4, as with a MaxQnameLen of 61.
 	// Ignored when DnsttCompat is true.
@@ -306,9 +316,9 @@ type TunnelServer struct {
 	// unlimited).
 	MaxNumLabels int
 
-	// RPS limits outgoing DNS queries per second, for all resolvers of the tunnel together (default:
-	// 0 or less = unlimited). The queries go out evenly. A fraction is left out, and the most is
-	// 100,000.
+	// RPS limits outgoing DNS queries per second, for all resolvers and domains of the tunnel together
+	// (default: 0 or less = unlimited). The queries go out evenly. A fraction is left out, and the
+	// most is 100,000.
 	RPS float64
 
 	// RecordType selects the DNS record type for downstream data.
@@ -393,9 +403,10 @@ func (ts *TunnelServer) whatToCheck() string {
 	if ts.DnsttCompat {
 		return same + " and dnstt compatibility"
 	}
-	size, about := ts.wireConfig(ts.Addr).ClientIDSize, ""
+	domain := ts.longest()
+	size, about := ts.wireConfig(domain).ClientIDSize, ""
 	switch {
-	case ts.findsIDSize(ts.Addr):
+	case ts.findsIDSize(domain):
 		about = fmt.Sprintf("or %d, as before v0.3.0; the client tries both", oldClientIDSize)
 	case ts.ClientIDSize <= 0:
 		about = fmt.Sprintf("the domain is too long for %d", DefaultClientIDSize)
@@ -412,12 +423,12 @@ func (ts *TunnelServer) aboutLongNames() string {
 		return ""
 	}
 	const some = "; some resolvers drop long names: try "
-	short := *ts
+	short, domain := *ts, ts.longest()
 	short.MaxQnameLen = shortQnameLen
 	switch {
-	case short.nameMTU(ts.Addr, short.wireConfig(ts.Addr)) >= minMTU:
+	case short.nameMTU(domain, short.wireConfig(domain)) >= minMTU:
 		return fmt.Sprintf(some+"a maximum QNAME length of %d", shortQnameLen)
-	case short.nameMTU(ts.Addr, turbotunnel.WireConfig{ClientIDSize: oldClientIDSize}) >= minMTU:
+	case short.nameMTU(domain, turbotunnel.WireConfig{ClientIDSize: oldClientIDSize}) >= minMTU:
 		return fmt.Sprintf(some+"a maximum QNAME length of %d with client ID size %d, if the server accepts it", shortQnameLen, oldClientIDSize)
 	}
 	return some + "a tunnel with a shorter domain"
@@ -497,7 +508,7 @@ type Tunnel struct {
 	// The calls are like those of OnState, and in one order with them: there is never more than one at a time.
 	// So the function may use the tunnel, for example SetResolvers. A change that is waiting for the function
 	// still comes after SetResolvers has taken the resolver out. If more than 100 calls wait, older ones about the
-	// same resolver are left out. After Close, at most one call can come that was just about to begin.
+	// same resolver and domain are left out. After Close, at most one call can come that was just about to begin.
 	//
 	// Resolvers with Open have no type and no address. If there are several, only the order in ResolverStatus tells
 	// them apart. The Initiate* steps do not call this function.
@@ -505,7 +516,7 @@ type Tunnel struct {
 
 	// Logger is for the messages of Connect, Dial and Serve; nil means slog.Default(). To
 	// turn them off, use slog.New(slog.DiscardHandler). Each has the attribute "tunnel" with
-	// the tunnel domain. The levels are: Info when a session begins, Warn when the tunnel
+	// the tunnel domain, or the first of Domains. The levels are: Info when a session begins, Warn when the tunnel
 	// does not work at the moment or a setting is bad, and Debug for single connections and
 	// for errors that Connect or Dial return. No message contains a key, a password, or more
 	// than the host of the URL of a DoH resolver, but addresses of resolvers can be in them.
@@ -607,6 +618,7 @@ type transport struct {
 	dnsPacketConn *DNSPacketConn
 	cancel        context.CancelFunc // ends the context of resolverConn, or nil
 	atOnce        bool               // whether not to wait until one of Resolvers is open
+	from          dns.Name           // the domain of the queries for a manyConn, see there
 }
 
 // errClosed is the error of calls that Close has ended.
@@ -760,6 +772,7 @@ func (t *Tunnel) InitiateResolverConnection() error {
 		return err
 	}
 	var tr transport
+	tr.from = t.TunnelServer.Addr
 	err := t.openResolver(ctx, &tr)
 	closeOld := func() {}
 	defer func() { closeOld() }() // after t.mu is unlocked
@@ -841,7 +854,7 @@ func (t *Tunnel) openResolver(ctx context.Context, tr *transport) error {
 		fingerprints: t.fingerprintList,
 	}
 	if memory := t.ownMemory(); memory.isSet() {
-		conn, err := openMany(ctx, memory, t.TunnelServer.Addr.String(), o, tr.atOnce)
+		conn, err := openMany(ctx, memory, tr.from, o, tr.atOnce)
 		if err != nil {
 			return err
 		}
@@ -1075,7 +1088,7 @@ func (t *Tunnel) InitiateDNSPacketConn(domain dns.Name) error {
 		return errors.New("resolver connection is not initialized")
 	}
 	tr := t.transport
-	t.openDNS(&tr, domain)
+	t.openDNS(&tr, domain, nil)
 	closeOld = t.replace(tr)
 	return nil
 }
@@ -1090,17 +1103,31 @@ func (t *Tunnel) rateLimiter() *RateLimiter {
 	return cmp.Or(t.original, t).queryRate.limiter(rps)
 }
 
-func (t *Tunnel) openDNS(tr *transport, domain dns.Name) {
+// openDNS puts the DNS encoding on top of tr, with this domain. The answers can also be about others, if they are not nil.
+func (t *Tunnel) openDNS(tr *transport, domain dns.Name, others *atomic.Pointer[[]dns.Name]) {
 	maxQnameLen := t.TunnelServer.effectiveMaxQnameLen()
 	rrType, _ := t.TunnelServer.rrType() // see check
-	isAnswer := func(resp *dns.Message) bool { return isAnswer(resp, domain, rrType) }
+	isAnswer := func(resp *dns.Message) bool { return isAnswer(resp, domainOf(resp, domain, others), rrType) }
 	tr.isAnswer.Store(&isAnswer)
 	var search *idSearch
 	if t.TunnelServer.findsIDSize(domain) {
 		// The original remembers it for later sessions.
 		search = newIDSearch(&cmp.Or(t.original, t).idMemory, tr.forgedStats.logger())
+		if others != nil {
+			memory := t.ownMemory()
+			search.domain = func(resp *dns.Message) dns.Name {
+				if len(memory.current()) < 2 { // SetDomains can change it
+					return nil
+				}
+				return domainOf(resp, domain, others)
+			}
+		}
 	}
-	tr.dnsPacketConn = newDNSPacketConn(tr.resolverConn, tr.remoteAddr, domain, t.rateLimiter(), maxQnameLen, t.TunnelServer.MaxNumLabels, t.TunnelServer.wireConfig(domain), tr.forgedStats, rrType, t.effectivePacketQueueSize(), t.effectiveQueueOverflowMode(), search)
+	tr.dnsPacketConn = newDNSPacketConn(tr.resolverConn, tr.remoteAddr, domain, others, t.rateLimiter(), maxQnameLen, t.TunnelServer.MaxNumLabels, t.TunnelServer.wireConfig(domain), tr.forgedStats, rrType, t.effectivePacketQueueSize(), t.effectiveQueueOverflowMode(), search)
+	if path := tr.forgedStats.pathStats(); path != nil && others != nil {
+		news := tr.dnsPacketConn.news
+		path.news.Store(&news)
+	}
 }
 
 // InitiateKCPConn opens a KCP connection over the DNS packet connection.
@@ -1285,7 +1312,7 @@ func (t *Tunnel) OpenStream() (net.Conn, error) {
 	if err != nil {
 		return nil, err
 	}
-	return newStreamConn(stream, conv, t.TunnelServer.Addr), nil
+	return newStreamConn(stream, conv, t.TunnelServer.domains()[0]), nil
 }
 
 func (t *Tunnel) openStream() (stream *smux.Stream, conv uint32, err error) {
@@ -1352,6 +1379,8 @@ func (tr *transport) close() {
 // ensure a clean transport stack.
 func (t *Tunnel) resetTransport(ctx context.Context, tr *transport) error {
 	tr.close()
+	memory := t.ownMemory()
+	tr.from = longestOf(memory.current())
 	if err := t.openResolver(ctx, tr); err != nil {
 		return err
 	}
@@ -1359,7 +1388,7 @@ func (t *Tunnel) resetTransport(ctx context.Context, tr *transport) error {
 		tr.close()
 		return context.Cause(ctx)
 	}
-	t.openDNS(tr, t.TunnelServer.Addr)
+	t.openDNS(tr, tr.from, &memory.accepted)
 	return nil
 }
 

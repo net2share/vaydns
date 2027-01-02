@@ -249,6 +249,37 @@ func TestFindNoIDSize(t *testing.T) {
 	}
 }
 
+// A server with client IDs of another size answers, but never gets further. With several domains, it can also be another server, and the log names the
+// domain. With only one, also after SetDomains, the advice is about the size. TestFindNoIDSize is for a tunnel that never had several.
+func TestFindNoIDSizeWithDomains(t *testing.T) {
+	names := []string{"t.example.com", "t.example.org"}
+	const size, domain = "client IDs neither of 4 bytes nor of 2: set ClientIDSize", "the server of the domain t.example.com answers, but not to this tunnel: the domain may lead to another server than the others"
+	for _, test := range []struct{ first, then, wanted, other string }{{"both", "", domain, size}, {"both", "one", size, domain}, {"one", "", size, domain}} {
+		t.Run(test.first+test.then, func(t *testing.T) {
+			hook := recordLog(t, log.InfoLevel)
+			privkey, pubkey := newKey(t)
+			list := names
+			if test.first == "one" {
+				list = names[:1]
+			}
+			tunnel := newDomainsClient(t, pubkey, client.Resolver{ResolverType: client.ResolverTypeUDP, ResolverAddr: newSizedServer(t, privkey, 8)}, list...)
+			if test.then == "one" {
+				if err := tunnel.SetDomains(mustParseNames(t, names[:1]...)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			done := make(chan error, 1)
+			go func() { done <- tunnel.ListenAndServe("127.0.0.1:0") }()
+			waitFor(t, "a warning", func() bool { return logged(hook, size)+logged(hook, domain) > 0 })
+			tunnel.Close()
+			<-done
+			if n, others := logged(hook, test.wanted), logged(hook, test.other); n != 1 || others > 0 {
+				t.Errorf("%d warnings as expected, %d others", n, others)
+			}
+		})
+	}
+}
+
 // When the server is updated, or an older one comes back, the client connects again.
 func TestIDSizeAfterUpdate(t *testing.T) {
 	hook := recordLog(t, log.DebugLevel)

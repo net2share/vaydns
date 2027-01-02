@@ -74,7 +74,10 @@ type idSearch struct {
 	memory *idMemory
 	log    logger
 	wake   chan struct{} // tells sendLoop to call again
-	over   atomic.Bool   // whether recvLoop need not call received
+	// domain returns the one that an answer is about, or nil if the tunnel has only one. With several, the server behind it can also be another one.
+	// It is nil for a tunnel that never has several.
+	domain func(resp *dns.Message) dns.Name
+	over   atomic.Bool // whether recvLoop need not call received
 
 	mu      sync.Mutex
 	conv    uint32                  // the KCP conversation
@@ -105,14 +108,26 @@ type idMemory struct {
 }
 
 func newIDSearch(memory *idMemory, log logger) *idSearch {
-	s := &idSearch{memory: memory, log: log, wake: make(chan struct{}, 1)}
-	for { // until none is the beginning of the other: an old server takes a longer one for that
-		s.ids = [2]turbotunnel.ClientID{turbotunnel.NewClientID(DefaultClientIDSize), turbotunnel.NewClientID(oldClientIDSize)}
-		if !strings.HasPrefix(string(s.ids[0]), string(s.ids[1])) {
-			s.start(0)
-			return s
+	s := &idSearch{memory: memory, log: log, wake: make(chan struct{}, 1), ids: newIDs(DefaultClientIDSize, oldClientIDSize)}
+	s.start(0)
+	return s
+}
+
+// newIDs returns ClientIDs of these sizes, of which none is the beginning of the other: an old server takes a longer one for that.
+func newIDs(first, second int) (ids [2]turbotunnel.ClientID) {
+	for {
+		ids = [2]turbotunnel.ClientID{turbotunnel.NewClientID(first), turbotunnel.NewClientID(second)}
+		if !strings.HasPrefix(string(ids[0]), string(ids[1])) && !strings.HasPrefix(string(ids[1]), string(ids[0])) {
+			return ids
 		}
 	}
+}
+
+// renew takes other ClientIDs for the next KCP conversation, see leaveHandshake. It may have begun already, but has not sent anything.
+func (s *idSearch) renew() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.ids, s.first, s.waiting = newIDs(s.ids[0].Len(), s.ids[1].Len()), nil, nil
 }
 
 // beginShort is for the next call of start: the client uses only oldClientIDSize. refused is called when the server does not understand it.
@@ -213,7 +228,7 @@ func (s *idSearch) received(resp *dns.Message, payload []byte) (use bool) {
 	}
 	if !s.hasSession(payload) {
 		if len(payload) == 0 && i >= 0 {
-			s.isEmpty(i, label)
+			s.isEmpty(i, label, resp)
 		}
 		return true // KCP ignores the packets of others
 	}
@@ -244,7 +259,7 @@ func (s *idSearch) received(resp *dns.Message, payload []byte) (use bool) {
 
 // isEmpty records an empty answer to the query with the ClientID i and this first label. The
 // caller holds s.mu.
-func (s *idSearch) isEmpty(i int, label string) {
+func (s *idSearch) isEmpty(i int, label string, resp *dns.Message) {
 	if i == 0 && !s.both {
 		isPoll := len(label) == base32Encoding.EncodedLen(s.ids[0].Len()+pollNonceLen)
 		n := slices.Index(s.waiting, label)
@@ -272,10 +287,18 @@ func (s *idSearch) isEmpty(i int, label string) {
 		}
 	}
 	s.empty[i]++
-	if min(s.empty[0], s.empty[1]) >= neitherAnswers && !s.memory.warned.Swap(true) {
-		s.log.Warnf("the server answers, but it understands client IDs neither of %d bytes nor of %d: set ClientIDSize to the size that it uses, or DnsttCompat",
-			DefaultClientIDSize, oldClientIDSize)
+	if min(s.empty[0], s.empty[1]) < neitherAnswers || s.memory.warned.Swap(true) {
+		return
 	}
+	if s.domain != nil {
+		if domain := s.domain(resp); domain != nil {
+			s.log.Warnf("the server of the domain %s answers, but not to this tunnel: the domain may lead to another server than the others; if it is the right one, it uses client IDs of another size than %d or %d bytes: set ClientIDSize, or DnsttCompat",
+				domain, DefaultClientIDSize, oldClientIDSize)
+			return
+		}
+	}
+	s.log.Warnf("the server answers, but it understands client IDs neither of %d bytes nor of %d: set ClientIDSize to the size that it uses, or DnsttCompat",
+		DefaultClientIDSize, oldClientIDSize)
 }
 
 // ask makes sendLoop repeat the first packet and then poll twice, because an old server waits

@@ -91,6 +91,39 @@ func (f resolverFlag) Set(addr string) error {
 	return nil
 }
 
+// domainFlag adds a tunnel domain each time it is given. An empty value takes those before it back, as with resolverFlag.
+type domainFlag struct{ list *[]string }
+
+func (f domainFlag) String() string { return "" }
+
+func (f domainFlag) Set(name string) error {
+	if name == "" {
+		*f.list = nil
+		return nil
+	}
+	*f.list = append(*f.list, name)
+	return nil
+}
+
+// newTunnelServer is client.NewTunnelServer for one or more domains.
+func newTunnelServer(domains []string, pubkey string) (ts client.TunnelServer, err error) {
+	var list []dns.Name
+	for i, name := range domains {
+		if strings.Contains(name, ",") {
+			return ts, fmt.Errorf("invalid domain %q: use -domain once for each domain", name)
+		}
+		if ts, err = client.NewTunnelServer(name, pubkey); err != nil {
+			return ts, err
+		}
+		list = append(list, ts.Addr)
+		flagNames[fmt.Sprintf("Domains[%d]", i)] = "-domain"
+	}
+	if len(list) > 1 {
+		ts.Addr, ts.Domains = nil, list
+	}
+	return ts, nil
+}
+
 // nameResolvers makes messages of the library about the resolvers use the flags they come from.
 func nameResolvers(resolvers []client.Resolver) {
 	if len(resolvers) == 1 {
@@ -114,7 +147,7 @@ func (f *formatter) Format(entry *log.Entry) ([]byte, error) {
 func main() {
 	var showVersion bool
 	var resolvers []client.Resolver
-	var domainArg string
+	var domains []string
 	var listenAddr string
 	var pubkeyFilename string
 	var pubkeyString string
@@ -195,7 +228,7 @@ Known TLS fingerprints for -utls are:
 	flag.StringVar(&utlsDistribution, "utls",
 		client.DefaultFingerprints,
 		"choose TLS fingerprint from weighted distribution")
-	flag.StringVar(&domainArg, "domain", "", "tunnel domain (e.g., t.example.com)")
+	flag.Var(domainFlag{&domains}, "domain", "tunnel `domain` (e.g., t.example.com); several domains of the same server can be given, to use all of them together (server v0.4.0 or later)")
 	flag.StringVar(&listenAddr, "listen", "", "TCP address to listen on for local connections (e.g., 127.0.0.1:7000)")
 	flag.IntVar(&maxQnameLen, "max-qname-len", client.DefaultMaxQnameLen, "maximum total QNAME length in wire format (0 = default, 253 with -dnstt-compat); v0.5 has -max-name-length instead, which counts the characters, one less")
 	flag.IntVar(&maxNumLabels, "max-num-labels", 0, "maximum number of data labels in query name (0 = unlimited)")
@@ -243,7 +276,7 @@ Known TLS fingerprints for -utls are:
 		flag.Usage()
 		os.Exit(process.ExitConfig)
 	}
-	if domainArg == "" {
+	if len(domains) == 0 {
 		fmt.Fprintf(os.Stderr, "the -domain option is required\n")
 		os.Exit(process.ExitConfig)
 	}
@@ -251,7 +284,7 @@ Known TLS fingerprints for -utls are:
 		fmt.Fprintf(os.Stderr, "the -listen option is required\n")
 		os.Exit(process.ExitConfig)
 	}
-	log.Infof("using domain: %s", domainArg)
+	log.Infof("using domain: %s", strings.Join(domains, ", "))
 
 	// Resolve public key.
 	var pubkeyHex string
@@ -367,7 +400,7 @@ Known TLS fingerprints for -utls are:
 	process.ExitOnSignal()
 	process.RaiseNetBindService()
 
-	ts, err := client.NewTunnelServer(domainArg, pubkeyHex)
+	ts, err := newTunnelServer(domains, pubkeyHex)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "%v\n", err)
 		os.Exit(process.ExitConfig)

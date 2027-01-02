@@ -74,9 +74,9 @@ If you want an AAAA record, all of this must be right:
 
 ## Several domains
 
-With DNSTM, add one tunnel for each domain, and run them together with `sudo dnstm router mode multi`. Each makes a key of its own, unless you give it one, see [Move a server to DNSTM](run-a-server.md#move-a-server-to-dnstm). The rest of this section is for a server set up by hand.
+With DNSTM, add one tunnel for each domain, and run them together with `sudo dnstm router mode multi`. A client can use only one of these domains at a time, because each tunnel is a server of its own. Each makes a key of its own, unless you give it one, see [Move a server to DNSTM](run-a-server.md#move-a-server-to-dnstm). The rest of this section is for a server set up by hand.
 
-One server can have several domains, for example because some networks block one of them. The key is the same for all, and each client uses one of them. Give each domain an NS record; all of them can point to the same `tns`. For domains below the same name, such as `a.t.example.com` and `b.t.example.com`, the one of `t` is enough. Then use `-domain` several times, or a file:
+One server can have several domains, for example because some networks block one of them, or because resolvers limit the queries for each registered domain. Against such a limit, only domains that are registered separately help. The key is the same for all. A client can use one of them, or, since v0.4.3, [several together](resolvers.md#several-domains). Give each domain an NS record; all of them can point to the same `tns`. For domains below the same name, such as `a.t.example.com` and `b.t.example.com`, the one of `t` is enough. Then use `-domain` several times, or a file:
 
 ```sh
 ./vaydns-server -udp :5300 -privkey-file server.key -upstream 127.0.0.1:8000 \
@@ -89,7 +89,7 @@ One server can have several domains, for example because some networks block one
 The file has one domain in each line, and comments after a `#`. The server looks at it once a second and takes changes without a restart. Write a new file and rename it to the old name (`mv`), so that the server never reads half of it. In a container, mount the directory of the file: if you mount the file itself, the container keeps the old one.
 
 - If the new file has a mistake, or is missing, the server keeps all its domains, and the log says why. At the start, the server ends with an error instead.
-- Users of the other domains notice nothing. Users of a domain that you remove lose their connection.
+- Users of the other domains notice nothing. Users of a domain that you remove lose their connection, unless their client has others as well.
 - Put a new domain into the file before you add its NS record, so that no resolver remembers that its names do not exist.
 - Domains must be beside each other. If one is below another, such as `a.t.example.com` and `t.example.com`, the server cannot always tell the queries for them apart, so it refuses them. Use only one of them, or domains beside each other, such as `a.t.example.com` and `b.t.example.com`. A second server does not help, because resolvers send the queries for both to the server of `t.example.com`.
 - The server compares each query with all domains. With 10 domains, that takes no time that matters; with 870, a query takes up to about twice as long as with one. The file can have up to 16 kB.

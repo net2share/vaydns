@@ -69,7 +69,7 @@ func TestOneRateLimiterForAllSessions(t *testing.T) {
 		for _, of := range []*Tunnel{tunnel, tunnel, {original: tunnel, TunnelServer: tunnel.TunnelServer}} {
 			resolver := newRecordingResolver()
 			tr := &transport{resolverConn: resolver, remoteAddr: turbotunnel.DummyAddr{}, isAnswer: new(answerFilter)}
-			of.openDNS(tr, dns.Name{[]byte("t"), []byte("example")})
+			of.openDNS(tr, dns.Name{[]byte("t"), []byte("example")}, nil)
 			limiters = append(limiters, tr.dnsPacketConn.rateLimiter.Load())
 			tr.dnsPacketConn.Close()
 			close(resolver.answers)
@@ -263,7 +263,7 @@ func testNothingAfterLeave(t *testing.T, resolverType ResolverType, inList bool)
 	memory := new(resolverMemory)
 	if inList {
 		memory.set([]Resolver{r})
-		transport, err = openMany(t.Context(), memory, "t.example.com", o, false)
+		transport, err = openMany(t.Context(), withDomains(memory, lineDomains), lineDomains[0], o, false)
 	} else {
 		transport, addr, err = r.connect(t.Context(), o)
 	}
@@ -364,7 +364,7 @@ func TestLastRequestAfterClose(t *testing.T) {
 			if inList {
 				memory := new(resolverMemory)
 				memory.set([]Resolver{r})
-				transport, err = openMany(t.Context(), memory, "t.example.com", o, false)
+				transport, err = openMany(t.Context(), withDomains(memory, lineDomains), lineDomains[0], o, false)
 			} else {
 				transport, _, err = r.connect(t.Context(), o)
 			}

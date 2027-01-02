@@ -74,7 +74,7 @@ The website has the docs of the latest release. Those of this branch are in [doc
 | [Docker](https://net2share.com/vaydns/docker/) | The container image |
 | [Proxies](https://net2share.com/vaydns/proxies/) | HTTP, SOCKS, SSH and Tor behind the tunnel, and Unix sockets |
 | [Server flags](https://net2share.com/vaydns/server-flags/), [client flags](https://net2share.com/vaydns/client-flags/) | All settings, and what the client does by itself |
-| [Resolvers](https://net2share.com/vaydns/resolvers/) | Limits of public resolvers, short names, record types |
+| [Resolvers](https://net2share.com/vaydns/resolvers/) | Limits of public resolvers, several domains, short names, record types |
 | [Tuning](https://net2share.com/vaydns/tuning/) | Slow websites, payload sizes, UDP sockets |
 | [Troubleshooting](https://net2share.com/vaydns/troubleshooting/) | What to try when something does not work |
 | [Upgrading](https://net2share.com/vaydns/upgrading/) | v0.3, v0.4 and v0.5, client IDs, compatibility with dnstt |
