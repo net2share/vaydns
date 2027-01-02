@@ -1193,7 +1193,10 @@ func (t *Tunnel) openKCP(tr *transport, mtu int) (*kcp.UDPSession, *liveness, er
 	if search := tr.dnsPacketConn.search; search != nil { // last, because an error must not disturb the old session
 		search.start(conn.GetConv())
 	}
-	tr.dnsPacketConn.live.Store(live)
+	// The old session may have ended while it held back everything. Without this, the packets of the new one would wait for the same answer.
+	if old := tr.dnsPacketConn.live.Swap(live); old != nil {
+		old.release()
+	}
 	return conn, live, nil
 }
 

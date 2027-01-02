@@ -157,6 +157,7 @@ type Session struct {
 
 	sessionIsActive int32        // flag session is active
 	acceptDeadline  atomic.Value // deadline for Accept()
+	peerBuffer      uint32       // see PeerBuffer
 
 	shaper           chan *writeRequest // a shaper for writing
 	sq               *shaperQueue
@@ -522,6 +523,7 @@ func (s *Session) recvLoop() {
 				return
 			}
 
+			atomic.StoreUint32(&s.peerBuffer, updHdr.Window()) // VayDNS: new
 			// update the window size for the corresponding stream
 			s.streamLock.Lock()
 			if stream, ok := s.streams[sid]; ok {
@@ -535,6 +537,13 @@ func (s *Session) recvLoop() {
 		}
 	}
 }
+
+// IsKeepalive returns whether p, which a Session has written to the connection below, is a keepalive. VayDNS: new.
+func IsKeepalive(p []byte) bool { return len(p) == headerSize && p[1] == cmdNOP }
+
+// PeerBuffer returns how many bytes the peer buffers for a stream, or 0 before it has said that, when it has read something of one. This is
+// not peerWindow of a stream, which begins with a guess. VayDNS: new.
+func (s *Session) PeerBuffer() uint32 { return atomic.LoadUint32(&s.peerBuffer) }
 
 // keepalive sends NOP frames periodically to keep the connection alive
 func (s *Session) keepalive() {

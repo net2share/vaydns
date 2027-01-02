@@ -30,15 +30,19 @@ import (
 
 // path is a way to a server that a test can interrupt.
 type path struct {
-	resolver client.Resolver
-	server   *resolverServer // for the resolver, or nil for UDP
-	pubkey   string
-	queries  atomic.Int64
-	silent   atomic.Bool            // the server gets no queries
-	other    atomic.Pointer[string] // the address of a server that gets them instead, or nil
-	delay    atomic.Int64           // of the queries
-	cut      func()                 // the resolver cannot be reached any more
-	restore  func()                 // the end of cut
+	resolver   client.Resolver
+	server     *resolverServer // for the resolver, or nil for UDP
+	pubkey     string
+	privkey    []byte // of the server, and its address, only for the tests that set them
+	serverAddr string
+	queries    atomic.Int64
+	silent     atomic.Bool            // the server gets no queries
+	answers    atomic.Int64           // in a silence: the server gets them, until so many of its answers have arrived
+	refuses    atomic.Bool            // the same, and the resolver answers each of them with REFUSED
+	other      atomic.Pointer[string] // the address of a server that gets them instead, or nil
+	delay      atomic.Int64           // of the queries
+	cut        func()                 // the resolver cannot be reached any more
+	restore    func()                 // the end of cut
 }
 
 // newPath returns a path over a resolver of the kind UDP, TCP, DoT or DoH.
@@ -109,7 +113,12 @@ func (p *path) relay(conn net.PacketConn, serverAddr string) {
 		p.queries.Add(1)
 		go func() {
 			time.Sleep(time.Duration(p.delay.Load()))
-			if p.silent.Load() {
+			if p.refuses.Load() && n > 3 {
+				query[2], query[3] = query[2]|0x80, 0x80|5
+				conn.WriteTo(query[:n], addr)
+				return
+			}
+			if p.silent.Load() && p.answers.Load() <= 0 {
 				return
 			}
 			to := serverAddr
@@ -124,7 +133,7 @@ func (p *path) relay(conn net.PacketConn, serverAddr string) {
 			server.Write(query[:n])
 			server.SetReadDeadline(time.Now().Add(5 * time.Second))
 			answer := make([]byte, 4096)
-			if n, err := server.Read(answer); err == nil && !p.silent.Load() {
+			if n, err := server.Read(answer); err == nil && (!p.silent.Load() || p.answers.Add(-1) >= 0) {
 				conn.WriteTo(answer[:n], addr)
 			}
 		}()

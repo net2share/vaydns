@@ -3,6 +3,7 @@ package line
 import (
 	"encoding/binary"
 	"math"
+	"slices"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -73,6 +74,113 @@ func (l *testLine) leave(count int) {
 		l.Leaves(l.queue[0], time.Now())
 		l.queue = l.queue[1:]
 	}
+}
+
+// When the packets that wait get another order, those that came before the first one that leaves still wait, and need no copy.
+func TestSorted(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		l := newTestLine(t)
+		l.send(0, 4)
+		time.Sleep(time.Second)
+		for i := range uint32(3) {
+			l.pass(data(4+i), 0, false, "a new segment")
+		}
+		l.pass(data(1), 0, false, "a copy of a lost one")
+		l.pass(data(2), 0, false, "another one")
+		l.queue = [][]byte{data(1), data(4), data(5), data(6)} // and 2 has got lost there
+		l.Sorted(slices.Values(l.queue))
+		l.pass(data(2), 0, false, "a copy of the one that is not there")
+		l.queue = l.queue[:4]
+		for range l.queue {
+			for _, p := range l.queue {
+				l.pass(p, 0, true, "a copy of one that waits")
+			}
+			l.leave(1)
+		}
+		l.pass(data(0), 0, false, "a copy of one that has left long ago")
+		l.queue = nil
+		l.pass(data(0), 0, false, "the same after it was lost")
+	})
+}
+
+// What has left as a question does not wait any more. But it keeps its place in the queue, and when it leaves from there as well, it does
+// not count twice.
+func TestAsked(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		l := newTestLine(t)
+		waiting := func(when string, expected int) {
+			t.Helper()
+			if l.waiting != expected*full {
+				t.Errorf("%s: %d bytes wait, expected %d segments", when, l.waiting, expected)
+			}
+		}
+		l.Taken(maxWaiting * full)
+		for i := range uint32(maxWaiting) {
+			l.pass(data(i), 0, false, "new")
+		}
+		waiting("the queue stands still", maxWaiting)
+		if !l.isFull() {
+			t.Error("there is room")
+		}
+		l.Asked(data(0))
+		l.Asked(data(1))
+		l.Asked(data(0))
+		waiting("two have left as questions", maxWaiting-2)
+		if l.isFull() {
+			t.Error("there is no room after the questions")
+		}
+		time.Sleep(time.Minute)
+		if _, useless := l.Check(data(1), time.Now(), time.Second, false); !useless {
+			t.Error("a copy goes into the queue beside the packet")
+		}
+		l.leave(3)
+		waiting("three have left from the queue", maxWaiting-3)
+		l.leave(maxWaiting - 3)
+		waiting("all have left", 0)
+	})
+}
+
+// After a long silence, there is room for few new data, however many copies wait, until the other side has all that was lost. What has been sent
+// since then does not count. If nothing waits, there is always room, also for opening and closing a stream.
+func TestRoomAfterSilence(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const lost = 200
+		l := newTestLine(t)
+		room := func(when string, expected int) {
+			t.Helper()
+			before := l.waiting
+			n := 0
+			for ; !l.isFull() && n < 1000; n++ {
+				l.Taken(full)
+			}
+			if l.waiting = before; n != expected {
+				t.Errorf("%s: room for %d segments, expected %d", when, n, expected)
+			}
+		}
+		l.send(0, lost)
+		time.Sleep(time.Second)
+		for i := range uint32(lost) {
+			l.pass(data(i), 0, false, "a copy")
+		}
+		l.Queued(lost)
+		room("without a silence", lost/share)
+		l.Sorted(slices.Values(l.queue))
+		room("after a silence", maxWaiting)
+		l.Taken(5 * full)
+		room("a request waits already", maxWaiting-5)
+		for i := range uint32(5) {
+			l.pass(data(lost+i), 0, false, "the request")
+		}
+		l.leave(len(l.queue))
+		room("everything has left again", maxWaiting)
+		l.Received(ack(lost-1, lost-2), time.Now())
+		room("one is still lost", maxWaiting)
+		l.Received(ack(lost, lost-1), time.Now())
+		room("nothing is lost any more, although the request is on its way", lost/share)
+		l.Received(ack(lost+5, lost+4), time.Now())
+		l.Sorted(slices.Values([][]byte(nil)))
+		room("after a silence in which nothing was lost", lost/share)
+	})
 }
 
 // What still waits must not wait twice, and what has just left can still be confirmed. KCP does not know either.

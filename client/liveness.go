@@ -1,6 +1,7 @@
 package client
 
 import (
+	"bytes"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -22,7 +23,8 @@ const (
 	// maxStall is for how many times maxSilence a session goes on while data arrives
 	// but no message gets complete. On very slow and lossy paths, that can take almost
 	// a minute. But when only small answers get through, a lost large one never
-	// arrives. The server has the same limit.
+	// arrives. Servers before v0.4.2 have the same limit, later ones go on as long as
+	// something new arrives.
 	maxStall = 5
 	// resumeTime is how long to wait for data after the whole program was stopped for
 	// some time, for example by the system of a phone.
@@ -92,12 +94,18 @@ type liveness struct {
 	answer   atomic.Int64  // when the server has answered a query last, or 0
 	outage   atomic.Pointer[outage]
 	returns  returns
+	held     atomic.Pointer[chan struct{}] // in a long silence, closed at the next answer; see holdBack
+	waiting  chan struct{}                 // gets a value when a program wants something meanwhile, see isWanted
+	kept     atomic.Int64                  // when the last keepalive went to KCP; since start
+	back     atomic.Int64                  // when an answer has ended the last such silence, or 0; since start
+	part     answeredPart
 
 	ended atomic.Pointer[error] // see reason
 
 	sentLock sync.Mutex
-	sent     []byte // the last data that KCP has sent, see again
-	sentAt   time.Time
+	sent     sentPacket   // the last data that KCP has sent, see again
+	until    uint32       // the number after all data that KCP has sent
+	fresh    []sentPacket // in a silence, the packets that had new data, see question
 
 	stuck stuck
 
@@ -124,7 +132,7 @@ type liveness struct {
 func newLiveness() *liveness {
 	// A moment ago, because the clock of Windows can stand still for 16 ms, and now must
 	// not return 0, which has another meaning for wait and lost.
-	return &liveness{start: time.Now().Add(-1), line: line.New(0), setInterval: func(int) {}, timeout: func() time.Duration { return 0 }, stuck: stuck{queries: new(queryCount), last: new(atomic.Pointer[time.Time])}}
+	return &liveness{start: time.Now().Add(-1), line: line.New(0), waiting: make(chan struct{}, 1), setInterval: func(int) {}, timeout: func() time.Duration { return 0 }, stuck: stuck{queries: new(queryCount), last: new(atomic.Pointer[time.Time])}}
 }
 
 func (l *liveness) now() int64 { return int64(time.Since(l.start)) }
@@ -176,6 +184,7 @@ func (l *liveness) waitsFor() time.Duration {
 // nextPacket returns a channel that is closed when the next packet of the server arrives. An
 // acknowledgement is enough.
 func (l *liveness) nextPacket() <-chan struct{} {
+	l.isWanted()
 	for {
 		if next := l.next.Load(); next != nil {
 			return *next
@@ -185,6 +194,109 @@ func (l *liveness) nextPacket() <-chan struct{} {
 			return next
 		}
 	}
+}
+
+// holdBack is for a long silence. All data that waits for a confirmation would be repeated again and again, and each keepalive is some more.
+// When the server is away, all its clients do that at the same time, and a resolver that gets too many queries for a domain can go silent
+// for much longer. So until the next answer, only the questions of resetting.ask leave, and only one keepalive each heldKeepalive goes to
+// KCP, and with the questions to the server. limit is how long the silence has to be.
+func (l *liveness) holdBack(limit time.Duration) {
+	heard := make(chan struct{})
+	if l.held.CompareAndSwap(nil, &heard) && l.unanswered() < limit { // the answer has come in this moment
+		l.release()
+	}
+}
+
+// isNewServer returns whether the server is v0.3.0 or later for sure. If only the answers get lost, older ones end a session after 10 to 20
+// seconds without a complete message, and rare queries are not enough for that. They buffer 1 MiB for a stream, and dnstt 1 MiB or 64 KiB.
+// Before the first stream, nobody knows, and then the server counts as an old one.
+func (l *liveness) isNewServer() bool {
+	sess := l.sess.Load()
+	return sess != nil && sess.PeerBuffer() >= 256<<10 && sess.PeerBuffer() < 1<<20
+}
+
+// heldKeepalive is rare, but if only the answers get lost, a server ends a session after at least 10 times its
+// -idle-timeout without a complete message.
+const heldKeepalive = 4 * time.Second
+
+// isWanted is for when a program opens a connection or sends something. In a long silence, the next question then goes at once, because
+// somebody waits for the end of it.
+func (l *liveness) isWanted() {
+	if l.held.Load() != nil {
+		select {
+		case l.waiting <- struct{}{}:
+		default:
+		}
+	}
+}
+
+// release is for an answer of the server, for a new session, and for when there are no questions. It returns whether queries were held back.
+func (l *liveness) release() bool {
+	heard := l.held.Swap(nil)
+	if heard != nil {
+		close(*heard)
+	}
+	return heard != nil
+}
+
+// After a silence in which queries were held back, a query leaves at least each fetchPause for fetchTime while a program has a connection.
+// Data comes only with answers, and nearly all queries leave because of one. So on a path that loses many, a download can run dry, and
+// then it takes seconds until the server can repeat what is missing. Without holdBack, KCP still repeats what it has sent in the silence,
+// and each of these packets is a query, too.
+const (
+	fetchPause = 100 * time.Millisecond
+	fetchTime  = 5 * time.Second
+)
+
+func (l *liveness) isFetching() bool {
+	back, sess := l.back.Load(), l.sess.Load()
+	return back != 0 && l.now()-back < int64(fetchTime) && sess != nil && sess.NumStreams() > 0
+}
+
+// answeredPart measures which part of the queries has an answer. It looks only at the moments of answers: there are about as many queries
+// under way at each of them, and what was sent in a silence does not count.
+type answeredPart struct {
+	mu            sync.Mutex
+	begin, middle queriesAt
+	part          float64 // or 0 if it is not known
+}
+
+type queriesAt struct {
+	time           time.Time
+	sent, answered int64
+}
+
+// partTime and partQueries are the least that answeredPart looks at, and it is up to twice as much.
+const (
+	partTime    = 10 * time.Second
+	partQueries = 30
+)
+
+// note is for an answer. isFirst is whether it is the first one, or the first one after a silence.
+func (a *answeredPart) note(now time.Time, sent, answered int64, isFirst bool) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	here := queriesAt{now, sent, answered}
+	isEnough := func(since queriesAt) bool { return now.Sub(since.time) >= partTime && sent-since.sent >= partQueries }
+	if isFirst {
+		a.begin, a.middle = here, here
+		return
+	}
+	if isEnough(a.begin) {
+		a.part = min(float64(answered-a.begin.answered)/float64(sent-a.begin.sent), 1)
+	}
+	if isEnough(a.middle) {
+		a.begin, a.middle = a.middle, here
+	}
+}
+
+// heldPause returns how long to wait between two questions of a silence, so that about one each 0.2 s gets through in both directions when
+// the silence is over. A good path, which most clients have, needs few questions for that, and one that loses many up to twice as many. If
+// it is not known how many get lost, the pause is the shortest one.
+func (l *liveness) heldPause() time.Duration {
+	l.part.mu.Lock()
+	defer l.part.mu.Unlock()
+	return max(time.Duration(l.part.part*float64(mostHeldPause)), leastHeldPause)
 }
 
 // giveTime makes sure that the session does not end for lack of data within d from now on,
@@ -239,7 +351,11 @@ func (l *liveness) waitTime() time.Duration {
 func (l *liveness) answered() {
 	now := l.now()
 	last := l.answer.Swap(now)
+	if l.release() {
+		l.back.Store(now)
+	}
 	pause := time.Duration(now - last)
+	l.part.note(time.Now(), l.stuck.queries.sent.Load(), l.stuck.queries.answered.Load(), last == 0 || pause > l.quiet)
 	if last != 0 && pause > l.quiet {
 		l.returns.add(l.stuck.progress())
 	}
@@ -491,13 +607,13 @@ func (l *liveness) skipLateTime(p []byte, n int, now time.Time) int {
 func (l *liveness) sentTime(ack []byte) time.Time {
 	l.sentLock.Lock()
 	defer l.sentLock.Unlock()
-	sent := lastSegment(l.sent, kcp.IKCP_CMD_PUSH)
+	sent := lastSegment(l.sent.p, kcp.IKCP_CMD_PUSH)
 	if sent == nil {
-		return l.sentAt
+		return l.sent.at
 	}
-	// KCP's clock at sentAt
+	// KCP's clock at sent.at
 	later := int32(binary.LittleEndian.Uint32(sent[8:]) - binary.LittleEndian.Uint32(ack[8:]))
-	return l.sentAt.Add(-time.Duration(later) * time.Millisecond)
+	return l.sent.at.Add(-time.Duration(later) * time.Millisecond)
 }
 
 // isUsual returns whether an age is not much higher than the last ones, and remembers it.
@@ -559,9 +675,7 @@ func (c livePacketConn) write(p []byte, addr net.Addr) (int, error) {
 		}
 	}
 	if dataLength(p, c.conv.Load()) >= 0 {
-		c.sentLock.Lock()
-		c.sent, c.sentAt = append(c.sent[:0], p...), time.Now()
-		c.sentLock.Unlock()
+		c.remember(p)
 	}
 	return c.PacketConn.WriteTo(p, addr)
 }
@@ -573,9 +687,53 @@ func (c livePacketConn) write(p []byte, addr net.Addr) (int, error) {
 func (l *liveness) again() []byte {
 	l.sentLock.Lock()
 	defer l.sentLock.Unlock()
-	passed := uint32(time.Since(l.sentAt).Milliseconds())
+	return l.sent.again()
+}
+
+// question is again for a long silence. If only the answers get lost, the server needs all data to get further, and a keepalive alone is
+// two packets with names of the usual length. So each new packet has its turn, first the one that was sent least often.
+func (l *liveness) question() []byte {
+	l.sentLock.Lock()
+	defer l.sentLock.Unlock()
+	next := &l.sent
+	for i := range l.fresh {
+		if p := &l.fresh[i]; i == 0 || p.times < next.times {
+			next = p
+		}
+	}
+	next.times++
+	p := next.again()
+	l.line.Asked(p)
+	return p
+}
+
+// remember is for a packet of KCP with data.
+func (l *liveness) remember(p []byte) {
+	l.sentLock.Lock()
+	defer l.sentLock.Unlock()
+	l.sent = sentPacket{append(l.sent.p[:0], p...), time.Now(), 0}
+	if l.unanswered() < resumeTime {
+		l.fresh = nil
+	}
+	if next := binary.LittleEndian.Uint32(lastSegment(p, kcp.IKCP_CMD_PUSH)[kcp.IKCP_SN_OFFSET:]) + 1; int32(next-l.until) > 0 {
+		l.until = next
+		if l.unanswered() >= resumeTime {
+			l.fresh = append(l.fresh, sentPacket{bytes.Clone(p), time.Now(), 0})
+		}
+	}
+}
+
+// sentPacket is a packet that KCP has sent at the time at, and questions after that.
+type sentPacket struct {
+	p     []byte
+	at    time.Time
+	times int
+}
+
+func (s *sentPacket) again() []byte {
+	passed := uint32(time.Since(s.at).Milliseconds())
 	var again []byte
-	for p := l.sent; len(p) >= kcp.IKCP_OVERHEAD; {
+	for p := s.p; len(p) >= kcp.IKCP_OVERHEAD; {
 		n := kcp.IKCP_OVERHEAD + int(binary.LittleEndian.Uint32(p[20:]))
 		if n > len(p) {
 			break
@@ -686,8 +844,15 @@ func (c liveChannel) WaitForRoom(closed <-chan struct{}) { c.line.Wait(closed) }
 
 // Write also notices when the tunnel is idle: then smux writes only keepalives.
 func (c liveChannel) Write(p []byte) (int, error) {
+	if smux.IsKeepalive(p) {
+		if c.held.Load() != nil && c.now()-c.kept.Load() < int64(heldKeepalive) {
+			return len(p), nil
+		}
+		c.kept.Store(c.now())
+	}
 	if len(p) > smuxHeader {
 		c.use()
+		defer c.isWanted()
 	} else if used := c.used.Load(); time.Duration(c.now()-used) > idleAfter {
 		c.setInterval(kcpIdleInterval)
 		if c.used.Load() != used { // use was called meanwhile

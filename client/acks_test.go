@@ -149,20 +149,30 @@ func (a *ackTest) write(packets ...[]byte) {
 func (a *ackTest) next() string {
 	query := <-a.sent
 	synctest.Wait()
-	message, err := dns.MessageFromWireFormat(query)
-	if err != nil {
-		a.Fatal(err)
-	}
-	labels, _ := message.Question[0].Name.TrimSuffix(testDomain(a.T))
-	payload, err := base32Encoding.DecodeString(strings.ToUpper(string(bytes.Join(labels, nil))))
-	if err != nil {
-		a.Fatal(err)
-	}
-	i := bytes.Index(payload, []byte{1, 0, 0, 0}) // KCP's packet begins with the number of the conversation
-	if i < 0 {
+	p := packetIn(a.T, query, testDomain(a.T))
+	if p == nil {
 		return "poll"
 	}
-	return contents(payload[i:])
+	return contents(p)
+}
+
+// packetIn returns KCP's packet in a query, of the conversation that kcpSegment uses, or nil for a poll.
+func packetIn(t *testing.T, query []byte, domain dns.Name) []byte {
+	t.Helper()
+	message, err := dns.MessageFromWireFormat(query)
+	if err != nil {
+		t.Fatal(err)
+	}
+	labels, _ := message.Question[0].Name.TrimSuffix(domain)
+	payload, err := base32Encoding.DecodeString(strings.ToUpper(string(bytes.Join(labels, nil))))
+	if err != nil {
+		t.Fatal(err)
+	}
+	i := bytes.Index(payload, []byte{1, 0, 0, 0}) // it begins with the number of the conversation
+	if i < 0 {
+		return nil
+	}
+	return payload[i:]
 }
 
 func (a *ackTest) expect(expected ...string) {

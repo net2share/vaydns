@@ -9,6 +9,7 @@ package line
 import (
 	"bytes"
 	"encoding/binary"
+	"iter"
 	"sync"
 	"time"
 
@@ -99,6 +100,9 @@ type Line struct {
 	heard, back time.Time // when the last packet of the other side came, and the first one after the last silence
 
 	ways []way // at least one
+
+	// Only at the client: all before this one was lost in a silence, see Sorted.
+	lostTo uint32
 
 	// Only at the server, because its segments have different sizes, in bytes since the start of the session: what KCP has got, what it has
 	// passed on, and up to where that has left. lastTimes are the moments within lately at which something has left, and before is up to
@@ -348,6 +352,26 @@ func (l *Line) HasData() bool {
 	return l.passed != l.first
 }
 
+// Sorted is for the end of a long silence, in which everything was lost, and the packets that wait are in this order now. Without it, the
+// first one that leaves would make all lost that have come before it. And until the other side has what was lost, few new data may follow:
+// the line is full of copies, so there would be room for many, and a small request would stand behind them.
+func (l *Line) Sorted(packets iter.Seq[[]byte]) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.lostTo = l.passed
+	l.gone = l.places
+	for p := range packets {
+		l.places++
+		for seg := range kcpcheck.Segments(p) {
+			number := binary.LittleEndian.Uint32(seg[kcp.IKCP_SN_OFFSET:])
+			if s, ok := l.segments[number]; ok && seg[4] == kcp.IKCP_CMD_PUSH {
+				s.place = l.places
+				l.segments[number] = s
+			}
+		}
+	}
+}
+
 // Repeats returns whether KCP has passed on a segment of p before.
 func (l *Line) Repeats(p []byte) bool {
 	l.mu.Lock()
@@ -501,11 +525,7 @@ func (l *Line) LeavesBy(p []byte, now time.Time, by int) {
 		if seg[4] != kcp.IKCP_CMD_PUSH || int32(number-l.first) < 0 {
 			continue
 		}
-		if new := int32(number - l.left); new >= 0 {
-			// Those between them were lost, or come later, because there was no room for them.
-			l.waiting = max(l.waiting-int(new)*l.segment-len(seg)+kcp.IKCP_OVERHEAD, 0)
-			l.left = number + 1
-		}
+		l.noteLeft(number, len(seg)-kcp.IKCP_OVERHEAD)
 		s := l.segments[number]
 		l.departs(s.end, now)
 		l.gone, l.frontGone = max(l.gone, s.place), max(l.frontGone, s.front)
@@ -516,6 +536,31 @@ func (l *Line) LeavesBy(p []byte, now time.Time, by int) {
 	if l.passed == l.left {
 		l.free = now
 	}
+	l.signalRoom()
+}
+
+// Asked is for a packet of the client that has left without the line, as a question in a long silence. So its data does not wait any more,
+// and there is room for more. But its place stays, because the packet still stands in the queue, and copies of it are useless.
+func (l *Line) Asked(p []byte) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	for seg := range kcpcheck.Segments(p) {
+		if seg[4] == kcp.IKCP_CMD_PUSH {
+			l.noteLeft(binary.LittleEndian.Uint32(seg[kcp.IKCP_SN_OFFSET:]), len(seg)-kcp.IKCP_OVERHEAD)
+		}
+	}
+	l.signalRoom()
+}
+
+func (l *Line) noteLeft(number uint32, bytes int) {
+	if new := int32(number - l.left); new >= 0 {
+		// Those between them were lost, or come later, because there was no room for them.
+		l.waiting = max(l.waiting-int(new)*l.segment-bytes, 0)
+		l.left = number + 1
+	}
+}
+
+func (l *Line) signalRoom() {
 	select {
 	case l.room <- struct{}{}:
 	default:
@@ -625,7 +670,11 @@ func (l *Line) isFull() bool {
 		l.isWaiting = l.segment > 0 && l.taken-l.departed >= max(int64(maxWaiting*l.segment), all, 2*atOnce)
 		return l.isWaiting
 	}
-	return l.segment > 0 && l.waiting >= max(maxWaiting, l.queued/share)*l.segment
+	limit := max(maxWaiting, l.queued/share)
+	if int32(l.first-l.lostTo) < 0 {
+		limit = maxWaiting
+	}
+	return l.segment > 0 && l.waiting >= limit*l.segment
 }
 
 // Wait returns when there is room for more data, or when closed is closed. Only one goroutine may call it.

@@ -124,6 +124,8 @@ type packetInfo struct {
 	conv    uint32   // the number of the session, or 0 if there is no packet of it
 	una     uint32   // 0 as long as the client has nothing from the server
 	numbers []uint32 // of its segments with data, if there are several domains
+
+	isQuestion bool // whether it only asks if anybody answers again, see liveness.holdBack
 }
 
 // usualPacket is for questions about most queries.
@@ -134,6 +136,7 @@ func (p packetInfo) isFirst() bool { return p.conv != 0 && p.una == 0 }
 
 // infoOf returns what there is to know about p, which is empty for a poll.
 func (c *DNSPacketConn) infoOf(p []byte) (info packetInfo) {
+	info.isQuestion = c.held() != nil
 	if !kcpcheck.Valid(p) {
 		return info
 	}

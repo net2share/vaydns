@@ -678,6 +678,311 @@ func TestPushedOutInOutage(t *testing.T) {
 	}
 }
 
+// In a long silence, a client sends only a few queries: when the server is away, all its clients are silent at the same time. Then an
+// upload goes on.
+func TestQueriesInSilence(t *testing.T) {
+	t.Parallel()
+	var uploaded atomic.Int64
+	serverAddr, pubkey := newServerWithTimeout(t, time.Second, func(conn net.Conn) {
+		for data := make([]byte, 4096); ; {
+			n, err := conn.Read(data)
+			if uploaded.Add(int64(n)); err != nil {
+				return
+			}
+		}
+	})
+	p := newPath(t, "UDP", serverAddr, pubkey)
+	p.resolver.UDPWorkers = client.DefaultUDPWorkers
+	tunnel := p.newTunnel(t)
+	quickOutages(tunnel)
+	conn := mustDial(t, tunnel)
+	go func() {
+		for {
+			if _, err := conn.Write(make([]byte, 4096)); err != nil {
+				return
+			}
+		}
+	}()
+	waitFor(t, "the upload", func() bool { return uploaded.Load() > 50_000 })
+	p.silent.Store(true)
+	time.Sleep(4 * time.Second) // after 2, the silence is a long one, and up to one later, few queries leave
+	before := p.queries.Load()
+	time.Sleep(3 * time.Second)
+	n := p.queries.Load() - before
+	if n < 6 || n > 60 { // up to 10 questions a second, and some empty ones with them: about 40; without holding back, it is 400
+		t.Errorf("%d queries in 3 seconds without answers", n)
+	}
+	before = p.queries.Load()
+	for start := time.Now(); time.Since(start) < 3*time.Second; time.Sleep(20 * time.Millisecond) {
+		ctx, cancel := context.WithTimeout(t.Context(), time.Millisecond)
+		tunnel.Dial(ctx)
+		cancel()
+	}
+	if n := p.queries.Load() - before; n > 60 {
+		t.Errorf("%d queries in 3 seconds in which programs open connections all the time", n)
+	}
+	arrived := uploaded.Load()
+	p.silent.Store(false)
+	waitFor(t, "the upload to go on", func() bool { return uploaded.Load() > arrived+50_000 })
+}
+
+// After a long silence that the session has survived, opening and closing connections does not wait for anything, and neither does a small
+// request, also while an upload goes on.
+func TestRequestsAfterSilence(t *testing.T) {
+	t.Parallel()
+	for _, upload := range []bool{false, true} {
+		t.Run(fmt.Sprintf("upload %v", upload), func(t *testing.T) {
+			t.Parallel()
+			var uploads atomic.Int64
+			serverAddr, pubkey := newServer(t, func(conn net.Conn) {
+				first := make([]byte, 1)
+				if _, err := io.ReadFull(conn, first); err != nil {
+					return
+				}
+				if first[0] == 'u' {
+					for data := make([]byte, 4096); ; {
+						n, err := conn.Read(data)
+						if uploads.Add(int64(n)); err != nil {
+							return
+						}
+					}
+				}
+				conn.Write(first)
+				io.Copy(conn, conn)
+			})
+			p := newPath(t, "UDP", serverAddr, pubkey)
+			p.resolver.UDPWorkers = client.DefaultUDPWorkers
+			tunnel := p.newTunnel(t)
+			quickOutages(tunnel)
+			s := recordStates(tunnel)
+			request := func() time.Duration {
+				start := time.Now()
+				for range 3 {
+					conn := mustDial(t, tunnel)
+					echoWithin(t, conn, 20*time.Second)
+					conn.Close()
+				}
+				return time.Since(start)
+			}
+			if upload {
+				conn := mustDial(t, tunnel)
+				go func() {
+					for data := bytes.Repeat([]byte("u"), 4096); ; {
+						if _, err := conn.Write(data); err != nil {
+							return
+						}
+					}
+				}()
+				waitFor(t, "the upload", func() bool { return uploads.Load() > 50_000 })
+			}
+			before := request()
+			p.silent.Store(true)
+			time.Sleep(3 * time.Second) // after 2, the silence is a long one
+			p.silent.Store(false)
+			if after := request(); after > before+time.Second {
+				t.Errorf("three requests took %v before the silence, and %v after it", before, after)
+			}
+			if n := s.failures(); n > 0 {
+				t.Errorf("the session was lost %d times", n)
+			}
+		})
+	}
+}
+
+// Clients see in the buffer whether the server is older than v0.3.0, see liveness.isNewServer there.
+func TestStreamBuffer(t *testing.T) {
+	for window, expected := range map[int]int{1: 256 << 10, 256: 256 << 10, 1000: 300_000, 3495: 1_048_500, 3496: 1 << 20, 100_000: 1 << 20} {
+		if got := streamBuffer(window); got != expected {
+			t.Errorf("window %d: %d, expected %d", window, got, expected)
+		}
+	}
+}
+
+// Few queries in a silence are only for a session with a server that is v0.3.0 or later for sure. Each new session has to find that out
+// itself, because there can be another server now. Reset and other resolvers do not change the session.
+func TestFewQueriesOnlyWithNewServer(t *testing.T) {
+	const old, new = 3496, 100 // windows: a server with the first one announces as large a buffer as an old one
+	discard := func(conn net.Conn) { io.Copy(io.Discard, conn) }
+	for name, test := range map[string]struct {
+		window int
+		change func(*testing.T, *path, *client.Tunnel) // before the silence
+		few    bool
+	}{
+		"old":        {window: old},
+		"new":        {window: new, few: true},
+		"new, Reset": {window: new, few: true, change: func(_ *testing.T, _ *path, tunnel *client.Tunnel) { tunnel.Reset() }},
+		"new, other resolver": {window: new, few: true, change: func(t *testing.T, p *path, tunnel *client.Tunnel) {
+			next := newPath(t, "UDP", p.serverAddr, p.pubkey)
+			next.silent.Store(true)
+			if err := tunnel.SetResolvers([]client.Resolver{p.resolver, next.resolver}); err != nil {
+				t.Error(err)
+			}
+		}},
+		"new, then old": {window: new, change: func(t *testing.T, p *path, _ *client.Tunnel) {
+			other := startServerWithWindow(t, p.privkey, time.Second, old, discard)
+			p.other.Store(&other)
+		}},
+		"old, then new": {window: old, few: true, change: func(t *testing.T, p *path, _ *client.Tunnel) {
+			other := startServerWithWindow(t, p.privkey, time.Second, new, discard)
+			p.other.Store(&other)
+		}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			privkey, pubkey := newKey(t)
+			serverAddr := startServerWithWindow(t, privkey, time.Second, test.window, discard)
+			p := newPath(t, "UDP", serverAddr, pubkey)
+			p.privkey, p.serverAddr = privkey, serverAddr
+			p.resolver.UDPWorkers = client.DefaultUDPWorkers
+			tunnel := p.newTunnel(t)
+			quickOutages(tunnel)
+			s := recordStates(tunnel)
+			upload := func() {
+				conn := mustDial(t, tunnel)
+				go func() {
+					for data := make([]byte, 4096); ; {
+						if _, err := conn.Write(data); err != nil {
+							return
+						}
+					}
+				}()
+			}
+			upload()
+			time.Sleep(2 * time.Second)
+			if test.change != nil {
+				test.change(t, p, tunnel)
+				if p.other.Load() != nil {
+					waitFor(t, "a new session", func() bool { return s.failures() > 0 })
+					upload()
+				}
+				time.Sleep(3 * time.Second)
+			}
+			p.silent.Store(true)
+			time.Sleep(4 * time.Second) // after 2, the silence is a long one, and up to one later, few queries leave
+			before := p.queries.Load()
+			time.Sleep(3 * time.Second)
+			if n := p.queries.Load() - before; (n <= 60) != test.few { // as in TestQueriesInSilence
+				t.Errorf("%d queries in 3 seconds without answers", n)
+			}
+		})
+	}
+}
+
+// One answer in the middle of a silence does not mean that it is over: the client has to ask again after it.
+func TestAnswerInSilence(t *testing.T) {
+	t.Parallel()
+	serverAddr, pubkey := newServerWithTimeout(t, time.Second, func(conn net.Conn) {
+		for {
+			if _, err := conn.Write(make([]byte, 4096)); err != nil {
+				return
+			}
+		}
+	})
+	p := newPath(t, "UDP", serverAddr, pubkey)
+	p.resolver.UDPWorkers = client.DefaultUDPWorkers
+	tunnel := p.newTunnel(t)
+	quickOutages(tunnel)
+	s := recordStates(tunnel)
+	conn := mustDial(t, tunnel)
+	conn.Write([]byte("x"))
+	var got atomic.Int64
+	go func() {
+		for data := make([]byte, 65536); ; {
+			n, err := conn.Read(data)
+			if got.Add(int64(n)); err != nil {
+				return
+			}
+		}
+	}()
+	waitFor(t, "the download", func() bool { return got.Load() > 500_000 })
+	p.silent.Store(true)
+	time.Sleep(3 * time.Second) // after 2, the silence is a long one
+	p.answers.Store(1)
+	waitFor(t, "an answer", func() bool { return p.answers.Load() <= 0 })
+	time.Sleep(3 * time.Second)
+	before := p.queries.Load()
+	time.Sleep(2 * time.Second)
+	if n := p.queries.Load() - before; n < 4 || n > 28 { // as in TestQueriesInSilence
+		t.Errorf("%d queries in 2 seconds after one answer", n)
+	}
+	arrived := got.Load()
+	p.silent.Store(false)
+	waitFor(t, "the download to go on", func() bool { return got.Load() > arrived+200_000 })
+	if n := s.failures(); n > 0 {
+		t.Errorf("the session was lost %d times", n)
+	}
+}
+
+// Whatever ends a session in a long silence, the next one begins as soon as the server can be reached. It does not wait until the silence
+// of the old one is over, or until its first attempt has failed.
+func TestNewSessionAfterSilence(t *testing.T) {
+	t.Parallel()
+	for name, test := range map[string]struct {
+		silence func(*path, bool)                       // begins and ends it
+		change  func(*testing.T, *path, *client.Tunnel) // at the end of it
+	}{
+		"forgotten": {},
+		"restarted": {change: func(t *testing.T, p *path, _ *client.Tunnel) {
+			other := startServerWith(t, p.privkey, time.Second, echoServer)
+			p.other.Store(&other)
+		}},
+		"Reset":   {change: func(_ *testing.T, _ *path, tunnel *client.Tunnel) { tunnel.Reset() }},
+		"REFUSED": {silence: func(p *path, is bool) { p.refuses.Store(is) }},
+		"SetResolvers": {change: func(t *testing.T, p *path, tunnel *client.Tunnel) {
+			next := newPath(t, "UDP", p.serverAddr, p.pubkey)
+			if err := tunnel.SetResolvers([]client.Resolver{next.resolver}); err != nil {
+				t.Error(err)
+			}
+		}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			privkey, pubkey := newKey(t)
+			noMemory := func(s *sessionTable) { s.maxSilentMemory = 0 }
+			serverAddr := startServerWithWindow(t, privkey, time.Second, 100, echoServer, noMemory) // it gives up the session after 2 seconds
+			p := newPath(t, "UDP", serverAddr, pubkey)
+			p.privkey, p.serverAddr = privkey, serverAddr
+			tunnel := p.newTunnel(t)
+			quickOutages(tunnel)
+			tunnel.HandshakeTimeout = 10 * time.Second
+			s := recordStates(tunnel)
+			echoWorks(t, mustDial(t, tunnel)) // so the client knows what the server can do
+			silence := func(is bool) { p.silent.Store(is) }
+			if test.silence != nil {
+				silence = func(is bool) { test.silence(p, is) }
+			}
+			silence(true)
+			time.Sleep(3 * time.Second) // after 2, the silence is a long one
+			conn := make(chan net.Conn, 1)
+			go func() {
+				c, err := tunnel.Dial(within(t))
+				if err != nil {
+					t.Error(err)
+				}
+				conn <- c
+			}()
+			time.Sleep(200 * time.Millisecond)
+			if test.change != nil {
+				test.change(t, p, tunnel)
+			}
+			start := time.Now()
+			silence(false)
+			c := <-conn
+			if c == nil {
+				return
+			}
+			defer c.Close()
+			echoWithin(t, c, 10*time.Second)
+			if d := time.Since(start); d > 4*time.Second {
+				t.Errorf("the first answer came after %v", d)
+			}
+			if s.failures() == 0 {
+				t.Error("the old session has not ended")
+			}
+		})
+	}
+}
+
 // serveLocal lets programs connect to the tunnel, and returns where. The port is never free in between, so that no other test can take it.
 func serveLocal(t *testing.T, tunnel *client.Tunnel) (addr string) {
 	t.Helper()

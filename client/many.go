@@ -144,7 +144,9 @@ const (
 	// it was, the next one does not wait for that time.
 	lookAfter = 32
 	lookPause = 2 * time.Second
-	lookGain  = 0.98
+	// questionCopies is how many more resolvers get a question of a silence.
+	questionCopies = 3
+	lookGain       = 0.98
 	// logPause is how often the log says that a resolver has gone silent, if that is over soon each time.
 	logPause = 10 * time.Minute
 
@@ -954,6 +956,12 @@ func (c *manyConn) write(p, poll []byte, packet packetInfo) (int, error) {
 		c.busySince = now
 	}
 	first, _ := c.choose(size, packet, now) // also without room: nobody else would send it
+	var others []*way
+	if packet.isQuestion {
+		if ways := c.waysToAsk(now); len(ways) > 0 {
+			first, others = ways[0], ways[1:]
+		}
+	}
 	if first != nil {
 		c.ask(first, queryFor(first), now)
 	}
@@ -967,7 +975,13 @@ func (c *manyConn) write(p, poll []byte, packet packetInfo) (int, error) {
 		w.skipped++
 		isFirst := packet.isFirst() && !w.may
 		isPoll := isFirst || !w.may && packet.conv == 0 && !c.opened.IsZero()
-		if most == 0 || isFirst && poll == nil || isPoll && !c.mayPoll(w, now) || !isPoll && !c.mayLook(w, w.isLong(size), packet.conv != 0 || !w.packetAt.IsZero(), now) {
+		mayAsk := slices.Contains(others, w)
+		if !mayAsk && isPoll {
+			mayAsk = c.mayPoll(w, now)
+		} else if !mayAsk {
+			mayAsk = c.mayLook(w, w.isLong(size), packet.conv != 0 || !w.packetAt.IsZero(), now)
+		}
+		if most == 0 || isFirst && poll == nil || !mayAsk {
 			continue
 		}
 		// If one pair uses up the limit of the resolver, the others must become known all the same, or a block of that one stops everything. They
@@ -1004,6 +1018,21 @@ func (c *manyConn) queryFor(w *way, p []byte, packet packetInfo) *dnsQuery {
 		q.p = withSuffix(p, c.from, w.domain)
 	}
 	return q
+}
+
+// waysToAsk returns where a question of a silence goes: to a few resolvers, because there are few questions, and any resolver can be the one
+// that comes back. Each goes through the domain that had none for the longest time, whatever the costs are: any domain can come back first, too.
+// With a long list, each waits for its turn. The caller has called mark.
+func (c *manyConn) waysToAsk(now time.Time) (chosen []*way) {
+	ways := slices.Clone(c.ways)
+	slices.SortStableFunc(ways, func(a, b *way) int { return a.asked.Compare(b.asked) })
+	for _, w := range ways {
+		isSame := func(other *way) bool { return other.entry == w.entry }
+		if len(chosen) <= questionCopies && w.may && w.isOpen() && w.isAllowed(now) && !slices.ContainsFunc(chosen, isSame) {
+			chosen = append(chosen, w)
+		}
+	}
+	return chosen
 }
 
 // fills returns whether to make the next query as long as it may be, if it has data: only the resolver
@@ -1337,10 +1366,10 @@ func (j *judgement) count(long int, answer float64, now time.Time) {
 	j.counted = now
 }
 
-// askAgain asks overdue queries again. The caller holds mu.
+// askAgain asks overdue queries again, but not the questions of a silence: the next one follows soon in any case. The caller holds mu.
 func (c *manyConn) askAgain(queries []*dnsQuery, now time.Time) {
 	for _, q := range queries {
-		if q.answered || c.retired || c.spare < 1 || c.chooseAgain(q, now) == nil {
+		if q.answered || q.packet.isQuestion || c.retired || c.spare < 1 || c.chooseAgain(q, now) == nil {
 			continue
 		}
 		c.spare--

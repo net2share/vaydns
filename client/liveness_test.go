@@ -880,7 +880,7 @@ func TestSkipLateTime(t *testing.T) {
 		l := newLiveness()
 		l.datagrams.Store(true)
 		// What KCP sent last begins with an acknowledgement, which has a time of the server.
-		l.sent, l.sentAt = slices.Concat(segment(kcp.IKCP_CMD_ACK, 1<<29, 0, 1), segment(kcp.IKCP_CMD_PUSH, clock, 1, 1)), now
+		l.sent = sentPacket{slices.Concat(segment(kcp.IKCP_CMD_ACK, 1<<29, 0, 1), segment(kcp.IKCP_CMD_PUSH, clock, 1, 1)), now, 0}
 		l.last, l.measured = now.Add(-2*silentTime), true
 		buf := append(slices.Clone(test.p), make([]byte, test.room)...)
 		n := l.skipLateTime(buf, len(test.p), now)
@@ -913,7 +913,7 @@ func TestLateTimeOnlyOverUDP(t *testing.T) {
 		}
 		conn.Close()
 		now := time.Now()
-		live.sent, live.sentAt = kcpPacket(1, 1), now
+		live.sent = sentPacket{kcpPacket(1, 1), now, 0}
 		live.last, live.measured = now.Add(-2*silentTime), true
 		ack := kcpPacket(1, 1)[:kcp.IKCP_OVERHEAD]
 		ack[4] = kcp.IKCP_CMD_ACK
@@ -975,4 +975,52 @@ func TestSilenceAfterSilence(t *testing.T) {
 			})
 		})
 	}
+}
+
+// How often the client asks in a silence depends on the part of the queries that came back before it.
+func TestAnsweredPart(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		l := newLiveness()
+		l.quiet = 5 * time.Second
+		check := func(what string, expected time.Duration) {
+			t.Helper()
+			if got := l.heldPause(); got < expected*95/100 || got > expected*105/100 {
+				t.Errorf("%s: %v between two questions, expected %v", what, got, expected)
+			}
+		}
+		n := 0
+		run := func(d time.Duration, answeredOf10 int) {
+			for end := time.Now().Add(d); time.Now().Before(end); time.Sleep(100 * time.Millisecond) {
+				l.stuck.queries.sent.Add(1)
+				if n++; n*7%10 < answeredOf10 {
+					l.stuck.queries.answered.Add(1)
+					l.answered()
+				}
+			}
+		}
+		for range 20 { // a few queries say little
+			time.Sleep(time.Second)
+			l.stuck.queries.sent.Add(1)
+			l.stuck.queries.answered.Add(1)
+			l.answered()
+		}
+		check("20 queries", leastHeldPause)
+		time.Sleep(time.Minute)
+		l.stuck.queries.sent.Add(40) // without any answer, before the first one
+		check("at the beginning", leastHeldPause)
+		run(8*time.Second, 10)
+		check("after a short time", leastHeldPause)
+		run(5*time.Second, 10)
+		check("a good path", mostHeldPause)
+		run(time.Minute, 0) // a silence
+		check("in the silence", mostHeldPause)
+		run(5*time.Second, 10)
+		check("after it", mostHeldPause)
+		run(30*time.Second, 6)
+		check("with 40 % lost", mostHeldPause*6/10)
+		run(40*time.Second, 2)
+		check("with 80 % lost", leastHeldPause)
+		run(30*time.Second, 10)
+		check("good again", mostHeldPause)
+	})
 }
