@@ -1191,24 +1191,39 @@ func TestSameServerBack(t *testing.T) {
 	}
 }
 
-// A server can say only in the answer to the next query that it does not have the session. So one answer without that does not bring a pair back.
+// A server can say only in the answer to the next query that it does not have the session. So one answer without that does not bring a pair back, also
+// if the query before it got lost.
 func TestSameServerSaysItLate(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		both := []string{"a.example", "b.example"}
-		s := newSegmentServer(t, &lineResolver{rtt: 100 * time.Millisecond}, both[:1], both[:1])
-		defer s.Close()
-		n := 0
-		s.other = func(serverAsk) serverNews {
-			if n++; n%2 == 0 {
-				return serverNews{sign: lostSession}
+	for _, loses := range []bool{false, true} {
+		synctest.Test(t, func(t *testing.T) {
+			both := []string{"a.example", "b.example"}
+			s := newSegmentServer(t, &lineResolver{rtt: 100 * time.Millisecond}, both[:1], both[:1])
+			defer s.Close()
+			n := 0
+			s.other = func(serverAsk) serverNews {
+				if n++; n%2 == 0 {
+					return serverNews{sign: lostSession}
+				}
+				return serverNews{}
 			}
-			return serverNews{}
-		}
-		s.upload(time.Minute, 10*time.Millisecond, false)
-		if w := s.way(0, 1); w.server != otherServer || n < 4 || n > 20 || s.log.count("to another server") != 1 || s.log.count("again") > 0 {
-			t.Errorf("server %v, %d queries, log %q", w.server, n, s.log.text)
-		}
-	})
+			w := s.way(0, 1)
+			s.upload(5*time.Second, 10*time.Millisecond, false)
+			if w.server != otherServer {
+				t.Fatalf("server %v", w.server)
+			}
+			before := s.counts[0].count("b.example", time.Time{})
+			s.counts[0].set("b.example", func(times []time.Time) string {
+				if loses && (len(times)-before)%2 == 1 {
+					return "lost"
+				}
+				return ""
+			})
+			s.upload(time.Minute, 10*time.Millisecond, false)
+			if w.server != otherServer || n < 4 || n > 20 || s.log.count("to another server") != 1 || s.log.count("again") > 0 {
+				t.Errorf("loses %v: server %v, %d queries, log %q", loses, w.server, n, s.log.text)
+			}
+		})
+	}
 }
 
 // A domain leads to a server that says that it does not have the session, and later to one that says nothing. Two answers without a word bring it back
@@ -1437,6 +1452,9 @@ func TestSameServerVerdictGoesOn(t *testing.T) {
 					old.retire()
 					defer old.Close()
 					s.packet(test.pollFirst)
+					if test.pollFirst {
+						sleepIdle(time.Second) // its answer comes before the first packet
+					}
 					for time.Since(start) < 10*time.Second {
 						s.packets(500 * time.Millisecond)
 						s.packet(true)
@@ -1628,6 +1646,36 @@ func TestSameServerHomeTakenOut(t *testing.T) {
 			})
 		})
 	}
+}
+
+// SetDomains takes out the domain of a handshake that has just ended, before the next one of the same attempt begins: with little room for data, there
+// is one for each size of the ClientID.
+func TestSameServerHomeTakenOutBetween(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		r := &lineResolver{rtt: 100 * time.Millisecond}
+		names := []string{"a.example", "b.example", "c.example"}
+		s := newServerLine(t, names, r)
+		s.Close()
+		s.openWith(t, r.udp(addrA))
+		defer s.Close()
+		for _, name := range names {
+			s.set(name, dumb)
+		}
+		s.packet(false)
+		sleepIdle(150 * time.Millisecond)
+		s.onAnother(nil, time.Now())
+		for _, c := range s.memory.changeDomains(namesOf(t, names[1:]...)) {
+			c.update()
+		}
+		s.onAnother(func() { s.moved++ }, time.Now().Add(time.Hour))
+		s.packet(true)
+		sleepIdle(time.Second)
+		s.conv++
+		s.packet(false)
+		if s.home == nil || s.home.key != "b.example" || s.moved > 0 {
+			t.Errorf("the next handshake goes through %v, given up %d times", s.home, s.moved)
+		}
+	})
 }
 
 // SetResolvers in a session: a resolver that stays keeps what is known about its domains. For a new one, or one that was taken out, everything is found
@@ -1953,6 +2001,33 @@ func TestSameServerAnswerTwice(t *testing.T) {
 		}
 		if a, b := s.way(0, 0).server, s.way(0, 1).server; a != ourServer || b != otherServer {
 			t.Errorf("they count as evidence: %v and %v", a, b)
+		}
+	})
+}
+
+// Two domains lead to the same server with another key. It has the beginning of the session, so its answers through both of them show that. That does
+// not make one of the two better for the next attempt.
+func TestSameServerTwoWithOtherKey(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		names := []string{"a.example", "b.example", "c.example"}
+		s := newServerLine(t, names, &lineResolver{rtt: 100 * time.Millisecond})
+		defer s.Close()
+		s.set("a.example", ours(1))
+		s.set("b.example", ours(1))
+		s.set("c.example", dumb)
+		var homes []string
+		for range names {
+			for range 20 { // too short for watchHandshake
+				s.packet(false)
+				s.packet(true)
+				sleepIdle(10 * time.Millisecond)
+			}
+			homes = append(homes, s.home.key)
+			s.timeOver()
+			s.conv, s.una = s.conv+1, 0
+		}
+		if !slices.Equal(homes, names) {
+			t.Errorf("the attempts go through %v", homes)
 		}
 	})
 }

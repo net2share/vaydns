@@ -684,7 +684,7 @@ func (c *manyConn) isFromServer(a *ask, news serverNews, now time.Time) bool {
 		}
 		c.has(news)
 		c.compareParts(w, true, now)
-		if w.domain != c.home { // that can also be one with another key
+		if w.domain != c.home && c.opened.IsZero() { // during the handshake, the server of both can be one with another key
 			delete(c.memory.inVain, w.domain.key)
 		}
 		for _, other := range c.ways { // the session goes on, so these have another server

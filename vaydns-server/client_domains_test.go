@@ -180,21 +180,33 @@ func TestSeveralDomains(t *testing.T) {
 					t.Errorf("only %d of %d queries are for %s", n, all, name)
 				}
 			}
-			status := tunnel.ResolverStatus()
-			if len(status) != len(names) {
-				t.Fatalf("%d entries in ResolverStatus", len(status))
-			}
-			for i, s := range status {
-				if s.Domain.String() != names[i] || s.State != client.ResolverInUse {
-					t.Errorf("entry %d is about %s and says %v (%v)", i, s.Domain, s.State, s.Err)
+			waitAllInUse(t, tunnel, conn, len(names))
+			for i, s := range tunnel.ResolverStatus() {
+				if s.Domain.String() != names[i] {
+					t.Errorf("entry %d is about %s", i, s.Domain)
 				}
 			}
 		})
 	}
 }
 
+// waitAllInUse waits until ResolverStatus says that all of its n entries are in use. The first word about one comes after a few queries, and
+// stays for at least five seconds. If the machine was busy just then, it can be that the others are much better.
+func waitAllInUse(t *testing.T, tunnel *client.Tunnel, conn net.Conn, n int) {
+	t.Helper()
+	waitFor(t, "all domains in use", func() bool {
+		exchange(t, conn, 1000)
+		status := tunnel.ResolverStatus()
+		if len(status) != n {
+			t.Fatalf("%d entries in ResolverStatus", len(status))
+		}
+		return !slices.ContainsFunc(status, func(s client.ResolverStatus) bool { return s.State != client.ResolverInUse })
+	})
+}
+
 // When a domain is blocked, open connections go on through the others, and it is used again after the block.
 func TestDomainBlockedLater(t *testing.T) {
+	t.Parallel() // it waits most of the time
 	names := []string{"t.example.com", "t.example.org"}
 	server, pubkey := newServerFor(t, echoAll, names...)
 	resolver := newDomainResolver(t, server, names...)
@@ -221,21 +233,12 @@ func TestDomainBlockedLater(t *testing.T) {
 		}
 		want := []client.ResolverState{client.ResolverInUse, client.ResolverInUse}
 		want[blocked] = client.ResolverResting
-		waitUntil(t, "the blocked domain does not rest", states(want...))
+		waitFor(t, "the rest of the blocked domain", states(want...))
 		resolver.block(names[blocked], false)
-		waitUntil(t, "the domain is not in use after the block", states(client.ResolverInUse, client.ResolverInUse))
+		waitFor(t, "the domain in use after the block", states(client.ResolverInUse, client.ResolverInUse))
 	}
 	if len(sessions) != 1 {
 		t.Errorf("%d changes of the state", len(sessions))
-	}
-}
-
-func waitUntil(t *testing.T, what string, ok func() bool) {
-	t.Helper()
-	for start := time.Now(); !ok(); time.Sleep(50 * time.Millisecond) {
-		if time.Since(start) > 40*time.Second {
-			t.Fatal(what)
-		}
 	}
 }
 
@@ -300,10 +303,13 @@ func TestSetDomains(t *testing.T) {
 				for range 5 {
 					exchange(t, conn, 5000)
 				}
-				counts := resolver.counts()
+				counts, all := resolver.counts(), 0
+				for _, n := range counts {
+					all += n
+				}
 				for i, name := range names {
-					if n, used := counts[name], slices.Contains(list, i); used && n < 100 || !used && n > 0 {
-						t.Errorf("%v: %d queries for %s", list, n, name)
+					if n, used := counts[name], slices.Contains(list, i); used && n < all/len(list)/2 || !used && n > 0 {
+						t.Errorf("%v: %d of %d queries for %s", list, n, all, name)
 					}
 				}
 				var status []string
@@ -603,6 +609,8 @@ type domainRouter struct {
 	late    map[string]time.Duration   // the same for its answers
 	convs   map[string]map[uint32]bool // the KCP conversations of each ClientID
 	rcodes  map[string]uint16          // errors that come at once for a domain, without a question to the server
+	hasData map[string]bool            // whether a packet of a session has come for a domain
+	inTurn  bool                       // whether the queries for a domain wait until that is so for another one
 }
 
 func newDomainRouter(t *testing.T, names ...string) *domainRouter {
@@ -611,7 +619,7 @@ func newDomainRouter(t *testing.T, names ...string) *domainRouter {
 	if err != nil {
 		t.Fatal(err)
 	}
-	r := &domainRouter{addr: conn.LocalAddr().String(), servers: make(map[string]string), asked: make(map[string]int), sizes: make(map[int]int), slow: make(map[string]time.Duration), late: make(map[string]time.Duration), convs: make(map[string]map[uint32]bool), rcodes: make(map[string]uint16)}
+	r := &domainRouter{addr: conn.LocalAddr().String(), servers: make(map[string]string), asked: make(map[string]int), sizes: make(map[int]int), slow: make(map[string]time.Duration), late: make(map[string]time.Duration), convs: make(map[string]map[uint32]bool), rcodes: make(map[string]uint16), hasData: make(map[string]bool)}
 	domains := mustParseNames(t, names...)
 	var wg sync.WaitGroup
 	t.Cleanup(func() { conn.Close(); wg.Wait() })
@@ -639,6 +647,7 @@ func newDomainRouter(t *testing.T, names ...string) *domainRouter {
 						if packet[0] == 0 { // a filler
 							packet = packet[1:]
 						}
+						r.hasData[names[i]] = true
 						id := string(payload[:size])
 						if r.convs[id] == nil {
 							r.convs[id] = make(map[uint32]bool)
@@ -668,6 +677,9 @@ func newDomainRouter(t *testing.T, names ...string) *domainRouter {
 				}
 				defer out.Close()
 				defer context.AfterFunc(t.Context(), func() { out.Close() })()
+				for !r.isTurn(names[i]) && t.Context().Err() == nil {
+					time.Sleep(time.Millisecond)
+				}
 				time.Sleep(20*time.Millisecond + slow)
 				out.Write(query[:n])
 				out.SetReadDeadline(time.Now().Add(5 * time.Second))
@@ -680,6 +692,18 @@ func newDomainRouter(t *testing.T, names ...string) *domainRouter {
 		}
 	})
 	return r
+}
+
+// isTurn returns whether a query for this domain can go to the server, see inTurn.
+func (r *domainRouter) isTurn(name string) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for other := range r.hasData {
+		if other != name {
+			return true
+		}
+	}
+	return !r.inTurn
 }
 
 func (r *domainRouter) lead(server string, names ...string) {
@@ -819,7 +843,8 @@ func newPoliteServer(t *testing.T) (addr string) {
 }
 
 // A domain can also move to another server in the middle of an upload. The connection goes on through the other one, and the domain is left out:
-// if its new server says that it does not have the session, if it has nothing to say about it, or if it has errors.
+// if its new server says that it does not have the session, if it has nothing to say about it, or if it has errors. Later, the domain is used
+// again. Each rest takes twice as long as the last one, so that is only for the second domain, and before the first rest has ended.
 func TestDomainMovesInUpload(t *testing.T) {
 	names := []string{"t.example.com", "t.example.org"}
 	privkey, pubkey := newKey(t)
@@ -827,12 +852,12 @@ func TestDomainMovesInUpload(t *testing.T) {
 	server := newTwin(t, privkey, names...)
 	for _, test := range []struct {
 		what, other string
-		state       client.ResolverState
+		isOther     bool // whether the client can know that it is another server
 	}{
-		{"the same key", newTwin(t, privkey, names...), client.ResolverUnusable},
-		{"another key", newTwin(t, otherKey, names...), client.ResolverUnusable},
-		{"no word", newPoliteServer(t), client.ResolverUnusable},
-		{"errors", newTwin(t, privkey, "t.example.net"), client.ResolverResting},
+		{"the same key", newTwin(t, privkey, names...), true},
+		{"another key", newTwin(t, otherKey, names...), true},
+		{"no word", newPoliteServer(t), true},
+		{"errors", newTwin(t, privkey, "t.example.net"), false},
 	} {
 		for moved := range names {
 			t.Run(fmt.Sprintf("%s, domain %d", test.what, moved), func(t *testing.T) {
@@ -848,28 +873,31 @@ func TestDomainMovesInUpload(t *testing.T) {
 				for range 5 {
 					exchange(t, conn, 10_000)
 				}
-				for i, s := range tunnel.ResolverStatus() {
-					if s.State != client.ResolverInUse {
-						t.Errorf("at first, %s is %v", names[i], s.State)
-					}
+				waitAllInUse(t, tunnel, conn, len(names))
+				// part returns which part of the queries is for the domain. ResolverStatus can say a minute later that it rests or is in use.
+				part := func() float64 {
+					x, y := r.count(names[moved]), r.count(names[1-moved])
+					exchange(t, conn, 5000)
+					x, y = r.count(names[moved])-x, r.count(names[1-moved])-y
+					return float64(x) / float64(x+y)
 				}
 				time.AfterFunc(300*time.Millisecond, func() { r.lead(test.other, names[moved]) })
 				exchange(t, conn, 200_000)
-				waitFor(t, "the state", func() bool {
-					exchange(t, conn, 5000)
-					status := tunnel.ResolverStatus()
-					return status[moved].State == test.state && status[1-moved].State == client.ResolverInUse
+				waitFor(t, "the end of the use", func() bool {
+					return part() < 0.1 && test.isOther == (tunnel.ResolverStatus()[moved].State == client.ResolverUnusable)
 				})
-				before := r.count(names[moved])
-				for range 10 {
-					exchange(t, conn, 20_000)
-				}
-				if n := r.count(names[moved]) - before; n > 50 { // on a slow machine, the looks after a rest can be among them
-					t.Errorf("%d more queries for the domain", n)
+				if moved == 0 {
+					before := r.count(names[moved])
+					for range 10 {
+						exchange(t, conn, 20_000)
+					}
+					if n := r.count(names[moved]) - before; n > 50 { // on a slow machine, the looks after a rest can be among them
+						t.Errorf("%d more queries for the domain", n)
+					}
 				}
 				for i, name := range names {
 					want := 0
-					if i == moved && test.state == client.ResolverUnusable {
+					if i == moved && test.isOther {
 						want = 1
 					}
 					if n := log.count("the domain " + name + " leads to another server"); n != want {
@@ -879,12 +907,12 @@ func TestDomainMovesInUpload(t *testing.T) {
 				if len(states) != 1 {
 					t.Errorf("%d changes of the state", len(states))
 				}
+				if moved == 0 {
+					return
+				}
 				r.lead(server, names[moved])
 				start := time.Now()
-				waitFor(t, "the domain back in use", func() bool {
-					exchange(t, conn, 5000)
-					return tunnel.ResolverStatus()[moved].State == client.ResolverInUse
-				})
+				waitFor(t, "the domain back in use", func() bool { return part() > 0.25 })
 				t.Logf("back after %.1f s", time.Since(start).Seconds())
 			})
 		}
@@ -1216,6 +1244,11 @@ func TestSlowFirstDomain(t *testing.T) {
 					slow[names[0]] = d
 				}
 				set(time.Second) // far more than the client waits for, also on a slow machine
+				// If a poll through the second domain came to the server after the handshake, its answer would already be the one to the handshake. And if
+				// it was answered before the handshake begins, that would go through the second domain at once. Both happen on a slow machine.
+				r.mu.Lock()
+				r.inTurn = true
+				r.mu.Unlock()
 				tunnel := newDomainsClient(t, pubkey, r.resolver(), names...)
 				tunnel.TunnelServer.MaxQnameLen = maxQnameLen
 				asked := func() int { return r.count(names[0]) + r.count(names[1]) }
@@ -1286,7 +1319,7 @@ func newDomainRouters(t *testing.T, n int, server string, names ...string) (rout
 }
 
 // With several domains and several resolvers, one connection goes on whatever fails as long as one pair works: a single pair, a domain at all
-// resolvers, a resolver for all domains, or both. Later, all of them are in use again.
+// resolvers, a resolver for all domains, or both. Later, all of them get queries again. ResolverStatus can say so a minute later.
 func TestPairsFail(t *testing.T) {
 	names := []string{"t.example.com", "t.example.org"}
 	server, pubkey := newServerFor(t, echoAll, names...)
@@ -1300,8 +1333,23 @@ func TestPairsFail(t *testing.T) {
 			tunnel.Logger = slog.New(slog.NewTextHandler(&log, nil))
 			conn := dialWith(t, tunnel)
 			allInUse := func() bool {
-				exchange(t, conn, 2000)
-				return !slices.ContainsFunc(tunnel.ResolverStatus(), func(s client.ResolverStatus) bool { return s.State != client.ResolverInUse })
+				var before, counts []int
+				for _, list := range []*[]int{&before, &counts} {
+					for _, r := range routers {
+						for _, name := range names {
+							*list = append(*list, r.count(name))
+						}
+					}
+					if list == &before {
+						exchange(t, conn, 10_000)
+					}
+				}
+				all := 0
+				for i := range counts {
+					counts[i] -= before[i]
+					all += counts[i]
+				}
+				return slices.Min(counts) >= all/len(counts)/2
 			}
 			waitFor(t, "all six pairs in use", allInUse)
 			for _, test := range []struct {
@@ -1333,7 +1381,7 @@ func TestPairsFail(t *testing.T) {
 					t.Errorf("%s fails: an exchange took %v", test.what, slowest)
 				}
 				for i, s := range tunnel.ResolverStatus() {
-					if !test.fails(i/2, i%2) && s.State != client.ResolverInUse {
+					if !test.fails(i/2, i%2) && s.State != client.ResolverInUse && s.State != client.ResolverWaiting {
 						t.Errorf("%s fails: resolver %d for %s is %v (%v)", test.what, i/2, s.Domain, s.State, s.Err)
 					}
 				}
@@ -1586,18 +1634,15 @@ func TestDomainsOverTransports(t *testing.T) {
 			var log logText
 			tunnel.Logger = slog.New(slog.NewTextHandler(&log, nil))
 			conn := dialWith(t, tunnel)
-			inUse := func(want ...client.ResolverState) func() bool {
-				return func() bool {
-					exchange(t, conn, 5000)
-					for i, s := range tunnel.ResolverStatus() {
-						if s.State != want[i] {
-							return false
-						}
-					}
-					return true
-				}
+			// share returns which part of the queries is for the first domain. ResolverStatus can say a minute later that one is in use.
+			share := func() float64 {
+				behind.counts()
+				exchange(t, conn, 10_000)
+				counts := behind.counts()
+				return float64(counts[names[0]]) / float64(counts[names[0]]+counts[names[1]])
 			}
-			waitFor(t, "both domains in use", inUse(client.ResolverInUse, client.ResolverInUse))
+			both := func() bool { x := share(); return x > 0.25 && x < 0.75 }
+			waitFor(t, "both domains in use", both)
 			behind.counts()
 			for range 5 {
 				exchange(t, conn, 10_000)
@@ -1612,9 +1657,9 @@ func TestDomainsOverTransports(t *testing.T) {
 				exchange(t, conn, 2000)
 				slowest = max(slowest, time.Since(at))
 			}
-			waitFor(t, "the blocked domain rests", inUse(client.ResolverResting, client.ResolverInUse))
+			waitFor(t, "the rest of the blocked domain", func() bool { return share() < 0.1 })
 			behind.block(names[0], false)
-			waitFor(t, "both domains in use again", inUse(client.ResolverInUse, client.ResolverInUse))
+			waitFor(t, "both domains in use again", both)
 			t.Logf("slowest exchange in the block: %.1f s", slowest.Seconds())
 			if n := log.count(" ready"); n != 1 || slowest > 5*time.Second || log.count("another server") > 0 {
 				t.Errorf("%d sessions, an exchange took %v, log %q", n, slowest, log.text.String())

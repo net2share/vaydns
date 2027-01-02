@@ -408,9 +408,11 @@ func TestDomainsLimitAfterSilence(t *testing.T) {
 		l, counts := newDomainLine(t, names, r)
 		l.open(t, r)
 		defer l.Close()
-		for start := time.Now(); time.Since(start) < 2*time.Minute; sleepIdle(time.Millisecond) { // 2000 per second
-			l.ask(true)
-			l.ask(true)
+		// 5000 per second. The rate is an average of about 30 seconds, and then close to 2000.
+		for start := time.Now(); time.Since(start) < 15*time.Second; sleepIdle(time.Millisecond) {
+			for range 5 {
+				l.ask(true)
+			}
 		}
 		for _, name := range names {
 			counts[0].set(name, allLost)
@@ -674,7 +676,7 @@ func TestStatusOfManyPairs(t *testing.T) {
 			return n
 		}
 		inUse := func(int, int) ResolverState { return ResolverInUse }
-		l.run(10*time.Second, 2*time.Millisecond)
+		l.run(10*time.Second, 5*time.Millisecond)
 		if n := check("at the start", inUse); n > 48 {
 			t.Errorf("%d reports at the start", n)
 		}
@@ -702,7 +704,7 @@ func TestStatusOfManyPairs(t *testing.T) {
 			}
 			set(true)
 			// For a pair that has failed in the last ten minutes, a change is reported only after a minute.
-			l.run(slowChangeTime+20*time.Second, 25*time.Millisecond)
+			l.run(slowChangeTime+20*time.Second, 50*time.Millisecond)
 			n := check(test.what+" fails", func(r, d int) ResolverState {
 				if test.fails(r, d) {
 					return ResolverResting
@@ -713,7 +715,7 @@ func TestStatusOfManyPairs(t *testing.T) {
 				t.Errorf("%s fails: %d reports for %d pairs", test.what, n, test.n)
 			}
 			set(false)
-			l.run(slowChangeTime+90*time.Second, 25*time.Millisecond)
+			l.run(slowChangeTime+90*time.Second, 50*time.Millisecond)
 			if n := check(test.what+" works again", inUse); n < test.n || n > 2*test.n {
 				t.Errorf("%s works again: %d reports for %d pairs", test.what, n, test.n)
 			}

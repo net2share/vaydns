@@ -770,6 +770,16 @@ func (c *manyConn) hasRoom(w *way, size int, now time.Time) bool {
 		}
 	case *HTTPPacketConn:
 		most = min(most, conn.most())
+		// A request keeps its place until the resolver gives it up, which can take much longer than the client waits. So a domain that gets no
+		// answers must not take all places from the others.
+		if slices.ContainsFunc(w.ways, func(other *way) bool { return other != w && other.works(now) }) && len(w.waiting)+len(w.late) >= max(most*3/4, 1) {
+			return false
+		}
+		if len(w.ways) > 1 {
+			for _, other := range w.ways {
+				most -= len(other.late)
+			}
+		}
 	}
 	waiting := 0
 	for _, w := range w.ways {
