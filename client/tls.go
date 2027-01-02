@@ -155,6 +155,7 @@ type tcpConn struct {
 	waiting   time.Time     // when the first message after the last answer was sent, or zero
 	used      time.Time     // when it was opened or got its last message
 	answers   int
+	answered  bool      // whether one of them was to one of its messages; others may be forged
 	passed    int       // how many messages it has got, for its life
 	notSent   int       // how many of them are not in queue any more, but were not sent either
 	ending    bool      // whether it has soon got all of them
@@ -175,6 +176,7 @@ type sentMessage struct {
 	time    time.Time
 	n       int  // with this one, so many were under way
 	again   bool // whether it was sent before
+	failed  int  // on how many connections that have answered none of their messages
 	refused int  // how often the resolver has refused it
 }
 
@@ -184,6 +186,9 @@ const (
 
 	// So many messages of connections without answers go again at most.
 	maxToRepeat = 64
+
+	// After so many connections without an answer, a message does not go again. It may be the reason for that.
+	maxFailed = 10
 
 	// So many refused messages of a second go again, even if there are hardly any answers.
 	maxInVain = 10
@@ -691,7 +696,14 @@ func (c *TLSPacketConn) sendAgain(conn *tcpConn) {
 	if c.resting {
 		again = nil
 	}
-	c.toRepeat = append(slices.Clone(again), c.toRepeat...)
+	again = slices.Clone(again)
+	if !conn.answered {
+		for i := range again {
+			again[i].failed++
+		}
+		again = slices.DeleteFunc(again, func(m sentMessage) bool { return m.failed >= maxFailed })
+	}
+	c.toRepeat = append(again, c.toRepeat...)
 	c.toRepeat = c.toRepeat[:min(len(c.toRepeat), maxToRepeat)] // KCP repeats the older ones.
 	conn.underWay = nil
 }
@@ -900,7 +912,7 @@ func (c *TLSPacketConn) ended(conn *tcpConn, err error, silent bool) {
 		c.connMu.Unlock()
 		return
 	}
-	unanswered := conn.answers == 0 && !conn.waiting.IsZero()
+	unanswered := !conn.answered && (!conn.waiting.IsZero() || len(conn.underWay) > 0)
 	switch {
 	case silent: // That may have any reason, see gotAnswer.
 	case conn.beside && conn.answers == 0 && conn.why == asNext:
@@ -918,7 +930,7 @@ func (c *TLSPacketConn) ended(conn *tcpConn, err error, silent bool) {
 	c.sendAgain(conn)
 	others := len(c.conns) > 0
 	if !others {
-		if conn.answers > 0 {
+		if conn.answered { // Else the next one would get the same messages at once, and may end in the same way.
 			c.delay = 0
 		}
 		c.notBefore = now.Add(c.delay)
@@ -1097,6 +1109,7 @@ func (c *TLSPacketConn) gotAnswer(conn *tcpConn, answer []byte) {
 		}
 	}
 	if i >= 0 {
+		conn.answered = true
 		took := now.Sub(message.time)
 		conn.slowest = max(conn.slowest, took)
 		c.sent, c.got = c.sent+len(message.p), c.got+len(answer)
