@@ -680,21 +680,14 @@ func (s *Session) writeFrameInternal(f Frame, deadline <-chan time.Time, class C
 		size:   int64(len(f.data) + frameCost),
 		result: make(chan writeResult, 1),
 	}
-	if f.cmd == cmdUPD {
-		// VayDNS: at once, even if the deadline has passed or the queue is full. Nobody repeats an
-		// update that is lost, and without it the peer could wait forever.
-		s.sq.Push(req)
-		s.notifyShaperPending()
-	} else {
-		select {
-		case s.shaper <- req:
-		case <-s.die:
-			return 0, io.ErrClosedPipe
-		case <-s.chSocketWriteError:
-			return 0, s.socketWriteError.Load().(error)
-		case <-deadline:
-			return 0, ErrTimeout
-		}
+	select {
+	case s.shaper <- req:
+	case <-s.die:
+		return 0, io.ErrClosedPipe
+	case <-s.chSocketWriteError:
+		return 0, s.socketWriteError.Load().(error)
+	case <-deadline:
+		return 0, ErrTimeout
 	}
 
 	var err error
@@ -710,7 +703,7 @@ func (s *Session) writeFrameInternal(f Frame, deadline <-chan time.Time, class C
 	}
 
 	// VayDNS: the data belongs to the caller of Write, who can change it from now on. The other
-	// frames stay in the queue: the peer still needs the end of a stream, and a window update.
+	// frames stay in the queue: the peer still needs the end of a stream.
 	if f.cmd != cmdPSH || req.cancel() {
 		return 0, err
 	}

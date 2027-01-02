@@ -250,7 +250,7 @@ func TestManyDeadlines(t *testing.T) {
 	})
 }
 
-// A window update and the end of a stream still go out if nobody waits for them any more.
+// The end of a stream still goes out if nobody waits for it any more. The window update is not needed any more then.
 func TestFramesThatStay(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		conn, _, streams, peer := newPath(t, 2)
@@ -262,7 +262,7 @@ func TestFramesThatStay(t *testing.T) {
 		binary.LittleEndian.PutUint32(hdr[4:], stream.ID())
 		peer.Write(append(hdr, "hello"...))
 		stream.SetDeadline(time.Now().Add(time.Second))
-		if n, err := stream.Read(make([]byte, 10)); n != 5 || err != ErrTimeout {
+		if n, err := stream.Read(make([]byte, 10)); n != 5 || err != nil {
 			t.Errorf("Read returned %d, %v", n, err)
 		}
 		if r := <-write(stream, 'a', 1000); r != (written{0, ErrTimeout}) {
@@ -274,8 +274,8 @@ func TestFramesThatStay(t *testing.T) {
 		<-conn.still
 		<-other
 		synctest.Wait()
-		if cmds, _ := conn.frames(stream); !bytes.Equal(cmds, []byte{cmdSYN, cmdUPD, cmdFIN}) {
-			t.Errorf("the commands %v were sent, expected %v", cmds, []byte{cmdSYN, cmdUPD, cmdFIN})
+		if cmds, _ := conn.frames(stream); !bytes.Equal(cmds, []byte{cmdSYN, cmdFIN}) {
+			t.Errorf("the commands %v were sent, expected %v", cmds, []byte{cmdSYN, cmdFIN})
 		}
 	})
 }
