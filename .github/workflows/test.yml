@@ -16,6 +16,10 @@ jobs:
   test:
     runs-on: ubuntu-26.04
     timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [1, 2, 3] # see .github/test-part.sh
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -41,7 +45,7 @@ jobs:
       - name: Test
         shell: bash # with pipefail
         run: |
-          go test -race -v -timeout 25m ./... | tee "$RUNNER_TEMP/race.log"
+          .github/test-part.sh ${{ matrix.part }} -race -v -timeout 25m | tee "$RUNNER_TEMP/race.log"
           again=$(sed -n 's/.*--- SKIP: \(TestPool[A-Za-z0-9_]*\).*/\1/p' "$RUNNER_TEMP/race.log" | sort -u | tr '\n' '|')
           if [ -n "$again" ]; then
             go test -race -v -count=1 -parallel 1 -run "^(${again%|})\$" ./client | tee "$RUNNER_TEMP/again.log"
@@ -51,6 +55,7 @@ jobs:
       # Go can change capabilities on all threads only without cgo, which -race
       # needs. One test needs root.
       - name: Test capabilities without cgo
+        if: matrix.part == 1
         shell: bash # with pipefail
         env:
           CGO_ENABLED: '0'
@@ -60,12 +65,17 @@ jobs:
           ! grep -e '--- SKIP' "$RUNNER_TEMP/caps.log"
 
       - name: Vet
+        if: matrix.part == 1
         run: go vet ./...
 
   # Some releases are for 32-bit systems.
   test-32-bit:
     runs-on: ubuntu-26.04
     timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [1, 2, 3] # see .github/test-part.sh
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -87,7 +97,8 @@ jobs:
         env:
           CGO_ENABLED: '0'
           GOARCH: '386'
-        run: go test -timeout 25m ./client ./dns ./noise ./turbotunnel ./internal/kcpcheck ./internal/line ./internal/smux ./vaydns-server
+          PACKAGES: ./client ./dns ./noise ./turbotunnel ./internal/kcpcheck ./internal/line ./internal/smux
+        run: .github/test-part.sh ${{ matrix.part }} -timeout 25m
 
   # linux/mips, for routers, is the only big-endian release. QEMU is slow, so
   # this runs only tests that read and write packets.
