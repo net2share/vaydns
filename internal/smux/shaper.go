@@ -66,7 +66,14 @@ func (sq *shaperQueue) Push(req *writeRequest) {
 	req.first = req.class == CLSCTRL || req.frame.cmd == cmdFIN
 	place := len(sq.waiting)
 	for i, r := range sq.waiting {
-		if r.frame.sid != req.frame.sid || r.frame.cmd == cmdUPD || req.frame.cmd == cmdUPD {
+		if r.frame.sid != req.frame.sid {
+			continue
+		}
+		if r.frame.cmd == cmdUPD && req.frame.cmd == cmdUPD { // the newest one says everything, so a stream has only one here
+			sq.waiting[i] = req
+			return
+		}
+		if r.frame.cmd == cmdUPD || req.frame.cmd == cmdUPD {
 			continue
 		}
 		if r.cancelled() { // if a Write has reached its deadline, the next one takes its place
@@ -80,6 +87,14 @@ func (sq *shaperQueue) Push(req *writeRequest) {
 		sq.waiting = append(sq.waiting, req)
 	}
 	sq.waiting[place] = req
+}
+
+// dropUpdate removes the window update of a stream, and returns how many requests are left.
+func (sq *shaperQueue) dropUpdate(sid uint32) int {
+	sq.mu.Lock()
+	defer sq.mu.Unlock()
+	sq.waiting = slices.DeleteFunc(sq.waiting, func(r *writeRequest) bool { return r.frame.sid == sid && r.frame.cmd == cmdUPD })
+	return len(sq.waiting)
 }
 
 // Pop returns the next writeRequest.

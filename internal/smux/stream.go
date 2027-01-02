@@ -161,7 +161,7 @@ func (s *stream) tryReadV2(b []byte) (n int, err error) {
 		return 0, nil
 	}
 
-	var notifyConsumed uint32
+	var notify bool
 	s.bufferLock.Lock()
 	if len(s.buffers) > 0 {
 		n = copy(b, s.buffers[0])
@@ -189,7 +189,7 @@ func (s *stream) tryReadV2(b []byte) (n int, err error) {
 	// send window update if the increased bytes exceed half of the buffer size
 	// or this is the initial read.
 	if s.incr >= uint32(s.sess.config.MaxStreamBuffer/2) || s.numRead == uint32(n) {
-		notifyConsumed = s.numRead
+		notify = true
 		s.incr = 0 // reset incr counter
 	}
 	s.bufferLock.Unlock()
@@ -198,8 +198,8 @@ func (s *stream) tryReadV2(b []byte) (n int, err error) {
 		s.sess.returnTokens(n)
 
 		// send window update if necessary
-		if notifyConsumed > 0 {
-			return n, s.sendWindowUpdate(notifyConsumed)
+		if notify {
+			s.sendWindowUpdate()
 		}
 		return n, nil
 	}
@@ -271,7 +271,7 @@ func (s *stream) writeToV1(w io.Writer) (n int64, err error) {
 // check comments in WriteTo
 func (s *stream) writeToV2(w io.Writer) (n int64, err error) {
 	for {
-		var notifyConsumed uint32
+		var notify bool
 		var buf []byte
 		var head *[]byte
 
@@ -294,7 +294,7 @@ func (s *stream) writeToV2(w io.Writer) (n int64, err error) {
 
 		// send window update if the increased bytes exceed half of the buffer size
 		if s.incr >= uint32(s.sess.config.MaxStreamBuffer/2) || s.numRead == bufLen {
-			notifyConsumed = s.numRead
+			notify = true
 			s.incr = 0
 		}
 		s.bufferLock.Unlock()
@@ -309,15 +309,13 @@ func (s *stream) writeToV2(w io.Writer) (n int64, err error) {
 				n += int64(nw)
 			}
 
-			if ew != nil {
-				return n, ew
+			// send window update (VayDNS: also after an error of w, because the caller may read the rest in another way)
+			if notify {
+				s.sendWindowUpdate()
 			}
 
-			// send window update
-			if notifyConsumed > 0 {
-				if err := s.sendWindowUpdate(notifyConsumed); err != nil {
-					return n, err
-				}
+			if ew != nil {
+				return n, ew
 			}
 		} else if ew := s.waitRead(); ew != nil {
 			return n, ew
@@ -326,30 +324,29 @@ func (s *stream) writeToV2(w io.Writer) (n int64, err error) {
 }
 
 // sendWindowUpdate sends a window update command to the peer.
-func (s *stream) sendWindowUpdate(consumed uint32) error {
-	// VayDNS: a peer that has finished needs none, and the session may have ended,
-	// which must not keep the reader from the rest of the data.
+//
+// VayDNS: it does not wait until the frame has left. Beside a transfer in the other direction, that takes as long as the
+// path needs to get room, and the reader would not get what has arrived meanwhile, such as the rest of a request. If the
+// session has ended, the reader learns of it when it has read everything.
+func (s *stream) sendWindowUpdate() {
+	s.bufferLock.Lock()
+	defer s.bufferLock.Unlock()
 	select {
-	case <-s.chFinEvent:
-		return nil
+	case <-s.chFinEvent: // the peer has finished, so it needs none
+		return
+	case <-s.die:
+		return
 	default:
-	}
-
-	var timer *time.Timer
-	var deadline <-chan time.Time
-	if d, ok := s.readDeadline.Load().(time.Time); ok && !d.IsZero() {
-		timer = time.NewTimer(time.Until(d))
-		defer timer.Stop()
-		deadline = timer.C
 	}
 
 	frame := newFrame(byte(s.sess.config.Version), cmdUPD, s.id)
 	var hdr updHeader
-	binary.LittleEndian.PutUint32(hdr[:], consumed)
+	binary.LittleEndian.PutUint32(hdr[:], s.numRead)
 	binary.LittleEndian.PutUint32(hdr[4:], uint32(s.sess.config.MaxStreamBuffer))
 	frame.data = hdr[:]
-	_, err := s.sess.writeFrameInternal(frame, deadline, CLSCTRL) // <-- NOTE(x): use control channel
-	return err
+	// At once, even if the queue is full. Nobody repeats an update that is lost, and without it the peer could wait forever.
+	s.sess.sq.Push(&writeRequest{class: CLSCTRL, frame: frame, size: szCmdUPD + frameCost, result: make(chan writeResult, 1)})
+	s.sess.notifyShaperPending()
 }
 
 // waitRead blocks until a read event occurs or a deadline is reached.
@@ -628,6 +625,15 @@ func (s *stream) Close() error {
 
 	if !once {
 		return io.ErrClosedPipe
+	}
+
+	// VayDNS: the peer sends nothing more once it knows of the end, so it needs no update. Without this, a
+	// peer could leave one behind with each stream that it opens, for as long as the path stands still.
+	s.bufferLock.Lock() // after an update that is just getting into the queue
+	left := s.sess.sq.dropUpdate(s.id)
+	s.bufferLock.Unlock()
+	if left < maxShaperSize { // else new connections could wait until the queue is empty
+		s.sess.notifyShaperConsumed()
 	}
 
 	// send FIN in order
